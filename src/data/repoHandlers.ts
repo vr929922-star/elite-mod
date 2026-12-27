@@ -143,6 +143,15 @@ async def cmd_summary(
         await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
     except TelegramAPIError:
         pass
+    async def _safe_send(reply_text: str) -> None:
+        try:
+            await message.reply(reply_text)
+        except TelegramAPIError as reply_exc:
+            if "not found" in str(reply_exc).lower():
+                await message.answer(reply_text)
+            else:
+                raise
+
     try:
         text = await _summary_svc.summarize_with_ai(
             entries,
@@ -153,9 +162,9 @@ async def cmd_summary(
         )
     except SummaryAIError as exc:
         await _summary_svc.release_cooldown(message.chat.id)
-        await message.reply(str(exc))
+        await _safe_send(str(exc))
         return
-    await message.reply(text)
+    await _safe_send(text)
     USER_LAST_SEEN[(message.chat.id, message.from_user.id)] = time.time()
 
 

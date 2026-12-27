@@ -763,6 +763,7 @@ import asyncio
 import html
 import logging
 import re
+import socket
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -920,7 +921,7 @@ class ChatSummaryService:
 
         transcript = self._build_transcript(window)
         clean_model = model.strip() or "gemini-helium"
-        payload = {
+        payload: dict[str, Any] = {
             "model": clean_model,
             "system_instruction": (
                 "You summarize Telegram group chat messages for a member catching up. "
@@ -932,37 +933,43 @@ class ChatSummaryService:
                 "and keep the entire recap under 900 characters."
             ),
             "input": f"Transcript of recent Telegram group messages:\\n\\n{transcript}",
-            "generation_config": {"thinking_level": "low"},
             "store": False,
         }
+        if clean_model in ("gemini-helium", "gemini-3.5-flash-lite"):
+            payload["generation_config"] = {"thinking_level": "minimal"}
         headers = {
             "x-goog-api-key": clean_key,
             "Content-Type": "application/json",
             "User-Agent": "elitemoderationbot/1.0",
         }
-        timeout = aiohttp.ClientTimeout(total=20)
+        timeout = aiohttp.ClientTimeout(total=30, connect=10, sock_read=25)
         last_status: int | None = None
         data: dict[str, Any] | None = None
 
         for attempt in range(2):
+            started = time.monotonic()
             try:
-                async with aiohttp.ClientSession(timeout=timeout) as http:
+                connector = aiohttp.TCPConnector(family=socket.AF_INET)
+                async with aiohttp.ClientSession(timeout=timeout, connector=connector) as http:
                     async with http.post(GEMINI_INTERACTIONS_URL, json=payload, headers=headers) as resp:
                         last_status = resp.status
                         if resp.status == 200:
                             data = await resp.json(content_type=None)
                             break
                         if resp.status in (500, 502, 503, 504) and attempt == 0:
-                            await asyncio.sleep(1.0)
+                            await asyncio.sleep(0.8)
                             continue
                         err_body = await resp.text()
                         logger.warning("Gemini summary API HTTP %s: %s", resp.status, err_body[:240])
                         break
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                if attempt == 0:
-                    await asyncio.sleep(0.8)
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                if attempt == 0 and elapsed_ms < 5000:
+                    await asyncio.sleep(0.6)
                     continue
-                logger.warning("Gemini summary request failed: %s", type(exc).__name__)
+                logger.warning(
+                    "Gemini summary request failed: %s after %dms", type(exc).__name__, elapsed_ms
+                )
                 raise SummaryAIError("AI summary timed out. Please try again in a moment.") from exc
 
         if data is None:
