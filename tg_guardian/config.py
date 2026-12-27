@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Annotated
 from pydantic import Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -16,7 +17,7 @@ class Settings(BaseSettings):
     # Telegram
     bot_token: SecretStr = Field(..., description="BotFather API token")
     bot_parse_mode: str = Field(default="HTML")
-    super_admin_ids: list[int] = Field(default_factory=list)
+    super_admin_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
 
     # Database: SQLite default for Fadehost single-container hosting, or PostgreSQL (asyncpg)
     database_url: str = Field(default="sqlite+aiosqlite:///./tg_guardian.db")
@@ -46,9 +47,12 @@ class Settings(BaseSettings):
 
     @field_validator("super_admin_ids", mode="before")
     @classmethod
-    def parse_admin_ids(cls, value: str | list[int]) -> list[int]:
+    def parse_admin_ids(cls, value: str | int | list[int]) -> list[int]:
+        if isinstance(value, int):
+            return [value]
         if isinstance(value, str):
-            return [int(item.strip()) for item in value.split(",") if item.strip()]
+            cleaned = value.strip().lstrip("[").rstrip("]")
+            return [int(item.strip()) for item in cleaned.split(",") if item.strip()]
         return value
 
     @field_validator("database_url")
