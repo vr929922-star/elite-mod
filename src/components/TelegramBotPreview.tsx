@@ -1418,10 +1418,12 @@ export default function TelegramBotPreview() {
           return;
         }
         const totalDelivered = wiz.targets.length * wiz.giftsEach;
-        const totalStars = totalDelivered * wiz.giftCost;
+        const subtotalStars = totalDelivered * wiz.giftCost;
+        const feeStars = subtotalStars >= 100 ? Math.floor((subtotalStars * 10) / 100) : 0;
+        const totalStars = subtotalStars + feeStars;
         setSendGiftsWizard(null);
         editSgMsg(
-          `🎉 **Star Gift Delivery Complete** (${totalStars}⭐)\n\n` +
+          `🎉 **Star Gift Delivery Complete** (${totalStars}⭐${feeStars > 0 ? ` incl. ${feeStars}⭐ fee` : ''})\n\n` +
             `**Gift:** ${wiz.giftLabel} · **Delivered:** ${totalDelivered}/${totalDelivered}\n` +
             `**Delivered to:**\n` +
             wiz.targets.map((t) => `• ${t} × ${wiz.giftsEach}`).join('\n')
@@ -1509,8 +1511,14 @@ export default function TelegramBotPreview() {
   });
 
   const buildSgPaymentPrompt = (wiz: SendGiftsWizardState) => {
-    const totalStars = wiz.targets.length * wiz.giftsEach * wiz.giftCost;
+    const subtotalStars = wiz.targets.length * wiz.giftsEach * wiz.giftCost;
+    const feeStars = subtotalStars >= 100 ? Math.floor((subtotalStars * 10) / 100) : 0;
+    const totalStars = subtotalStars + feeStars;
     const cmtLine = wiz.comment ? `\`${wiz.comment}\`` : '_Not required (no comment)_';
+    const feeLine =
+      feeStars > 0
+        ? `• **Service Fee (10%):** +${feeStars} ⭐\n`
+        : `• **Service Fee:** 0 ⭐ (free under 100⭐)\n`;
     return {
       text:
         `⭐ **Step 6/6 — Stars Required & Payment**\n\n` +
@@ -1518,7 +1526,9 @@ export default function TelegramBotPreview() {
         `• **Recipients (${wiz.targets.length}):** ${wiz.targets.join(', ')}\n` +
         `• **Gifts Each:** ${wiz.giftsEach} (Total gifts: ${wiz.targets.length * wiz.giftsEach})\n` +
         `• **Comment:** ${cmtLine}\n` +
-        `• **Stars Required:** **${totalStars} Telegram Stars**\n\n` +
+        `• **Gifts Cost:** ${subtotalStars} ⭐\n` +
+        feeLine +
+        `• **Total Required:** **${totalStars} Telegram Stars**\n\n` +
         `_Tap below to pay ${totalStars}⭐ via Telegram Stars and deliver your gifts automatically._`,
       buttons: [
         [{ label: `💳 Pay ${totalStars} ⭐ & Send Gifts`, callbackData: 'sg:dispatch' }],

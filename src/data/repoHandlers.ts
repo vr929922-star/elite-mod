@@ -2543,7 +2543,16 @@ router = Router(name="giveaway")
 
 MAX_SENDGIFT_RECIPIENTS = 100
 MAX_SENDGIFT_PER_USER = 20
+SENDGIFT_FEE_THRESHOLD_STARS = 100
+SENDGIFT_FEE_PERCENT = 10
 PENDING_ORDER_TTL_SEC = 86400
+
+
+def _calculate_sendgifts_pricing(subtotal_stars: int) -> tuple[int, int]:
+    """Returns (fee_stars, total_stars). 10% fee applies when subtotal >= 100 Stars; 0 fee below."""
+    subtotal = max(0, int(subtotal_stars))
+    fee = (subtotal * SENDGIFT_FEE_PERCENT) // 100 if subtotal >= SENDGIFT_FEE_THRESHOLD_STARS else 0
+    return fee, subtotal + fee
 
 # {owner_user_id: group_id}
 OWNER_SELECTED_GROUP: dict[int, int] = {}
@@ -3451,6 +3460,10 @@ async def handle_star_pre_checkout(query: PreCheckoutQuery) -> None:
         if not order or int(order.get("sender_id", 0)) != query.from_user.id:
             await query.answer(ok=False, error_message="Gift order expired. Run /sendgifts again.")
             return
+        expected_total = order.get("total_stars")
+        if isinstance(expected_total, int) and query.total_amount != expected_total:
+            await query.answer(ok=False, error_message="Invoice amount mismatch. Run /sendgifts again.")
+            return
         await query.answer(ok=True)
         return
 
@@ -4057,7 +4070,8 @@ def _sendgifts_payment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboa
     rec_count = len(resolved)
     gifts_each = int(wiz.get("gifts_per_recipient", 1))
     cost = int(wiz.get("gift_cost", 15))
-    total_stars = rec_count * gifts_each * cost
+    subtotal_stars = rec_count * gifts_each * cost
+    fee_stars, total_stars = _calculate_sendgifts_pricing(subtotal_stars)
     gift_label = str(wiz.get("gift_label", "🧸 Teddy (15⭐)"))
     comment = str(wiz.get("comment") or "").strip()
 
@@ -4069,13 +4083,20 @@ def _sendgifts_payment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboa
         if comment
         else "<i>Not required (no comment)</i>"
     )
+    fee_line = (
+        f"• <b>Service Fee ({SENDGIFT_FEE_PERCENT}%):</b> +{fee_stars} ⭐\\n"
+        if fee_stars > 0
+        else f"• <b>Service Fee:</b> 0 ⭐ (free under {SENDGIFT_FEE_THRESHOLD_STARS}⭐)\\n"
+    )
     text = (
         f"⭐ <b>Step 6/6 — Stars Required &amp; Payment</b>\\n\\n"
         f"• <b>Gift:</b> {html.escape(gift_label)} ({cost}⭐ each)\\n"
         f"• <b>Recipients ({rec_count}):</b> {recipients_preview}\\n"
         f"• <b>Gifts Each:</b> {gifts_each} (Total gifts: {rec_count * gifts_each})\\n"
         f"• <b>Comment:</b> {comment_display}\\n"
-        f"• <b>Stars Required:</b> <b>{total_stars} Telegram Stars</b>\\n\\n"
+        f"• <b>Gifts Cost:</b> {subtotal_stars} ⭐\\n"
+        f"{fee_line}"
+        f"• <b>Total Required:</b> <b>{total_stars} Telegram Stars</b>\\n\\n"
         f"<i>Tap below to pay {total_stars}⭐ via Telegram Stars and deliver your gifts automatically.</i>"
     )
     markup = InlineKeyboardMarkup(
@@ -4464,7 +4485,8 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
         rec_count = len(resolved_targets)
         gifts_each = int(wiz.get("gifts_per_recipient", 1))
         cost = int(wiz.get("gift_cost", 15))
-        total_stars = rec_count * gifts_each * cost
+        subtotal_stars = rec_count * gifts_each * cost
+        fee_stars, total_stars = _calculate_sendgifts_pricing(subtotal_stars)
         gift_label = str(wiz.get("gift_label", "🧸 Teddy (15⭐)"))
         explicit_gift_id = wiz.get("gift_id")
 
@@ -4490,20 +4512,24 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
             "gift_cost": cost,
             "gift_label": gift_label,
             "gift_id": available_id,
+            "subtotal_stars": subtotal_stars,
+            "fee_stars": fee_stars,
+            "total_stars": total_stars,
             "comment": str(wiz.get("comment") or "")[:MAX_GIFT_COMMENT_LEN],
             "created_at": time.time(),
         }
+        fee_desc = f" (incl. {fee_stars}⭐ fee)" if fee_stars > 0 else " (no fee)"
         try:
             await callback.bot.send_invoice(
                 chat_id=callback.message.chat.id,
                 title=f"Send {rec_count * gifts_each}× {gift_label}",
-                description=f"Send {gifts_each}× {gift_label} to {rec_count} recipient(s) via @elitemoderationbot.",
+                description=f"Send {gifts_each}× {gift_label} to {rec_count} recipient(s){fee_desc} via @elitemoderationbot.",
                 payload=payload,
                 provider_token="",
                 currency="XTR",
                 prices=[
                     LabeledPrice(
-                        label=f"{rec_count * gifts_each}× {gift_label}",
+                        label=f"{rec_count * gifts_each}× {gift_label}{fee_desc}",
                         amount=total_stars,
                     )
                 ],
