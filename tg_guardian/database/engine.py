@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -19,7 +20,23 @@ def init_engine(
 ) -> AsyncEngine:
     global _engine, _session_factory
     if database_url.startswith("sqlite+"):
-        _engine = create_async_engine(database_url, echo=echo)
+        _engine = create_async_engine(
+            database_url,
+            echo=echo,
+            connect_args={"timeout": 30},
+        )
+
+        @event.listens_for(_engine.sync_engine, "connect")
+        def _configure_sqlite_connection(dbapi_conn, _connection_record) -> None:
+            cursor = dbapi_conn.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL")
+            except Exception:
+                pass
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
     else:
         _engine = create_async_engine(
             database_url,

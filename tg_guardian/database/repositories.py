@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import (
@@ -25,6 +27,13 @@ class GuardianRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
+    def _upsert_stmt(self, model: type[object]):
+        bind = self.session.get_bind()
+        dialect_name = bind.dialect.name if bind is not None else "sqlite"
+        if dialect_name == "postgresql":
+            return pg_insert(model)
+        return sqlite_insert(model)
+
     async def upsert_user(
         self,
         user_id: int,
@@ -33,34 +42,29 @@ class GuardianRepository:
         last_name: str | None = None,
         is_bot: bool = False,
     ) -> None:
-        user = await self.session.get(User, user_id)
         now = datetime.now(timezone.utc)
-        if user is None:
-            self.session.add(
-                User(
-                    user_id=user_id,
-                    username=username,
-                    first_name=first_name,
-                    last_name=last_name,
-                    is_bot=is_bot,
-                    last_seen_at=now,
-                )
-            )
-            await self.session.flush()
-            return
-        if (
-            user.username != username
-            or user.first_name != first_name
-            or user.last_name != last_name
-        ):
-            user.username = username
-            user.first_name = first_name
-            user.last_name = last_name
-            user.last_seen_at = now
-            await self.session.flush()
+        stmt = self._upsert_stmt(User).values(
+            user_id=user_id,
+            username=username[:64] if username else None,
+            first_name=first_name[:128],
+            last_name=last_name[:128] if last_name else None,
+            is_bot=is_bot,
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[User.user_id],
+            set_={
+                "username": stmt.excluded.username,
+                "first_name": stmt.excluded.first_name,
+                "last_name": stmt.excluded.last_name,
+                "last_seen_at": now,
+            },
+        )
+        await self.session.execute(stmt)
 
     async def get_user_by_id(self, user_id: int) -> User | None:
-        return await self.session.get(User, user_id)
+        return await self.session.get(User, user_id, populate_existing=True)
 
     async def find_user_by_username(self, username: str) -> User | None:
         clean = username.strip().lstrip("@").lower()
@@ -87,21 +91,37 @@ class GuardianRepository:
     async def get_or_create_group_settings(
         self, group_id: int, title: str, username: str | None = None
     ) -> GroupSettings:
-        group = await self.session.get(Group, group_id)
-        if group is None:
-            group = Group(group_id=group_id, title=title, username=username, is_active=True)
-            self.session.add(group)
-            await self.session.flush()
-        elif group.title != title or group.username != username or not group.is_active:
-            group.title = title
-            group.username = username
-            group.is_active = True
+        now = datetime.now(timezone.utc)
+        grp_stmt = self._upsert_stmt(Group).values(
+            group_id=group_id,
+            title=title[:255],
+            username=username[:64] if username else None,
+            is_active=True,
+            joined_at=now,
+        )
+        grp_stmt = grp_stmt.on_conflict_do_update(
+            index_elements=[Group.group_id],
+            set_={
+                "title": grp_stmt.excluded.title,
+                "username": grp_stmt.excluded.username,
+                "is_active": True,
+            },
+        )
+        await self.session.execute(grp_stmt)
 
-        settings = await self.session.get(GroupSettings, group_id)
-        if settings is None:
-            settings = GroupSettings(group_id=group_id)
-            self.session.add(settings)
-            await self.session.flush()
+        gs_stmt = self._upsert_stmt(GroupSettings).values(
+            group_id=group_id,
+            updated_at=now,
+        )
+        gs_stmt = gs_stmt.on_conflict_do_nothing(
+            index_elements=[GroupSettings.group_id]
+        )
+        await self.session.execute(gs_stmt)
+
+        settings = await self.session.get(
+            GroupSettings, group_id, populate_existing=True
+        )
+        assert settings is not None
         return settings
 
     async def set_group_active(self, group_id: int, is_active: bool) -> None:
@@ -205,22 +225,26 @@ class GuardianRepository:
     async def add_word_filter(
         self, group_id: int, pattern: str, action: str, added_by: int
     ) -> WordFilter:
-        normalized = pattern.strip().lower()
-        existing = await self.session.execute(
-            select(WordFilter).where(
-                WordFilter.group_id == group_id, WordFilter.pattern == normalized
-            )
+        normalized = pattern.strip().lower()[:128]
+        now = datetime.now(timezone.utc)
+        stmt = self._upsert_stmt(WordFilter).values(
+            group_id=group_id,
+            pattern=normalized,
+            action=action,
+            added_by=added_by,
+            created_at=now,
         )
-        row = existing.scalar_one_or_none()
-        if row:
-            row.action = action
-            return row
-        row = WordFilter(
-            group_id=group_id, pattern=normalized, action=action, added_by=added_by
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[WordFilter.group_id, WordFilter.pattern],
+            set_={"action": action},
         )
-        self.session.add(row)
-        await self.session.flush()
-        return row
+        await self.session.execute(stmt)
+        res = await self.session.execute(
+            select(WordFilter)
+            .where(WordFilter.group_id == group_id, WordFilter.pattern == normalized)
+            .execution_options(populate_existing=True)
+        )
+        return res.scalar_one()
 
     async def remove_word_filter(self, group_id: int, pattern: str) -> bool:
         result = await self.session.execute(
@@ -240,17 +264,18 @@ class GuardianRepository:
         return list((await self.session.execute(stmt)).scalars().all())
 
     async def add_allowed_domain(self, group_id: int, domain: str, added_by: int) -> None:
-        normalized = domain.strip().lower().lstrip(".")
-        existing = await self.session.execute(
-            select(AllowedDomain).where(
-                AllowedDomain.group_id == group_id, AllowedDomain.domain == normalized
-            )
+        normalized = domain.strip().lower().lstrip(".")[:253]
+        now = datetime.now(timezone.utc)
+        stmt = self._upsert_stmt(AllowedDomain).values(
+            group_id=group_id,
+            domain=normalized,
+            added_by=added_by,
+            created_at=now,
         )
-        if existing.scalar_one_or_none() is None:
-            self.session.add(
-                AllowedDomain(group_id=group_id, domain=normalized, added_by=added_by)
-            )
-            await self.session.flush()
+        stmt = stmt.on_conflict_do_nothing(
+            index_elements=[AllowedDomain.group_id, AllowedDomain.domain]
+        )
+        await self.session.execute(stmt)
 
     async def remove_allowed_domain(self, group_id: int, domain: str) -> bool:
         normalized = domain.strip().lower().lstrip(".")
@@ -358,28 +383,27 @@ class GuardianRepository:
         username: str | None,
         first_name: str,
     ) -> None:
-        stmt = select(DailyChatCount).where(
-            DailyChatCount.group_id == group_id,
-            DailyChatCount.day_key == day_key,
-            DailyChatCount.user_id == user_id,
+        stmt = self._upsert_stmt(DailyChatCount).values(
+            group_id=group_id,
+            day_key=day_key,
+            user_id=user_id,
+            username=username[:64] if username else None,
+            first_name=first_name[:128],
+            message_count=1,
         )
-        row = (await self.session.execute(stmt)).scalar_one_or_none()
-        if row is None:
-            self.session.add(
-                DailyChatCount(
-                    group_id=group_id,
-                    day_key=day_key,
-                    user_id=user_id,
-                    username=username,
-                    first_name=first_name[:128],
-                    message_count=1,
-                )
-            )
-        else:
-            row.message_count += 1
-            row.username = username
-            row.first_name = first_name[:128]
-        await self.session.flush()
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[
+                DailyChatCount.group_id,
+                DailyChatCount.day_key,
+                DailyChatCount.user_id,
+            ],
+            set_={
+                "message_count": DailyChatCount.message_count + 1,
+                "username": stmt.excluded.username,
+                "first_name": stmt.excluded.first_name,
+            },
+        )
+        await self.session.execute(stmt)
 
     async def get_top_chatters(
         self, group_id: int, day_key: str, limit: int = 10
