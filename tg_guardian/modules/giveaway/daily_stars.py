@@ -87,7 +87,15 @@ async def deliver_daily_payout(
 ) -> str:
     repo = GuardianRepository(session)
     limit = max(1, min(int(cfg.daily_top_n), MAX_DAILY_WINNERS))
-    ranked = await repo.get_top_chatters(cfg.group_id, day_key, limit=limit)
+    raw_ranked = await repo.get_top_chatters(cfg.group_id, day_key, limit=limit * 2)
+    from utils.permissions import is_user_admin
+    ranked = []
+    for entry in raw_ranked:
+        if await is_user_admin(bot, cfg.group_id, entry.user_id):
+            continue
+        ranked.append(entry)
+        if len(ranked) >= limit:
+            break
 
     # Always stop after this 1-day run until the owner starts another via /startdaily
     cfg.daily_giveaway_enabled = False

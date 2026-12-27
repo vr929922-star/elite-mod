@@ -19,42 +19,32 @@ def _is_bot_owner(user_id: int | None) -> bool:
     return user_id in get_settings().super_admin_ids
 
 
-def _render_dashboard(rows) -> tuple[str, InlineKeyboardMarkup | None]:
+def _render_dashboard(rows) -> tuple[str, None]:
     if not rows:
         return (
             "🛡 <b>Owner Dashboard — @elitemoderationbot</b>\n\n"
             "No groups connected yet.\n"
-            "Add me as admin in a group (or send any message or /settings inside a group where I'm already added) to register it.",
+            "Add me as admin in a group to register it.",
             None,
         )
     lines = [
-        f"🛡 <b>Owner Dashboard — @elitemoderationbot</b>",
+        "🛡 <b>Connected Groups — @elitemoderationbot</b>",
         f"Total Groups: <b>{len(rows)}</b>\n",
     ]
-    keyboard: list[list[InlineKeyboardButton]] = []
     for idx, (group, cfg) in enumerate(rows, start=1):
+        if group.username:
+            handle_link = f"@{html.escape(group.username)} (https://t.me/{html.escape(group.username)})"
+        else:
+            handle_link = "Private Group"
         live = giveaway_service.get_active(group.group_id) is not None
-        flags = [
-            "Link" if cfg.antilink_enabled else None,
-            "CAPTCHA" if cfg.captcha_enabled else None,
-            "Raid" if cfg.antiraid_enabled else None,
-            "LOCKED" if cfg.chat_locked else None,
-            "EVENT LIVE" if live else None,
-        ]
-        summary = " · ".join(f for f in flags if f) or "Default"
+        status_extra = " · 🎁 Event Live" if live else ""
         lines.append(
-            f"{idx}. <b>{html.escape(group.title)}</b> (<code>{group.group_id}</code>)\n"
-            f"   Active: {summary}"
+            f"{idx}. <b>{html.escape(group.title)}</b>\n"
+            f"   • <b>Handle/Link:</b> {handle_link}\n"
+            f"   • <b>Chat ID:</b> <code>{group.group_id}</code>\n"
+            f"   • <b>Status:</b> Connected{status_extra}"
         )
-        keyboard.append(
-            [
-                InlineKeyboardButton(
-                    text=f"{'Unlock' if cfg.chat_locked else 'Lock'} {group.title[:16]}",
-                    callback_data=f"owner:lock:{group.group_id}",
-                )
-            ]
-        )
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=keyboard)
+    return "\n".join(lines), None
 
 
 @router.message(Command("dashboard", "groups"))

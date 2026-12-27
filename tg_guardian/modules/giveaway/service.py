@@ -13,11 +13,15 @@ logger = logging.getLogger("elitemoderationbot.giveaway")
 
 def format_short(total_sec: float) -> str:
     s = max(0, int(total_sec))
+    if s >= 3600:
+        return f"{s // 3600}h {(s % 3600) // 60}m"
     return f"{s // 60}m {s % 60}s"
 
 
 def format_long(total_sec: float) -> str:
     s = max(0, int(total_sec))
+    if s >= 3600:
+        return f"{s // 3600} hr {(s % 3600) // 60} min"
     return f"{s // 60} min {s % 60} sec"
 
 
@@ -25,38 +29,80 @@ def format_long(total_sec: float) -> str:
 class GiveawayEvent:
     event_id: str
     group_id: int
+    mode: str  # "still" or "race"
     prize: str
-    hold_duration_sec: int
-    ends_at: float
+    duration_sec: int  # hold duration for still, total duration for race
+    ends_at: float  # next expiration timestamp
     started_by: int
     banner_message_id: int | None = None
+    pinned: bool = False
+    active: bool = True
+
+    # Mode "still" fields:
     leader_id: int | None = None
     leader_username: str | None = None
-    active: bool = True
+
+    # Mode "race" fields:
+    race_counts: dict[int, dict[str, object]] | None = None
+    last_banner_update: float = 0.0
 
 
 def render_banner(ev: GiveawayEvent, now: float | None = None) -> str:
     cur = now if now is not None else time.time()
     remaining = max(0, int(ev.ends_at - cur))
+
+    if ev.mode == "race":
+        sorted_racers = sorted(
+            (ev.race_counts or {}).values(),
+            key=lambda r: int(r.get("count", 0)),
+            reverse=True,
+        )[:5]
+        if sorted_racers:
+            leader_lines = []
+            medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
+            for idx, r in enumerate(sorted_racers):
+                medal = medals[idx] if idx < len(medals) else f"{idx + 1}."
+                uname = (
+                    f"@{html.escape(str(r['username']))}"
+                    if r.get("username")
+                    else html.escape(str(r.get("first_name", "Member")))
+                )
+                leader_lines.append(f"{medal} {uname} — <b>{r.get('count', 0)}</b> msgs")
+            board_text = "\n".join(leader_lines)
+        else:
+            board_text = "<i>Waiting for first messages in the race...</i>"
+
+        return (
+            "🏁 <b>Chat Race LIVE!</b>\n"
+            "──────────────────\n"
+            f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
+            f"⏱ <b>Ends in:</b> <b>{format_short(remaining)}</b> (Total: {format_short(ev.duration_sec)})\n"
+            "💬 <b>Objective:</b> Send the most messages before timer expires!\n\n"
+            f"<b>🏆 Current Standings:</b>\n{board_text}\n"
+            "──────────────────\n"
+            "<i>Admins &amp; owners excluded. Start chatting to climb the leaderboard!</i>"
+        )
+
+    # Mode "still" (Staying Still / Hold the Lead)
     if ev.leader_username:
         leader_line = (
-            f"👑 <b>Leader:</b> @{html.escape(ev.leader_username)} · "
+            f"👑 <b>Current Leader:</b> @{html.escape(ev.leader_username)} · "
             f"<b>{format_short(remaining)}</b> left"
         )
     else:
         leader_line = (
-            f"👑 <b>Leader:</b> Waiting for first message... · "
+            f"👑 <b>Current Leader:</b> Waiting for first message... · "
             f"<b>{format_short(remaining)}</b> left"
         )
     return (
-        "🎉 <b>Event is LIVE!</b>\n"
+        "⏳ <b>Staying Still LIVE!</b>\n"
         "──────────────────\n"
         f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
-        f"⏱ <b>Hold the lead for:</b> {format_short(ev.hold_duration_sec)}\n"
+        f"⏱ <b>Hold the lead for:</b> {format_short(ev.duration_sec)}\n"
         "⭐ <b>1 message =</b> Take the lead\n"
         f"{leader_line}\n"
         "──────────────────\n"
-        "Jump into the chat and take the top spot!"
+        "<i>Admins &amp; owners excluded. Hold without interruption to win!</i>"
     )
 
 
@@ -81,16 +127,23 @@ class GiveawayService:
         return ev if ev and ev.active else None
 
     def start_event(
-        self, group_id: int, prize: str, hold_duration_sec: int, started_by: int
+        self,
+        group_id: int,
+        prize: str,
+        duration_sec: int,
+        started_by: int,
+        mode: str = "still",
     ) -> GiveawayEvent:
         now = time.time()
         ev = GiveawayEvent(
             event_id=f"ev_{int(now * 1000)}",
             group_id=group_id,
+            mode=mode,
             prize=prize,
-            hold_duration_sec=hold_duration_sec,
-            ends_at=now + hold_duration_sec,
+            duration_sec=duration_sec,
+            ends_at=now + duration_sec,
             started_by=started_by,
+            race_counts={} if mode == "race" else None,
         )
         self._events[group_id] = ev
         return ev
@@ -103,16 +156,57 @@ class GiveawayService:
         self._events.pop(group_id, None)
         return ev
 
-    async def handle_message_lead(
-        self, bot: Bot, group_id: int, user_id: int, username: str
+    async def handle_message_event(
+        self,
+        bot: Bot,
+        group_id: int,
+        user_id: int,
+        username: str | None,
+        first_name: str | None = None,
     ) -> None:
         ev = self.get_active(group_id)
-        if not ev or ev.leader_id == user_id:
+        if not ev:
             return
+
+        if ev.mode == "race":
+            if ev.race_counts is None:
+                ev.race_counts = {}
+            entry = ev.race_counts.setdefault(
+                user_id,
+                {"username": username, "first_name": first_name or "Member", "count": 0},
+            )
+            entry["count"] = int(entry["count"]) + 1
+            if username:
+                entry["username"] = username
+            if first_name:
+                entry["first_name"] = first_name
+
+            now = time.time()
+            total_msgs = sum(int(r.get("count", 0)) for r in ev.race_counts.values())
+            # Rate-limit banner edits to avoid Telegram rate limits
+            if ev.banner_message_id and (
+                now - ev.last_banner_update >= 10 or total_msgs % 5 == 0
+            ):
+                ev.last_banner_update = now
+                try:
+                    await bot.edit_message_text(
+                        chat_id=group_id,
+                        message_id=ev.banner_message_id,
+                        text=render_banner(ev, now),
+                        reply_markup=owner_end_keyboard(ev.event_id),
+                    )
+                except TelegramAPIError:
+                    pass
+            return
+
+        # Mode "still"
+        if ev.leader_id == user_id:
+            return
+
         prev_leader = ev.leader_username
         ev.leader_id = user_id
-        ev.leader_username = username
-        ev.ends_at = time.time() + ev.hold_duration_sec
+        ev.leader_username = username or first_name or f"User{user_id}"
+        ev.ends_at = time.time() + ev.duration_sec
 
         if ev.banner_message_id:
             try:
@@ -128,18 +222,23 @@ class GiveawayService:
         if prev_leader:
             alert = (
                 f"⏱ @{html.escape(prev_leader)} <b>lost the lead!</b>\n\n"
-                f"@{html.escape(username)} has taken the top spot!\n\n"
-                f"🏴 Event ends in: <b>{format_long(ev.hold_duration_sec)}</b>"
+                f"@{html.escape(ev.leader_username)} has taken the top spot!\n\n"
+                f"🏴 Event ends in: <b>{format_long(ev.duration_sec)}</b>"
             )
         else:
             alert = (
-                f"⏱ @{html.escape(username)} <b>took the first lead!</b>\n\n"
-                f"🏴 Event ends in: <b>{format_long(ev.hold_duration_sec)}</b>"
+                f"⏱ @{html.escape(ev.leader_username)} <b>took the first lead!</b>\n\n"
+                f"🏴 Event ends in: <b>{format_long(ev.duration_sec)}</b>"
             )
         try:
             await bot.send_message(chat_id=group_id, text=alert)
         except TelegramAPIError as exc:
             logger.warning("Failed to post lead alert in %s: %s", group_id, exc)
+
+    async def handle_message_lead(
+        self, bot: Bot, group_id: int, user_id: int, username: str
+    ) -> None:
+        await self.handle_message_event(bot, group_id, user_id, username)
 
     async def process_finished(self, bot: Bot) -> None:
         now = time.time()
@@ -147,30 +246,78 @@ class GiveawayService:
         for ev in finished:
             ev.active = False
             self._events.pop(ev.group_id, None)
-            if ev.leader_username:
-                banner_done = (
-                    "🏁 <b>Event ENDED!</b>\n"
-                    "──────────────────\n"
-                    f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
-                    f"🏆 <b>Winner:</b> @{html.escape(ev.leader_username)}"
+
+            # Unpin banner message
+            if ev.banner_message_id:
+                try:
+                    await bot.unpin_chat_message(
+                        chat_id=ev.group_id, message_id=ev.banner_message_id
+                    )
+                except TelegramAPIError:
+                    pass
+
+            if ev.mode == "race":
+                sorted_racers = sorted(
+                    (ev.race_counts or {}).values(),
+                    key=lambda r: int(r.get("count", 0)),
+                    reverse=True,
                 )
-                announce = (
-                    "🏆 <b>Event Ended!</b>\n\n"
-                    f"@{html.escape(ev.leader_username)} held the lead for "
-                    f"<b>{format_short(ev.hold_duration_sec)}</b> and won "
-                    f"<b>{html.escape(ev.prize)}</b>!"
-                )
+                if sorted_racers and int(sorted_racers[0].get("count", 0)) > 0:
+                    winner = sorted_racers[0]
+                    w_uname = (
+                        f"@{html.escape(str(winner['username']))}"
+                        if winner.get("username")
+                        else html.escape(str(winner.get("first_name", "Winner")))
+                    )
+                    w_msgs = winner.get("count", 0)
+
+                    banner_done = (
+                        "🏁 <b>Chat Race ENDED!</b>\n"
+                        "──────────────────\n"
+                        f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
+                        f"🏆 <b>Winner:</b> {w_uname} with <b>{w_msgs}</b> messages!"
+                    )
+                    announce = (
+                        "🏆 <b>Chat Race Finished!</b>\n\n"
+                        f"Congratulations {w_uname}! You won the race with "
+                        f"<b>{w_msgs}</b> messages and won <b>{html.escape(ev.prize)}</b>!"
+                    )
+                else:
+                    banner_done = (
+                        "🏁 <b>Chat Race ENDED!</b>\n"
+                        "──────────────────\n"
+                        f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
+                        "No winner (no messages recorded during race)."
+                    )
+                    announce = (
+                        f"🏁 <b>Chat Race Ended!</b> No eligible messages were received for "
+                        f"<b>{html.escape(ev.prize)}</b>."
+                    )
             else:
-                banner_done = (
-                    "🏁 <b>Event ENDED!</b>\n"
-                    "──────────────────\n"
-                    f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
-                    "No winner (no messages sent)."
-                )
-                announce = (
-                    f"🏁 <b>Event Ended!</b> No messages were received for "
-                    f"<b>{html.escape(ev.prize)}</b>."
-                )
+                if ev.leader_username:
+                    banner_done = (
+                        "🏁 <b>Staying Still ENDED!</b>\n"
+                        "──────────────────\n"
+                        f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
+                        f"🏆 <b>Winner:</b> @{html.escape(ev.leader_username)}"
+                    )
+                    announce = (
+                        "🏆 <b>Staying Still Ended!</b>\n\n"
+                        f"@{html.escape(ev.leader_username)} held the lead for "
+                        f"<b>{format_short(ev.duration_sec)}</b> without interruption and won "
+                        f"<b>{html.escape(ev.prize)}</b>!"
+                    )
+                else:
+                    banner_done = (
+                        "🏁 <b>Staying Still ENDED!</b>\n"
+                        "──────────────────\n"
+                        f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
+                        "No winner (no messages sent)."
+                    )
+                    announce = (
+                        f"🏁 <b>Event Ended!</b> No messages were received for "
+                        f"<b>{html.escape(ev.prize)}</b>."
+                    )
 
             if ev.banner_message_id:
                 try:

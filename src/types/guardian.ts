@@ -124,6 +124,7 @@ export interface ChatMessage {
 export interface GiveawayEvent {
   id: string;
   groupId: number;
+  mode?: 'still' | 'race';
   prize: string;
   holdDurationSec: number;
   endsAt: number;
@@ -131,7 +132,9 @@ export interface GiveawayEvent {
   leaderUsername: string | null;
   startedBy: number;
   bannerMsgId: number;
+  pinned?: boolean;
   active: boolean;
+  raceCounts?: Record<number, { username: string | null; firstName: string; count: number }>;
 }
 
 export interface DailyGiveawayConfig {

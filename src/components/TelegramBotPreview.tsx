@@ -92,18 +92,41 @@ function formatCountdownLong(totalSec: number): string {
 
 function buildLiveEventText(ev: GiveawayEvent, nowMs: number): string {
   const remaining = Math.max(0, Math.ceil((ev.endsAt - nowMs) / 1000));
+  if (ev.mode === 'race') {
+    const racers = Object.values(ev.raceCounts || {}).sort((a, b) => b.count - a.count).slice(0, 5);
+    const standings =
+      racers.length > 0
+        ? racers
+            .map(
+              (r, i) =>
+                `${i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `${i + 1}.`} @${r.username || r.firstName} — **${r.count}** msgs`
+            )
+            .join('\n')
+        : '_Waiting for first messages in the race..._';
+    return (
+      `🏁 **Chat Race LIVE!**\n` +
+      `──────────────────\n` +
+      `🎁 **Prize:** ${ev.prize}\n` +
+      `⏱ **Ends in:** **${formatCountdown(remaining)}** (Total: ${formatCountdown(ev.holdDurationSec)})\n` +
+      `💬 **Objective:** Send the most messages before timer expires!\n\n` +
+      `**🏆 Current Standings:**\n${standings}\n` +
+      `──────────────────\n` +
+      `_Admins & owners excluded. Start chatting to climb the leaderboard!_`
+    );
+  }
+
   const leaderLine = ev.leaderUsername
     ? `👑 **Leader:** @${ev.leaderUsername} · **${formatCountdown(remaining)}** left`
     : `👑 **Leader:** Waiting for first message... · **${formatCountdown(remaining)}** left`;
   return (
-    `🎉 **Event is LIVE!**\n` +
+    `⏳ **Staying Still LIVE!**\n` +
     `──────────────────\n` +
     `🎁 **Prize:** ${ev.prize}\n` +
     `⏱ **Hold the lead for:** ${formatCountdown(ev.holdDurationSec)}\n` +
     `⭐ **1 message =** Take the lead\n` +
     `${leaderLine}\n` +
     `──────────────────\n` +
-    `Jump into the chat and take the top spot!`
+    `_Admins & owners excluded. Hold without interruption to win!_`
   );
 }
 
@@ -2330,8 +2353,21 @@ export default function TelegramBotPreview() {
     const liveEvent = giveaways.find((ev) => ev.groupId === activeGroup.groupId && ev.active);
     const updateGiveawayLead = () => {
       if (!liveEvent) return;
-      if (liveEvent.leaderId === sender.id) return;
       const now = Date.now();
+      if (liveEvent.mode === 'race') {
+        const counts = { ...(liveEvent.raceCounts || {}) };
+        const cur = counts[sender.id] || { username: sender.username, firstName: sender.firstName, count: 0 };
+        counts[sender.id] = { ...cur, count: cur.count + 1 };
+        const updatedEv: GiveawayEvent = { ...liveEvent, raceCounts: counts };
+        setGiveaways((prev) => prev.map((ev) => (ev.id === liveEvent.id ? updatedEv : ev)));
+        setMessages((prev) =>
+          prev.map((m) => (m.id === liveEvent.bannerMsgId ? { ...m, text: buildLiveEventText(updatedEv, now) } : m))
+        );
+        return;
+      }
+
+      // Mode "still"
+      if (liveEvent.leaderId === sender.id) return;
       const prevLeader = liveEvent.leaderUsername;
       const updatedEv: GiveawayEvent = {
         ...liveEvent,
@@ -2350,9 +2386,8 @@ export default function TelegramBotPreview() {
     };
 
     // ALL moderation restrictions are strictly bypassed for admins and owners
+    // Admins and owners are strictly EXCLUDED from giveaway races and lead tracking
     if (isPrivilegedRole(sender.role)) {
-      recordDailyChatCount(activeGroup.groupId, sender);
-      updateGiveawayLead();
       return;
     }
 

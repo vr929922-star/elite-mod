@@ -2628,49 +2628,216 @@ async def cb_pick_group(callback: CallbackQuery, session: AsyncSession) -> None:
     await callback.answer(f"Selected {title}")
 
 
-@router.message(Command("giveaway", "event"))
-async def cmd_giveaway(message: Message, session: AsyncSession) -> None:
-    target = await _resolve_dm_group(message, session)
-    if not target:
-        return
-    group, _ = target
-    if giveaway_service.get_active(group.group_id):
-        await message.reply(
-            f"An event is already live in <b>{html.escape(group.title)}</b>. Use /endgiveaway first."
-        )
-        return
+def _giveaway_mode_keyboard(group_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⏳ Staying Still (Hold Lead)",
+                    callback_data=f"gw:mode:{group_id}:still",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🏁 Chat Race (Most Messages)",
+                    callback_data=f"gw:mode:{group_id}:race",
+                )
+            ],
+            [InlineKeyboardButton(text="Cancel", callback_data="gw:cancel")],
+        ]
+    )
 
-    parts = (message.text or "").split()[1:]
-    parsed_dur = parse_duration(parts[0]) if parts else None
-    hold_sec = parsed_dur if parsed_dur and 10 <= parsed_dur <= 3600 else 120
-    prize_parts = parts[1:] if parsed_dur else parts
-    prize = " ".join(prize_parts).strip() or "300 stars"
+
+def _giveaway_duration_keyboard(group_id: int, mode: str) -> InlineKeyboardMarkup:
+    if mode == "still":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="30s", callback_data=f"gw:dur:{group_id}:30"),
+                    InlineKeyboardButton(text="1m", callback_data=f"gw:dur:{group_id}:60"),
+                    InlineKeyboardButton(text="2m", callback_data=f"gw:dur:{group_id}:120"),
+                ],
+                [
+                    InlineKeyboardButton(text="3m", callback_data=f"gw:dur:{group_id}:180"),
+                    InlineKeyboardButton(text="5m", callback_data=f"gw:dur:{group_id}:300"),
+                    InlineKeyboardButton(text="10m", callback_data=f"gw:dur:{group_id}:600"),
+                ],
+                [
+                    InlineKeyboardButton(text="« Back", callback_data=f"gw:step_mode:{group_id}"),
+                    InlineKeyboardButton(text="Cancel", callback_data="gw:cancel"),
+                ],
+            ]
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="30m", callback_data=f"gw:dur:{group_id}:1800"),
+                InlineKeyboardButton(text="1h", callback_data=f"gw:dur:{group_id}:3600"),
+                InlineKeyboardButton(text="2h", callback_data=f"gw:dur:{group_id}:7200"),
+            ],
+            [
+                InlineKeyboardButton(text="4h", callback_data=f"gw:dur:{group_id}:14400"),
+                InlineKeyboardButton(text="6h", callback_data=f"gw:dur:{group_id}:21600"),
+                InlineKeyboardButton(text="12h", callback_data=f"gw:dur:{group_id}:43200"),
+                InlineKeyboardButton(text="24h", callback_data=f"gw:dur:{group_id}:86400"),
+            ],
+            [
+                InlineKeyboardButton(text="« Back", callback_data=f"gw:step_mode:{group_id}"),
+                InlineKeyboardButton(text="Cancel", callback_data="gw:cancel"),
+            ],
+        ]
+    )
+
+
+def _giveaway_prize_keyboard(group_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="100⭐", callback_data=f"gw:prz:{group_id}:100 stars"),
+                InlineKeyboardButton(text="250⭐", callback_data=f"gw:prz:{group_id}:250 stars"),
+                InlineKeyboardButton(text="300⭐", callback_data=f"gw:prz:{group_id}:300 stars"),
+            ],
+            [
+                InlineKeyboardButton(text="500⭐", callback_data=f"gw:prz:{group_id}:500 stars"),
+                InlineKeyboardButton(text="1000⭐", callback_data=f"gw:prz:{group_id}:1000 stars"),
+                InlineKeyboardButton(text="✍️ Custom Prize", callback_data=f"gw:prz:{group_id}:custom"),
+            ],
+            [
+                InlineKeyboardButton(text="« Back", callback_data=f"gw:step_dur:{group_id}"),
+                InlineKeyboardButton(text="Cancel", callback_data="gw:cancel"),
+            ],
+        ]
+    )
+
+
+def _giveaway_confirm_keyboard(group_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🚀 Launch Giveaway", callback_data=f"gw:launch:{group_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="« Back", callback_data=f"gw:step_prize:{group_id}"),
+                InlineKeyboardButton(text="Cancel", callback_data="gw:cancel"),
+            ],
+        ]
+    )
+
+
+async def _launch_giveaway_event(
+    bot: Bot,
+    group: Group,
+    mode: str,
+    duration_sec: int,
+    prize: str,
+    started_by: int,
+) -> tuple[bool, str, object]:
+    if giveaway_service.get_active(group.group_id):
+        return False, f"An event is already live in <b>{html.escape(group.title)}</b>. Use /endgiveaway first.", None
 
     ev = giveaway_service.start_event(
         group_id=group.group_id,
         prize=prize,
-        hold_duration_sec=hold_sec,
-        started_by=message.from_user.id if message.from_user else 0,
+        duration_sec=duration_sec,
+        started_by=started_by,
+        mode=mode,
     )
     try:
-        banner_msg = await message.bot.send_message(
+        banner_msg = await bot.send_message(
             chat_id=group.group_id,
             text=render_banner(ev),
             reply_markup=owner_end_keyboard(ev.event_id),
         )
     except TelegramAPIError as exc:
         giveaway_service.cancel_event(group.group_id)
+        return False, f"Could not post giveaway banner in <b>{html.escape(group.title)}</b>: {html.escape(str(exc))}", None
+
+    ev.banner_message_id = banner_msg.message_id
+
+    # Broadcast and PIN banner message in the group chat
+    try:
+        await bot.pin_chat_message(
+            chat_id=group.group_id,
+            message_id=banner_msg.message_id,
+            disable_notification=False,
+        )
+        ev.pinned = True
+    except TelegramAPIError as exc:
+        logger.warning("Could not pin giveaway banner in %s: %s", group.group_id, exc)
+
+    mode_label = "⏳ Staying Still" if mode == "still" else "🏁 Chat Race"
+    confirm_text = (
+        f"🚀 <b>Live Giveaway Started in {html.escape(group.title)}!</b>\\n\\n"
+        f"• <b>Mode:</b> {mode_label}\\n"
+        f"• <b>Prize:</b> {html.escape(ev.prize)}\\n"
+        f"• <b>Duration:</b> {format_short(duration_sec)}\\n"
+        f"📌 <i>Banner broadcasted and pinned in group chat.</i>\\n"
+        f"<i>Admins and owners are excluded from winning.</i>"
+    )
+    return True, confirm_text, ev
+
+
+@router.message(Command("giveaway", "event"))
+async def cmd_giveaway(message: Message, session: AsyncSession) -> None:
+    target = await _resolve_dm_group(message, session)
+    if not target or not message.from_user:
+        return
+    group, _ = target
+
+    parts = (message.text or "").split()[1:]
+    if not parts:
+        GIVEAWAY_WIZARD[message.from_user.id] = {
+            "group_id": group.group_id,
+            "group_title": group.title,
+            "step": "mode",
+            "mode": "still",
+            "duration_sec": 120,
+            "prize": "300 stars",
+        }
         await message.reply(
-            f"Could not post giveaway banner in <b>{html.escape(group.title)}</b>: {html.escape(str(exc))}"
+            f"🎁 <b>Launch a Live Giveaway</b> — <b>{html.escape(group.title)}</b>\\n\\n"
+            f"Choose the giveaway competition mode:\\n\\n"
+            f"• ⏳ <b>Staying Still:</b> Members message to take the lead. Hold without interruption to win!\\n"
+            f"• 🏁 <b>Chat Race:</b> Members race to send the most messages before timer expires!\\n\\n"
+            f"<i>Admins and owners are automatically excluded from participating.</i>",
+            reply_markup=_giveaway_mode_keyboard(group.group_id),
         )
         return
-    ev.banner_message_id = banner_msg.message_id
-    await message.reply(
-        f"🚀 Live giveaway started in <b>{html.escape(group.title)}</b>!\\n"
-        f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\\n"
-        f"⏱ <b>Hold timer:</b> {hold_sec}s",
-        reply_markup=owner_end_keyboard(ev.event_id),
+
+    mode = "still"
+    dur_token = parts[0]
+    prize_tokens = parts[1:]
+
+    if parts[0].lower() in {"still", "hold", "stay", "staying"}:
+        mode = "still"
+        dur_token = parts[1] if len(parts) > 1 else "2m"
+        prize_tokens = parts[2:] if len(parts) > 2 else []
+    elif parts[0].lower() in {"race", "msgs", "activity"}:
+        mode = "race"
+        dur_token = parts[1] if len(parts) > 1 else "2h"
+        prize_tokens = parts[2:] if len(parts) > 2 else []
+
+    parsed_dur = parse_duration(dur_token)
+    if mode == "still":
+        duration_sec = parsed_dur if parsed_dur and 10 <= parsed_dur <= 86400 else 120
+    else:
+        duration_sec = parsed_dur if parsed_dur and 60 <= parsed_dur <= 604800 else 7200
+
+    prize = " ".join(prize_tokens).strip() or "300 stars"
+    ok, text, ev = await _launch_giveaway_event(
+        bot=message.bot,
+        group=group,
+        mode=mode,
+        duration_sec=duration_sec,
+        prize=prize,
+        started_by=message.from_user.id,
     )
+    if not ok:
+        await message.reply(text)
+        return
+
+    markup = owner_end_keyboard(ev.event_id) if ev else None
+    await message.reply(text, reply_markup=markup)
 
 
 @router.message(Command("endgiveaway"))
@@ -2684,6 +2851,12 @@ async def cmd_end_giveaway(message: Message, session: AsyncSession) -> None:
         await message.reply(f"No active giveaway event in <b>{html.escape(group.title)}</b>.")
         return
     if ev.banner_message_id:
+        try:
+            await message.bot.unpin_chat_message(
+                chat_id=group.group_id, message_id=ev.banner_message_id
+            )
+        except Exception:
+            pass
         try:
             await message.bot.edit_message_text(
                 chat_id=group.group_id,
@@ -2719,6 +2892,12 @@ async def cb_end_giveaway(callback: CallbackQuery) -> None:
         await callback.answer("Event already ended.", show_alert=True)
         return
     if ev.banner_message_id:
+        try:
+            await callback.bot.unpin_chat_message(
+                chat_id=group_id, message_id=ev.banner_message_id
+            )
+        except Exception:
+            pass
         try:
             await callback.bot.edit_message_text(
                 chat_id=group_id,

@@ -845,6 +845,25 @@ async def on_my_chat_member(
         await repo.get_or_create_group_settings(
             event.chat.id, event.chat.title or "Group", event.chat.username
         )
+        from config import get_settings
+        cfg = get_settings()
+        handle_link = (
+            f"@{html.escape(event.chat.username)} (https://t.me/{html.escape(event.chat.username)})"
+            if event.chat.username
+            else "Private Group"
+        )
+        notice = (
+            f"🛡 <b>Group Connected!</b>\n"
+            f"• <b>Title:</b> {html.escape(event.chat.title or 'Group')}\n"
+            f"• <b>Handle/Link:</b> {handle_link}\n"
+            f"• <b>Chat ID:</b> <code>{event.chat.id}</code>\n"
+            f"• <b>Status:</b> Connected"
+        )
+        for admin_id in cfg.super_admin_ids:
+            try:
+                await event.bot.send_message(admin_id, notice)
+            except TelegramAPIError:
+                pass
     elif new_status in {"left", "kicked"}:
         await repo.set_group_active(event.chat.id, False)
 
@@ -964,16 +983,11 @@ async def inspect_group_message(
     from modules.giveaway.daily_stars import utc_day_key
 
     # ALL moderation restrictions are strictly bypassed for admins and owners
+    # Admins and owners are strictly EXCLUDED from giveaway races and hold-the-lead contests
     if is_admin:
         if text:
-            await repo.increment_daily_chat(
-                message.chat.id, utc_day_key(), message.from_user.id, message.from_user.username, message.from_user.first_name
-            )
             record_summary_message(
                 message.chat.id, message.from_user.id, message.from_user.first_name, text
-            )
-            await giveaway_service.handle_message_lead(
-                message.bot, message.chat.id, message.from_user.id, username
             )
         return
 
@@ -1089,6 +1103,6 @@ async def inspect_group_message(
         record_summary_message(
             message.chat.id, message.from_user.id, message.from_user.first_name, text
         )
-        await giveaway_service.handle_message_lead(
-            message.bot, message.chat.id, message.from_user.id, username
+        await giveaway_service.handle_message_event(
+            message.bot, message.chat.id, message.from_user.id, username, message.from_user.first_name
         )
