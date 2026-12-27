@@ -49,12 +49,6 @@ def settings_keyboard(cfg: GroupSettings) -> InlineKeyboardMarkup:
                     callback_data="cfg:toggle:captcha_enabled",
                 ),
                 InlineKeyboardButton(
-                    text=f"English-Only: {state(cfg.english_only_enabled)}",
-                    callback_data="cfg:toggle:english_only_enabled",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
                     text=f"Chat Lock: {state(cfg.chat_locked)}",
                     callback_data="cfg:toggle:chat_locked",
                 ),

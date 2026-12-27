@@ -93,6 +93,10 @@ class AntiSpamService:
         else:
             now = time.time()
             cutoff = now - repeat_window_sec
+            if len(self._mem_repeats) > 2000:
+                stale = [k for k, v in self._mem_repeats.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._mem_repeats.pop(k, None)
             win = self._mem_repeats[key]
             while win and win[0] <= cutoff:
                 win.popleft()
@@ -161,6 +165,10 @@ class AntiFloodService:
             _, _, count, _ = await pipe.execute()
             current = int(count)
         else:
+            if len(self._mem_windows) > 2000:
+                stale = [k for k, v in self._mem_windows.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._mem_windows.pop(k, None)
             win = self._mem_windows[key]
             while win and win[0] <= cutoff:
                 win.popleft()
@@ -288,6 +296,7 @@ class AntiLinkService:
     summary: 'Join-velocity raid detector with automatic temporary lockdowns and persistent DB expiration.',
     content: `from __future__ import annotations
 
+from collections import defaultdict, deque
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -309,7 +318,9 @@ class RaidVerdict:
 
 
 class AntiRaidService:
-    def __init__(self, redis: Redis, prefix: str = "tgg") -> None:
+    _mem_joins: dict[int, deque[float]] = defaultdict(deque)
+
+    def __init__(self, redis: Redis | None = None, prefix: str = "tgg") -> None:
         self.redis = redis
         self.prefix = prefix
 
@@ -322,16 +333,23 @@ class AntiRaidService:
         ts = now if now is not None else time.time()
         cutoff = ts - settings.antiraid_window_sec
         key = f"{self.prefix}:raid:{settings.group_id}"
-        member = f"{ts:.6f}:{uuid.uuid4().hex[:6]}"
 
-        pipe = self.redis.pipeline(transaction=True)
-        pipe.zremrangebyscore(key, 0, cutoff)
-        pipe.zadd(key, {member: ts})
-        pipe.zcard(key)
-        pipe.expire(key, settings.antiraid_window_sec + 30)
-        _, _, count, _ = await pipe.execute()
+        if self.redis is not None:
+            member = f"{ts:.6f}:{uuid.uuid4().hex[:6]}"
+            pipe = self.redis.pipeline(transaction=True)
+            pipe.zremrangebyscore(key, 0, cutoff)
+            pipe.zadd(key, {member: ts})
+            pipe.zcard(key)
+            pipe.expire(key, settings.antiraid_window_sec + 30)
+            _, _, count, _ = await pipe.execute()
+            join_count = int(count)
+        else:
+            win = self._mem_joins[settings.group_id]
+            while win and win[0] <= cutoff:
+                win.popleft()
+            win.append(ts)
+            join_count = len(win)
 
-        join_count = int(count)
         if join_count < settings.antiraid_join_threshold:
             return RaidVerdict(
                 triggered=False,
@@ -354,7 +372,10 @@ class AntiRaidService:
             lockdown_until=lockdown_until,
             triggered_captcha=settings.antiraid_enable_captcha,
         )
-        await self.redis.delete(key)
+        if self.redis is not None:
+            await self.redis.delete(key)
+        else:
+            self._mem_joins.pop(settings.group_id, None)
         return RaidVerdict(
             triggered=True,
             join_count=join_count,
@@ -390,7 +411,7 @@ from datetime import datetime, timezone
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import CaptchaSession
@@ -441,12 +462,28 @@ class CaptchaService:
             CaptchaSession.status == "pending",
         )
         row = (await session.execute(stmt)).scalar_one_or_none()
-        if row is None or row.expires_at <= now:
-            if row is not None:
-                row.status = "expired"
+        if row is None:
+            return False
+        expires_at = (
+            row.expires_at
+            if row.expires_at.tzinfo is not None
+            else row.expires_at.replace(tzinfo=timezone.utc)
+        )
+        if expires_at <= now:
+            row.status = "expired"
             return False
 
         row.status = "verified"
+        await session.execute(
+            update(CaptchaSession)
+            .where(
+                CaptchaSession.group_id == group_id,
+                CaptchaSession.user_id == user_id,
+                CaptchaSession.status == "pending",
+                CaptchaSession.id != row.id,
+            )
+            .values(status="superseded")
+        )
         await session.flush()
         return True
 
@@ -627,6 +664,23 @@ class WelcomeService:
             .replace("{group_name}", safe_group)
             .replace("{user_id}", str(user_id))
         )
+
+    def render(
+        self,
+        template: str,
+        username: str | None,
+        first_name: str,
+        user_id: int,
+        group_title: str = "",
+        group_name: str = "",
+    ) -> str:
+        return self.render_template(
+            template=template,
+            username=username,
+            first_name=first_name,
+            user_id=user_id,
+            group_name=group_title or group_name,
+        )
 `,
   },
   {
@@ -697,65 +751,13 @@ class ModLogService:
 `,
   },
   {
-    path: 'tg_guardian/modules/englishonly/service.py',
-    language: 'python',
-    category: 'Modules',
-    summary: 'Strict English-only detector blocking non-Latin scripts, diacritics, and mixed/romanized phrases without warning or mentioning the user.',
-    content: `from __future__ import annotations
-
-import re
-from dataclasses import dataclass
-
-NON_LATIN_SCRIPT_RE = re.compile(
-    r"[\\u0370-\\u03FF\\u0400-\\u052F\\u0590-\\u06FF\\u0750-\\u077F\\u0900-\\u0D7F"
-    r"\\u0E00-\\u0E7F\\u1100-\\u11FF\\u3040-\\u30FF\\u3130-\\u318F\\u3400-\\u9FFF\\uAC00-\\uD7AF]"
-)
-NON_ENGLISH_LATIN_RE = re.compile(
-    r"[àáâãäåçèéêëìíîïñòóôõöøùúûüýÿāăąćčďđēĕėęěğģīĭįıķĺļľłńņňōŏőœŕŗřśŝşšţťūŭůűųźżžßđơư]",
-    re.IGNORECASE,
-)
-NON_ENGLISH_ROMANIZED_RE = re.compile(
-    r"\\b(kaise|kaisa|kaisi|kya|bhai|yaar|nahi|nhi|haan|accha|achha|mera|meri|tera|teri|"
-    r"tum|aap|bahut|samajh|karo|karna|chalo|abhi|kidhar|kahan|kyun|kyu|thik|theek|mujhe|"
-    r"tumhe|wala|wali|bhi|sirf|arre|arey|paisa|paisay|dost|namaste|shukriya|hola|"
-    r"como\\s+estas|gracias|por\\s+favor|amigo|bonjour|merci|salut|pourquoi|oui|hallo|"
-    r"danke|bitte|obrigado|obrigada|ciao|grazie|privet|spasibo|habibi|wallah|inshallah|"
-    r"mashallah|salam|shukran|terima\\s+kasih|selamat|merhaba|tesekkur|kamusta|salamat|"
-    r"konnichiwa|arigato|annyeong|ni\\s+hao|xie\\s+xie)\\b",
-    re.IGNORECASE,
-)
-STRIP_ALLOWED_RE = re.compile(r"https?://\\S+|@[a-zA-Z0-9_]+|[\\d\\s\\W]+", re.UNICODE)
-
-
-@dataclass(frozen=True)
-class EnglishVerdict:
-    is_non_english: bool
-    reason: str = ""
-
-
-class EnglishOnlyService:
-    def inspect(self, text: str) -> EnglishVerdict:
-        cleaned = text.strip()
-        if not cleaned or cleaned.startswith("/"):
-            return EnglishVerdict(is_non_english=False)
-        if not STRIP_ALLOWED_RE.sub("", cleaned):
-            return EnglishVerdict(is_non_english=False)
-        if NON_LATIN_SCRIPT_RE.search(cleaned):
-            return EnglishVerdict(is_non_english=True, reason="non_latin_script")
-        if NON_ENGLISH_LATIN_RE.search(cleaned):
-            return EnglishVerdict(is_non_english=True, reason="non_english_diacritic")
-        if NON_ENGLISH_ROMANIZED_RE.search(cleaned):
-            return EnglishVerdict(is_non_english=True, reason="mixed_or_romanized_language")
-        return EnglishVerdict(is_non_english=False)
-`,
-  },
-  {
     path: 'tg_guardian/modules/summary/service.py',
     language: 'python',
     category: 'Modules',
     summary: 'Deterministic offline-to-online chat recap with Redis shared-timeline flood prevention.',
     content: `from __future__ import annotations
 
+import html
 import re
 import time
 from collections import Counter
@@ -853,24 +855,28 @@ class ChatSummaryService:
         sections: list[str] = []
         for topic in main_topics:
             freq = Counter(kw for e in topic["items"] for kw in self._keywords(e.text))
-            title = " ".join(w.capitalize() for w, _ in freq.most_common(3)) or "Group Discussion"
+            title = html.escape(
+                " ".join(w.capitalize() for w, _ in freq.most_common(3)) or "Group Discussion"
+            )
             first, last = topic["items"][0], topic["items"][-1]
             verb = "asked about" if "?" in first.text else "brought up"
-            opener = self._shorten(first.text)
+            opener = html.escape(self._shorten(first.text))
+            first_name = html.escape(first.sender_name)
+            last_name = html.escape(last.sender_name)
             if len(topic["items"]) == 1:
-                body = f"<b>{first.sender_name}</b> {verb} \\"{opener}.\\""
+                body = f"<b>{first_name}</b> {verb} \\"{opener}.\\""
             else:
-                follow = self._shorten(last.text)
+                follow = html.escape(self._shorten(last.text))
                 if last.sender_name == first.sender_name:
-                    body = f"<b>{first.sender_name}</b> {verb} \\"{opener}\\" and added \\"{follow}.\\""
+                    body = f"<b>{first_name}</b> {verb} \\"{opener}\\" and added \\"{follow}.\\""
                 else:
                     reply_verb = "asked" if "?" in last.text else "noted"
-                    body = f"<b>{first.sender_name}</b> {verb} \\"{opener}.\\" <b>{last.sender_name}</b> {reply_verb} \\"{follow}.\\""
+                    body = f"<b>{first_name}</b> {verb} \\"{opener}.\\" <b>{last_name}</b> {reply_verb} \\"{follow}.\\""
             sections.append(f"📌 <b>{title}</b>\\n{body}")
 
         if remaining:
             bullets = [
-                f"• <b>{c['items'][0].sender_name}</b> mentioned \\"{self._shorten(c['items'][0].text, 68)}.\\""
+                f"• <b>{html.escape(c['items'][0].sender_name)}</b> mentioned \\"{html.escape(self._shorten(c['items'][0].text, 68))}.\\""
                 for c in remaining[:3]
             ]
             sections.append("📌 <b>Other Topics</b>\\n" + "\\n".join(bullets))
@@ -1186,6 +1192,13 @@ async def deliver_daily_payout(
     cost = max(1, min(int(cfg.daily_gift_cost), MAX_GIFT_STARS))
     comment = (cfg.daily_gift_comment or "").strip()
     gift_id = await pick_available_gift_id(bot, cost, cfg.daily_gift_id)
+    if gift_id is None:
+        return (
+            f"Could not deliver gifts: no matching Telegram Star gift found in catalog for <b>{cost}⭐</b>.\\n"
+            f"💰 Vault balance untouched: <b>{cfg.star_balance} Stars</b>.\\n"
+            "🏁 <i>This 1-day giveaway has ended. Run /startdaily to host another.</i>"
+        )
+
     delivered: list[str] = []
     skipped = 0
     failed = 0
@@ -1194,27 +1207,21 @@ async def deliver_daily_payout(
         if cfg.star_balance < cost:
             skipped += 1
             continue
-        ok = False
-        if gift_id:
-            try:
-                kwargs = {"user_id": entry.user_id, "gift_id": gift_id}
-                if comment:
-                    kwargs["text"] = comment
-                await bot.send_gift(**kwargs)
-                ok = True
-            except TelegramAPIError as exc:
-                failed += 1
-                logger.warning("send_gift failed for user %s: %s", entry.user_id, exc)
-                continue
-        else:
-            ok = True
+        try:
+            kwargs = {"user_id": entry.user_id, "gift_id": gift_id}
+            if comment:
+                kwargs["text"] = comment
+            await bot.send_gift(**kwargs)
+        except TelegramAPIError as exc:
+            failed += 1
+            logger.warning("send_gift failed for user %s: %s", entry.user_id, exc)
+            continue
 
-        if ok:
-            await repo.deduct_stars(cfg.group_id, cost)
-            handle = f"@{html.escape(entry.username)}" if entry.username else html.escape(entry.first_name)
-            delivered.append(
-                f"{len(delivered) + 1}. {handle} ({entry.message_count} msgs) → <b>{html.escape(cfg.daily_gift_label)}</b>"
-            )
+        await repo.deduct_stars(cfg.group_id, cost)
+        handle = f"@{html.escape(entry.username)}" if entry.username else html.escape(entry.first_name)
+        delivered.append(
+            f"{len(delivered) + 1}. {handle} ({entry.message_count} msgs) → <b>{html.escape(cfg.daily_gift_label)}</b>"
+        )
 
     if not delivered:
         return (

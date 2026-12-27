@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import html
-from datetime import datetime, timedelta, timezone
+import logging
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from aiogram import Bot, F, Router
+from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, ChatMemberUpdated, ChatPermissions, Message
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-import time
 from database.repositories import GuardianRepository
 from handlers.commands import record_summary_message
 from keyboards.inline import captcha_keyboard
@@ -19,7 +22,6 @@ from modules.antilink.service import AntiLinkService
 from modules.antiraid.service import AntiRaidService
 from modules.antispam.service import AntiSpamService
 from modules.captcha.service import CaptchaService
-from modules.englishonly.service import EnglishOnlyService
 from modules.filters.service import WordFilterService
 from modules.giveaway.service import giveaway_service
 from modules.logging.service import ModLogService
@@ -27,248 +29,687 @@ from modules.warnings.service import WarningService
 from modules.welcome.service import WelcomeService
 from services.duration_parser import parse_duration
 from services.moderation_service import PunishmentExecutor
+from utils.auto_delete import schedule_auto_delete
 from utils.ephemeral import delete_ephemeral_or_normal, send_ephemeral_message
 from utils.permissions import is_user_admin
 
+logger = logging.getLogger("tg_guardian.moderation")
 router = Router(name="moderation")
 modlog = ModLogService()
 welcome_svc = WelcomeService()
 antilink_svc = AntiLinkService()
-english_svc = EnglishOnlyService()
 filter_svc = WordFilterService()
 warning_svc = WarningService()
-_english_notice_ts: dict[int, float] = {}
+_recent_captcha_joins: dict[tuple[int, int], float] = {}
 
 
-def _parse_reason(text: str | None) -> str:
-    if not text:
-        return "No reason provided"
-    parts = text.split(maxsplit=1)
-    return parts[1].strip() if len(parts) > 1 else "No reason provided"
+@dataclass(frozen=True)
+class ResolvedTarget:
+    user_id: int
+    first_name: str
+    username: str | None
+    from_reply: bool = False
 
 
-@router.message(Command("warn"))
-async def cmd_warn(
-    message: Message, session: AsyncSession, redis: Redis, is_admin: bool
+def format_user_mention(user_id: int, first_name: str, username: str | None) -> str:
+    if username:
+        return f"@{html.escape(username)}"
+    label = html.escape(first_name or f"User {user_id}")
+    return f'<a href="tg://user?id={user_id}">{label}</a>'
+
+
+async def _reply_admin_auto_delete(message: Message, text: str) -> Message:
+    sent = await message.reply(text)
+    if message.chat.type in {"group", "supergroup"}:
+        schedule_auto_delete(message.bot, message.chat.id, message.message_id, sent.message_id)
+    return sent
+
+
+async def _resolve_target_and_args(
+    message: Message, session: AsyncSession
+) -> tuple[ResolvedTarget | None, str, str | None]:
+    """
+    Resolves target user from reply, text_mention, @username, or numeric user_id.
+    Returns (target, remaining_args_text, error_hint).
+    """
+    raw_text = message.text or ""
+    cmd_split = raw_text.split(maxsplit=1)
+    cmd_len = len(cmd_split[0]) if cmd_split else 0
+    rest = cmd_split[1].strip() if len(cmd_split) > 1 else ""
+    repo = GuardianRepository(session)
+
+    reply_msg = message.reply_to_message
+    if (
+        reply_msg
+        and reply_msg.from_user
+        and getattr(reply_msg, "forum_topic_created", None) is None
+    ):
+        u = reply_msg.from_user
+        await repo.upsert_user(
+            user_id=u.id,
+            first_name=u.first_name,
+            username=u.username,
+            last_name=u.last_name,
+            is_bot=u.is_bot,
+        )
+        return (
+            ResolvedTarget(
+                user_id=u.id,
+                first_name=u.first_name,
+                username=u.username,
+                from_reply=True,
+            ),
+            rest,
+            None,
+        )
+
+    for ent in message.entities or ():
+        if ent.type == "text_mention" and ent.user and ent.offset <= cmd_len + 2:
+            u = ent.user
+            await repo.upsert_user(
+                user_id=u.id,
+                first_name=u.first_name,
+                username=u.username,
+                last_name=u.last_name,
+                is_bot=u.is_bot,
+            )
+            tail = raw_text[ent.offset + ent.length :].strip()
+            return (
+                ResolvedTarget(
+                    user_id=u.id,
+                    first_name=u.first_name,
+                    username=u.username,
+                    from_reply=False,
+                ),
+                tail,
+                None,
+            )
+
+    if not rest:
+        return None, "", None
+
+    arg_parts = rest.split(maxsplit=1)
+    tok = arg_parts[0].strip()
+    tail = arg_parts[1].strip() if len(arg_parts) > 1 else ""
+
+    if tok.startswith("@") and len(tok) > 1:
+        uname = tok[1:]
+        db_user = await repo.find_user_by_username(uname)
+        if db_user:
+            return (
+                ResolvedTarget(
+                    user_id=db_user.user_id,
+                    first_name=db_user.first_name,
+                    username=db_user.username,
+                ),
+                tail,
+                None,
+            )
+        try:
+            chat = await message.bot.get_chat(tok)
+            if chat.id > 0:
+                await repo.upsert_user(
+                    user_id=chat.id,
+                    first_name=chat.first_name or uname,
+                    username=chat.username,
+                    last_name=chat.last_name,
+                )
+                return (
+                    ResolvedTarget(
+                        user_id=chat.id,
+                        first_name=chat.first_name or uname,
+                        username=chat.username,
+                    ),
+                    tail,
+                    None,
+                )
+        except TelegramAPIError:
+            pass
+        try:
+            admins = await message.bot.get_chat_administrators(message.chat.id)
+            for m in admins:
+                if m.user.username and m.user.username.lower() == uname.lower():
+                    return (
+                        ResolvedTarget(
+                            user_id=m.user.id,
+                            first_name=m.user.first_name,
+                            username=m.user.username,
+                        ),
+                        tail,
+                        None,
+                    )
+        except TelegramAPIError:
+            pass
+        return (
+            None,
+            tail,
+            f"Could not resolve @{html.escape(uname)} yet. Reply to a message from them or pass their numeric user ID.",
+        )
+
+    if tok.isdigit() and int(tok) > 0:
+        uid = int(tok)
+        try:
+            member = await message.bot.get_chat_member(message.chat.id, uid)
+            u = member.user
+            await repo.upsert_user(
+                user_id=u.id,
+                first_name=u.first_name,
+                username=u.username,
+                last_name=u.last_name,
+                is_bot=u.is_bot,
+            )
+            return (
+                ResolvedTarget(
+                    user_id=u.id,
+                    first_name=u.first_name,
+                    username=u.username,
+                ),
+                tail,
+                None,
+            )
+        except TelegramAPIError:
+            db_user = await repo.get_user_by_id(uid)
+            if db_user:
+                return (
+                    ResolvedTarget(
+                        user_id=db_user.user_id,
+                        first_name=db_user.first_name,
+                        username=db_user.username,
+                    ),
+                    tail,
+                    None,
+                )
+            return (
+                ResolvedTarget(
+                    user_id=uid,
+                    first_name=f"User {uid}",
+                    username=None,
+                ),
+                tail,
+                None,
+            )
+
+    return None, rest, None
+
+
+def _is_lockdown_active(lockdown_until: datetime | None) -> bool:
+    if lockdown_until is None:
+        return False
+    aware = (
+        lockdown_until
+        if lockdown_until.tzinfo is not None
+        else lockdown_until.replace(tzinfo=timezone.utc)
+    )
+    return aware > datetime.now(timezone.utc)
+
+
+async def _restore_member_permissions(bot: Bot, chat_id: int, user_id: int) -> None:
+    perms: ChatPermissions | None = None
+    try:
+        chat = await bot.get_chat(chat_id)
+        perms = chat.permissions
+    except TelegramAPIError:
+        perms = None
+    if perms is None:
+        perms = ChatPermissions(
+            can_send_messages=True,
+            can_send_audios=True,
+            can_send_documents=True,
+            can_send_photos=True,
+            can_send_videos=True,
+            can_send_video_notes=True,
+            can_send_voice_notes=True,
+            can_send_polls=True,
+            can_send_other_messages=True,
+            can_add_web_page_previews=True,
+        )
+    await bot.restrict_chat_member(
+        chat_id=chat_id,
+        user_id=user_id,
+        permissions=perms,
+    )
+
+
+async def _delete_replied_message_if_requested(message: Message, delete_target: bool) -> None:
+    if delete_target and message.reply_to_message:
+        try:
+            await message.reply_to_message.delete()
+        except TelegramAPIError:
+            pass
+
+
+async def _execute_warn(
+    message: Message,
+    session: AsyncSession,
+    redis: Redis | None,
+    is_admin: bool,
+    delete_replied: bool = False,
 ) -> None:
+    if message.chat.type == "private" or not message.from_user:
+        await message.reply("Use /warn inside a Telegram group.")
+        return
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    if not message.reply_to_message or not message.reply_to_message.from_user:
-        await message.reply("Reply to a member's message to issue a warning.")
+
+    target, tail, err_hint = await _resolve_target_and_args(message, session)
+    if not target:
+        await _reply_admin_auto_delete(
+            message,
+            err_hint or "Reply to a member or specify @username / user ID (e.g. /warn @user reason).",
+        )
+        return
+    if target.user_id == message.bot.id:
+        await _reply_admin_auto_delete(message, "Cannot warn myself.")
+        return
+    if await is_user_admin(message.bot, message.chat.id, target.user_id):
+        await _reply_admin_auto_delete(message, "Cannot warn a group administrator.")
         return
 
-    target = message.reply_to_message.from_user
-    if await is_user_admin(message.bot, message.chat.id, target.id):
-        await message.reply("Cannot warn a group administrator.")
-        return
+    await _delete_replied_message_if_requested(message, delete_replied)
+
+    mention = format_user_mention(target.user_id, target.first_name, target.username)
+    try:
+        member = await message.bot.get_chat_member(message.chat.id, target.user_id)
+        if member.status == ChatMemberStatus.KICKED:
+            await _reply_admin_auto_delete(
+                message, f"🚫 {mention} is already banned from this group."
+            )
+            return
+    except TelegramAPIError:
+        pass
 
     repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
         message.chat.id, message.chat.title or "Group", message.chat.username
     )
-    reason = _parse_reason(message.text)
+    reason = tail or "No reason provided"
     outcome = await warning_svc.issue_warning(
-        session, settings, target.id, message.from_user.id, reason
+        session, settings, target.user_id, message.from_user.id, reason
     )
     executor = PunishmentExecutor(message.bot, redis)
-    await executor.apply(
-        chat_id=message.chat.id,
-        user_id=target.id,
-        action=outcome.escalation_action,
-        duration_sec=outcome.duration_sec,
-    )
+    applied = True
+    if outcome.escalation_action != "warn":
+        applied = await executor.apply(
+            chat_id=message.chat.id,
+            user_id=target.user_id,
+            action=outcome.escalation_action,
+            duration_sec=outcome.duration_sec,
+            bypass_lock=True,
+        )
+
     await modlog.emit(
         message.bot,
         settings.log_channel_id,
         group_id=message.chat.id,
-        action=outcome.escalation_action,
-        target_user_id=target.id,
+        action=outcome.escalation_action if applied else "warn_escalation_failed",
+        target_user_id=target.user_id,
         target_username=target.username,
         admin_id=message.from_user.id,
         admin_label=message.from_user.username or message.from_user.first_name,
         reason=f"{reason} ({outcome.active_count}/{outcome.limit})",
     )
-    await message.reply(
-        f"Warning issued to {target.first_name} ({outcome.active_count}/{outcome.limit}). "
-        f"Action: <b>{outcome.escalation_action}</b>."
+
+    if outcome.escalation_action == "ban":
+        if applied:
+            await repo.reset_warnings(message.chat.id, target.user_id)
+            await _reply_admin_auto_delete(
+                message,
+                f"🚫 {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>banned</b>.",
+            )
+        else:
+            await _reply_admin_auto_delete(
+                message,
+                f"⚠️ Warning <b>{outcome.active_count}/{outcome.limit}</b> issued to {mention}, "
+                f"but <b>ban failed</b> — ensure @elitemoderationbot has the <b>Ban Users</b> permission.",
+            )
+        return
+
+    if outcome.escalation_action == "mute":
+        if applied:
+            await _reply_admin_auto_delete(
+                message,
+                f"🔇 {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>muted</b>.",
+            )
+        else:
+            await _reply_admin_auto_delete(
+                message,
+                f"⚠️ Warning <b>{outcome.active_count}/{outcome.limit}</b> issued to {mention}, "
+                f"but mute failed — check bot permissions.",
+            )
+        return
+
+    await _reply_admin_auto_delete(
+        message,
+        f"⚠️ Warning issued to {mention} (<b>{outcome.active_count}/{outcome.limit}</b>).",
     )
 
 
+@router.message(Command("warn"))
+async def cmd_warn(
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+) -> None:
+    await _execute_warn(message, session, redis, is_admin, delete_replied=False)
+
+
+@router.message(Command("dwarn"))
+async def cmd_dwarn(
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+) -> None:
+    await _execute_warn(message, session, redis, is_admin, delete_replied=True)
+
+
 @router.message(Command("warnings"))
-async def cmd_warnings(message: Message, session: AsyncSession) -> None:
-    target = message.reply_to_message.from_user if message.reply_to_message else message.from_user
+async def cmd_warnings(
+    message: Message, session: AsyncSession, is_admin: bool = False
+) -> None:
+    if message.chat.type == "private":
+        await message.reply("Use /warnings inside a Telegram group.")
+        return
+    target, _, err_hint = await _resolve_target_and_args(message, session)
     if not target:
-        return
+        if err_hint:
+            sent = await message.reply(err_hint)
+            if is_admin:
+                schedule_auto_delete(message.bot, message.chat.id, message.message_id, sent.message_id)
+            return
+        if not message.from_user:
+            return
+        target = ResolvedTarget(
+            user_id=message.from_user.id,
+            first_name=message.from_user.first_name,
+            username=message.from_user.username,
+        )
+    mention = format_user_mention(target.user_id, target.first_name, target.username)
     repo = GuardianRepository(session)
-    warns = await repo.list_active_warnings(message.chat.id, target.id)
+    warns = await repo.list_active_warnings(message.chat.id, target.user_id)
     if not warns:
-        await message.reply(f"{target.first_name} has 0 active warnings.")
-        return
-    lines = [f"<b>Active Warnings for {target.first_name} ({len(warns)})</b>"]
-    for idx, warn in enumerate(warns, start=1):
-        lines.append(f"{idx}. {warn.reason}")
-    await message.reply("\n".join(lines))
+        text = f"{mention} has 0 active warnings."
+    else:
+        lines = [f"<b>Active Warnings for {mention} ({len(warns)})</b>"]
+        for idx, warn in enumerate(warns, start=1):
+            lines.append(f"{idx}. {html.escape(warn.reason)}")
+        text = "\n".join(lines)
+    sent = await message.reply(text)
+    if is_admin:
+        schedule_auto_delete(message.bot, message.chat.id, message.message_id, sent.message_id)
 
 
 @router.message(Command("resetwarns"))
 async def cmd_resetwarns(message: Message, session: AsyncSession, is_admin: bool) -> None:
+    if message.chat.type == "private" or not message.from_user:
+        await message.reply("Use /resetwarns inside a Telegram group.")
+        return
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    if not message.reply_to_message or not message.reply_to_message.from_user:
-        await message.reply("Reply to a member to reset warnings.")
+    target, _, err_hint = await _resolve_target_and_args(message, session)
+    if not target:
+        await _reply_admin_auto_delete(
+            message,
+            err_hint or "Reply to a member or specify @username / user ID to reset warnings.",
+        )
         return
-    target = message.reply_to_message.from_user
     repo = GuardianRepository(session)
-    cleared = await repo.reset_warnings(message.chat.id, target.id)
-    await message.reply(f"Cleared {cleared} active warning(s) for {target.first_name}.")
+    cleared = await repo.reset_warnings(message.chat.id, target.user_id)
+    mention = format_user_mention(target.user_id, target.first_name, target.username)
+    await _reply_admin_auto_delete(
+        message, f"Cleared {cleared} active warning(s) for {mention}."
+    )
 
 
-@router.message(Command("mute"))
-async def cmd_mute(
-    message: Message, session: AsyncSession, redis: Redis, is_admin: bool
+async def _execute_mute(
+    message: Message,
+    session: AsyncSession,
+    redis: Redis | None,
+    is_admin: bool,
+    delete_replied: bool = False,
 ) -> None:
+    if message.chat.type == "private" or not message.from_user:
+        await message.reply("Use /mute inside a Telegram group.")
+        return
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    if not message.reply_to_message or not message.reply_to_message.from_user:
-        await message.reply("Reply to a member to mute them.")
+    target, tail, err_hint = await _resolve_target_and_args(message, session)
+    if not target:
+        await _reply_admin_auto_delete(
+            message,
+            err_hint or "Reply to a member or specify @username / user ID (e.g. /mute @user 30m reason).",
+        )
         return
-    target = message.reply_to_message.from_user
-    if await is_user_admin(message.bot, message.chat.id, target.id):
-        await message.reply("Cannot mute an administrator.")
+    if target.user_id == message.bot.id:
+        await _reply_admin_auto_delete(message, "Cannot mute myself.")
+        return
+    if await is_user_admin(message.bot, message.chat.id, target.user_id):
+        await _reply_admin_auto_delete(message, "Cannot mute an administrator.")
         return
 
-    args = (message.text or "").split(maxsplit=2)
-    duration_sec = parse_duration(args[1]) if len(args) > 1 else None
-    reason = args[2] if len(args) > 2 else _parse_reason(message.text)
+    await _delete_replied_message_if_requested(message, delete_replied)
+
+    tail_parts = tail.split(maxsplit=1) if tail else []
+    parsed_dur = parse_duration(tail_parts[0]) if tail_parts else None
+    if parsed_dur is not None:
+        reason = tail_parts[1].strip() if len(tail_parts) > 1 else "No reason provided"
+    else:
+        reason = tail or "No reason provided"
 
     repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
         message.chat.id, message.chat.title or "Group", message.chat.username
     )
-    effective_sec = duration_sec or settings.default_mute_minutes * 60
-    await PunishmentExecutor(message.bot, redis).apply(
-        message.chat.id, target.id, "mute", effective_sec
+    effective_sec = max(35, parsed_dur or settings.default_mute_minutes * 60)
+    applied = await PunishmentExecutor(message.bot, redis).apply(
+        message.chat.id, target.user_id, "mute", effective_sec, bypass_lock=True
     )
+    mention = format_user_mention(target.user_id, target.first_name, target.username)
+    if not applied:
+        await _reply_admin_auto_delete(
+            message,
+            f"⚠️ Could not mute {mention}. Verify @elitemoderationbot has the <b>Restrict Members</b> permission.",
+        )
+        return
+
     await repo.record_moderation_action(
-        message.chat.id, target.id, message.from_user.id, "mute", reason, "manual", effective_sec
+        message.chat.id, target.user_id, message.from_user.id, "mute", reason, "manual", effective_sec
     )
     await modlog.emit(
         message.bot,
         settings.log_channel_id,
         group_id=message.chat.id,
         action="mute",
-        target_user_id=target.id,
+        target_user_id=target.user_id,
         target_username=target.username,
         admin_id=message.from_user.id,
         admin_label=message.from_user.username or message.from_user.first_name,
         reason=reason,
     )
-    await message.reply(f"Muted {target.first_name} for {effective_sec // 60}m.")
+    dur_label = f"{effective_sec}s" if effective_sec < 60 else f"{effective_sec // 60}m"
+    await _reply_admin_auto_delete(
+        message, f"🔇 Muted {mention} for <b>{dur_label}</b>."
+    )
+
+
+@router.message(Command("mute"))
+async def cmd_mute(
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+) -> None:
+    await _execute_mute(message, session, redis, is_admin, delete_replied=False)
+
+
+@router.message(Command("dmute"))
+async def cmd_dmute(
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+) -> None:
+    await _execute_mute(message, session, redis, is_admin, delete_replied=True)
 
 
 @router.message(Command("unmute"))
-async def cmd_unmute(message: Message, is_admin: bool) -> None:
+async def cmd_unmute(
+    message: Message, session: AsyncSession, is_admin: bool
+) -> None:
+    if message.chat.type == "private":
+        await message.reply("Use /unmute inside a Telegram group.")
+        return
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    if not message.reply_to_message or not message.reply_to_message.from_user:
-        await message.reply("Reply to a member to unmute them.")
+    target, _, err_hint = await _resolve_target_and_args(message, session)
+    if not target:
+        await _reply_admin_auto_delete(
+            message,
+            err_hint or "Reply to a member or specify @username / user ID to unmute.",
+        )
         return
-    target = message.reply_to_message.from_user
-    await message.bot.restrict_chat_member(
-        chat_id=message.chat.id,
-        user_id=target.id,
-        permissions=ChatPermissions(can_send_messages=True, can_send_other_messages=True),
-    )
-    await message.reply(f"Unmuted {target.first_name}.")
+    mention = format_user_mention(target.user_id, target.first_name, target.username)
+    try:
+        await _restore_member_permissions(message.bot, message.chat.id, target.user_id)
+    except TelegramAPIError as exc:
+        await _reply_admin_auto_delete(
+            message, f"⚠️ Could not unmute {mention}: {html.escape(str(exc))}"
+        )
+        return
+    await _reply_admin_auto_delete(message, f"🔊 Unmuted {mention}.")
 
 
 @router.message(Command("ban"))
 async def cmd_ban(
-    message: Message, session: AsyncSession, redis: Redis, is_admin: bool
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
 ) -> None:
+    if message.chat.type == "private" or not message.from_user:
+        await message.reply("Use /ban inside a Telegram group.")
+        return
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    if not message.reply_to_message or not message.reply_to_message.from_user:
-        await message.reply("Reply to a member to ban them.")
+    target, tail, err_hint = await _resolve_target_and_args(message, session)
+    if not target:
+        await _reply_admin_auto_delete(
+            message,
+            err_hint or "Reply to a member or specify @username / user ID to ban.",
+        )
         return
-    target = message.reply_to_message.from_user
-    if await is_user_admin(message.bot, message.chat.id, target.id):
-        await message.reply("Cannot ban an administrator.")
+    if target.user_id == message.bot.id:
+        await _reply_admin_auto_delete(message, "Cannot ban myself.")
         return
-    reason = _parse_reason(message.text)
+    if await is_user_admin(message.bot, message.chat.id, target.user_id):
+        await _reply_admin_auto_delete(message, "Cannot ban an administrator.")
+        return
+
+    reason = tail or "No reason provided"
     repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
         message.chat.id, message.chat.title or "Group", message.chat.username
     )
-    await PunishmentExecutor(message.bot, redis).apply(message.chat.id, target.id, "ban")
+    applied = await PunishmentExecutor(message.bot, redis).apply(
+        message.chat.id, target.user_id, "ban", bypass_lock=True
+    )
+    mention = format_user_mention(target.user_id, target.first_name, target.username)
+    if not applied:
+        await _reply_admin_auto_delete(
+            message,
+            f"⚠️ Could not ban {mention}. Verify @elitemoderationbot has the <b>Ban Users</b> permission.",
+        )
+        return
+
+    await repo.reset_warnings(message.chat.id, target.user_id)
     await repo.record_moderation_action(
-        message.chat.id, target.id, message.from_user.id, "ban", reason, "manual"
+        message.chat.id, target.user_id, message.from_user.id, "ban", reason, "manual"
     )
     await modlog.emit(
         message.bot,
         settings.log_channel_id,
         group_id=message.chat.id,
         action="ban",
-        target_user_id=target.id,
+        target_user_id=target.user_id,
         target_username=target.username,
         admin_id=message.from_user.id,
         admin_label=message.from_user.username or message.from_user.first_name,
         reason=reason,
     )
-    await message.reply(f"Banned {target.first_name}.")
+    await _reply_admin_auto_delete(message, f"🚫 Banned {mention}.")
 
 
 @router.message(Command("unban"))
-async def cmd_unban(message: Message, is_admin: bool) -> None:
+async def cmd_unban(
+    message: Message, session: AsyncSession, is_admin: bool
+) -> None:
+    if message.chat.type == "private":
+        await message.reply("Use /unban inside a Telegram group.")
+        return
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    parts = (message.text or "").split()
-    if len(parts) < 2 or not parts[1].isdigit():
-        await message.reply("Usage: /unban <user_id>")
+    target, _, err_hint = await _resolve_target_and_args(message, session)
+    if not target:
+        await _reply_admin_auto_delete(
+            message, err_hint or "Usage: /unban &lt;@username or user_id&gt;"
+        )
         return
-    user_id = int(parts[1])
-    await message.bot.unban_chat_member(
-        chat_id=message.chat.id, user_id=user_id, only_if_banned=True
-    )
-    await message.reply(f"Unbanned user ID <code>{user_id}</code>.")
+    mention = format_user_mention(target.user_id, target.first_name, target.username)
+    try:
+        await message.bot.unban_chat_member(
+            chat_id=message.chat.id, user_id=target.user_id, only_if_banned=True
+        )
+    except TelegramAPIError as exc:
+        await _reply_admin_auto_delete(
+            message, f"⚠️ Could not unban {mention}: {html.escape(str(exc))}"
+        )
+        return
+    await _reply_admin_auto_delete(message, f"✅ Unbanned {mention}.")
 
 
 @router.message(Command("kick"))
 async def cmd_kick(
-    message: Message, session: AsyncSession, redis: Redis, is_admin: bool
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
 ) -> None:
+    if message.chat.type == "private":
+        await message.reply("Use /kick inside a Telegram group.")
+        return
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    if not message.reply_to_message or not message.reply_to_message.from_user:
-        await message.reply("Reply to a member to kick them.")
+    target, _, err_hint = await _resolve_target_and_args(message, session)
+    if not target:
+        await _reply_admin_auto_delete(
+            message,
+            err_hint or "Reply to a member or specify @username / user ID to kick.",
+        )
         return
-    target = message.reply_to_message.from_user
-    if await is_user_admin(message.bot, message.chat.id, target.id):
-        await message.reply("Cannot kick an administrator.")
+    if target.user_id == message.bot.id:
+        await _reply_admin_auto_delete(message, "Cannot kick myself.")
         return
-    await PunishmentExecutor(message.bot, redis).apply(message.chat.id, target.id, "kick")
-    await message.reply(f"Kicked {target.first_name}.")
+    if await is_user_admin(message.bot, message.chat.id, target.user_id):
+        await _reply_admin_auto_delete(message, "Cannot kick an administrator.")
+        return
+    applied = await PunishmentExecutor(message.bot, redis).apply(
+        message.chat.id, target.user_id, "kick", bypass_lock=True
+    )
+    mention = format_user_mention(target.user_id, target.first_name, target.username)
+    if not applied:
+        await _reply_admin_auto_delete(
+            message,
+            f"⚠️ Could not kick {mention}. Verify @elitemoderationbot has the <b>Ban Users</b> permission.",
+        )
+        return
+    await _reply_admin_auto_delete(message, f"👢 Kicked {mention}.")
 
 
 @router.message(Command("purge"))
 async def cmd_purge(message: Message, is_admin: bool) -> None:
+    if message.chat.type == "private":
+        await message.reply("Use /purge inside a Telegram group.")
+        return
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
     if not message.reply_to_message:
-        await message.reply("Reply to the oldest message to purge.")
+        await _reply_admin_auto_delete(message, "Reply to the oldest message to purge.")
         return
     start_id = message.reply_to_message.message_id
     end_id = message.message_id
     if end_id - start_id > 100:
-        await message.reply("Maximum purge batch is 100 messages.")
+        await _reply_admin_auto_delete(message, "Maximum purge batch is 100 messages.")
         return
     deleted = 0
     for msg_id in range(start_id, end_id + 1):
@@ -296,36 +737,51 @@ async def _challenge_new_member(
     session: AsyncSession,
     redis: Redis | None,
 ) -> None:
+    repo = GuardianRepository(session)
+    await repo.upsert_user(user_id=user_id, first_name=first_name, username=username)
+
     if await is_user_admin(bot, chat_id, user_id):
         return
-    repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(chat_id, chat_title, chat_username)
+
+    if settings.antiraid_enabled:
+        raid_verdict = await AntiRaidService(redis).register_join(session, settings)
+        if raid_verdict.triggered:
+            try:
+                await bot.send_message(
+                    chat_id,
+                    f"🚨 <b>Anti-Raid Lockdown Activated</b> for {settings.antiraid_lockdown_minutes}m "
+                    f"({raid_verdict.join_count} joins in {raid_verdict.window_sec}s).",
+                )
+            except TelegramAPIError:
+                pass
+
     if not settings.captcha_enabled:
         return
 
-    # Mute new member until they verify via their private ephemeral button
-    try:
-        await bot.restrict_chat_member(
-            chat_id=chat_id,
-            user_id=user_id,
-            permissions=ChatPermissions(can_send_messages=False),
-        )
-    except TelegramAPIError:
-        pass
+    now = time.time()
+    join_key = (chat_id, user_id)
+    if len(_recent_captcha_joins) > 2000:
+        cutoff_ts = now - 60.0
+        for k in [k for k, v in _recent_captcha_joins.items() if v < cutoff_ts]:
+            _recent_captcha_joins.pop(k, None)
+    if now - _recent_captcha_joins.get(join_key, 0.0) < 15.0:
+        return
+    _recent_captcha_joins[join_key] = now
 
-    svc = CaptchaService(redis=redis)  # type: ignore[arg-type]
+    svc = CaptchaService(redis=redis)
     challenge = await svc.create_challenge(
         session=session,
         group_id=chat_id,
         user_id=user_id,
         timeout_sec=settings.captcha_timeout_sec,
     )
-    welcome_text = welcome_svc.render(
+    welcome_text = welcome_svc.render_template(
         settings.welcome_message,
+        username=username,
         first_name=first_name,
-        username=username or first_name,
         user_id=user_id,
-        group_title=chat_title,
+        group_name=chat_title,
     )
     prompt_text = (
         f"{welcome_text}\n"
@@ -338,9 +794,23 @@ async def _challenge_new_member(
         text=prompt_text,
         reply_markup=captcha_keyboard(challenge.token, group_id=chat_id),
     )
-    if msg_id is not None:
-        challenge.prompt_message_id = msg_id
+    if msg_id is None:
+        challenge.status = "failed"
         await session.flush()
+        logger.warning("Skipping CAPTCHA mute for user %s in %s because prompt could not be sent", user_id, chat_id)
+        return
+    challenge.prompt_message_id = msg_id
+    await session.flush()
+
+    # Mute new member only after the CAPTCHA prompt is confirmed sent
+    try:
+        await bot.restrict_chat_member(
+            chat_id=chat_id,
+            user_id=user_id,
+            permissions=ChatPermissions(can_send_messages=False),
+        )
+    except TelegramAPIError as exc:
+        logger.warning("Failed to restrict unverified member %s in %s: %s", user_id, chat_id, exc)
 
 
 @router.message(F.chat.type.in_({"group", "supergroup"}), F.new_chat_members)
@@ -383,12 +853,18 @@ async def on_my_chat_member(
 async def on_chat_member_join(
     event: ChatMemberUpdated, session: AsyncSession, redis: Redis | None = None
 ) -> None:
+    if event.chat.type not in {"group", "supergroup"}:
+        return
     old_status = event.old_chat_member.status
     new_status = event.new_chat_member.status
     user = event.new_chat_member.user
     if user.is_bot:
         return
-    if old_status in {"left", "kicked"} and new_status in {"member", "restricted"}:
+    joined_from_outside = old_status in {"left", "kicked"} or (
+        old_status == "restricted"
+        and not getattr(event.old_chat_member, "is_member", True)
+    )
+    if joined_from_outside and new_status in {"member", "restricted"}:
         await _challenge_new_member(
             bot=event.bot,
             chat_id=event.chat.id,
@@ -417,7 +893,7 @@ async def cb_verify_captcha(
         await callback.answer("Invalid verification challenge.", show_alert=True)
         return
 
-    svc = CaptchaService(redis=None)  # type: ignore[arg-type]
+    svc = CaptchaService(redis=None)
     ok = await svc.verify_token(
         session, group_id, callback.from_user.id, token
     )
@@ -425,11 +901,7 @@ async def cb_verify_captcha(
         await callback.answer("Invalid or expired verification challenge.", show_alert=True)
         return
     try:
-        await callback.bot.restrict_chat_member(
-            chat_id=group_id,
-            user_id=callback.from_user.id,
-            permissions=ChatPermissions(can_send_messages=True, can_send_other_messages=True),
-        )
+        await _restore_member_permissions(callback.bot, group_id, callback.from_user.id)
     except TelegramAPIError:
         pass
     await callback.answer("Verification complete!", show_alert=False)
@@ -454,11 +926,38 @@ async def inspect_group_message(
 ) -> None:
     if not message.from_user:
         return
+    if message.is_automatic_forward or message.from_user.id in {777000, message.bot.id}:
+        return
+    has_user_content = any(
+        (
+            message.text,
+            message.caption,
+            message.sticker,
+            message.animation,
+            message.photo,
+            message.video,
+            message.document,
+            message.audio,
+            message.voice,
+            message.video_note,
+            message.poll,
+        )
+    )
+    if not has_user_content:
+        return
 
     text = message.text or message.caption or ""
     username = message.from_user.username or message.from_user.first_name
 
     repo = GuardianRepository(session)
+    if not message.from_user.is_bot:
+        await repo.upsert_user(
+            user_id=message.from_user.id,
+            first_name=message.from_user.first_name,
+            username=message.from_user.username,
+            last_name=message.from_user.last_name,
+            is_bot=False,
+        )
     settings = await repo.get_or_create_group_settings(
         message.chat.id, message.chat.title or "Group", message.chat.username
     )
@@ -478,35 +977,18 @@ async def inspect_group_message(
             )
         return
 
-    if settings.chat_locked:
-        await message.delete()
+    if settings.chat_locked or _is_lockdown_active(settings.lockdown_until):
+        logger.info("Deleting message in %s from %s: reason=chat_locked", message.chat.id, message.from_user.id)
+        try:
+            await message.delete()
+        except TelegramAPIError:
+            pass
         return
 
-    # English-only enforcement: delete silently, warn without mention, ban at /setwarns limit
-    if settings.english_only_enabled and text:
-        lang = english_svc.inspect(text)
-        if lang.is_non_english:
-            try:
-                await message.delete()
-            except TelegramAPIError:
-                pass
-            outcome = await warning_svc.issue_warning(
-                session, settings, message.from_user.id, message.bot.id, "Speak english only"
-            )
-            if outcome.escalation_action != "warn":
-                await PunishmentExecutor(message.bot, redis).apply(
-                    chat_id=message.chat.id,
-                    user_id=message.from_user.id,
-                    action=outcome.escalation_action,
-                    duration_sec=outcome.duration_sec,
-                )
-            now = time.time()
-            if now - _english_notice_ts.get(message.chat.id, 0.0) > 4.0:
-                _english_notice_ts[message.chat.id] = now
-                await message.bot.send_message(message.chat.id, "⚠️ Warn: Speak english only.")
-            return
-
     executor = PunishmentExecutor(message.bot, redis)
+    mention = format_user_mention(
+        message.from_user.id, message.from_user.first_name, message.from_user.username
+    )
 
     if settings.antiflood_enabled:
         flood_svc = AntiFloodService(redis)
@@ -531,7 +1013,7 @@ async def inspect_group_message(
             if punished:
                 await message.bot.send_message(
                     message.chat.id,
-                    f"🔇 <b>{html.escape(message.from_user.first_name)}</b> "
+                    f"🔇 {mention} "
                     f"{'muted for ' + str(settings.default_mute_minutes) + 'm' if settings.antiflood_action == 'mute' else settings.antiflood_action} "
                     f"(flooding: {verdict.count}/{verdict.limit} messages).",
                 )
@@ -539,7 +1021,13 @@ async def inspect_group_message(
 
     if settings.antilink_enabled:
         allowed = await repo.list_allowed_domains(message.chat.id)
-        link_verdict = antilink_svc.inspect(text, allowed)
+        entity_urls = [
+            e.url
+            for e in (*(message.entities or ()), *(message.caption_entities or ()))
+            if getattr(e, "type", None) == "text_link" and getattr(e, "url", None)
+        ]
+        link_payload = "\n".join([text, *entity_urls]) if entity_urls else text
+        link_verdict = antilink_svc.inspect(link_payload, allowed)
         if link_verdict.blocked:
             try:
                 await message.delete()
@@ -590,7 +1078,7 @@ async def inspect_group_message(
             if punished and settings.antispam_action == "mute":
                 await message.bot.send_message(
                     message.chat.id,
-                    f"🔇 <b>{html.escape(message.from_user.first_name)}</b> muted for {settings.default_mute_minutes}m ({html.escape(spam.reason)}).",
+                    f"🔇 {mention} muted for {settings.default_mute_minutes}m ({html.escape(spam.reason)}).",
                 )
             return
 

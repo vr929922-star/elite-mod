@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -21,7 +22,9 @@ class RaidVerdict:
 
 
 class AntiRaidService:
-    def __init__(self, redis: Redis, prefix: str = "tgg") -> None:
+    _mem_joins: dict[int, deque[float]] = defaultdict(deque)
+
+    def __init__(self, redis: Redis | None = None, prefix: str = "tgg") -> None:
         self.redis = redis
         self.prefix = prefix
 
@@ -34,16 +37,23 @@ class AntiRaidService:
         ts = now if now is not None else time.time()
         cutoff = ts - settings.antiraid_window_sec
         key = f"{self.prefix}:raid:{settings.group_id}"
-        member = f"{ts:.6f}:{uuid.uuid4().hex[:6]}"
 
-        pipe = self.redis.pipeline(transaction=True)
-        pipe.zremrangebyscore(key, 0, cutoff)
-        pipe.zadd(key, {member: ts})
-        pipe.zcard(key)
-        pipe.expire(key, settings.antiraid_window_sec + 30)
-        _, _, count, _ = await pipe.execute()
+        if self.redis is not None:
+            member = f"{ts:.6f}:{uuid.uuid4().hex[:6]}"
+            pipe = self.redis.pipeline(transaction=True)
+            pipe.zremrangebyscore(key, 0, cutoff)
+            pipe.zadd(key, {member: ts})
+            pipe.zcard(key)
+            pipe.expire(key, settings.antiraid_window_sec + 30)
+            _, _, count, _ = await pipe.execute()
+            join_count = int(count)
+        else:
+            win = self._mem_joins[settings.group_id]
+            while win and win[0] <= cutoff:
+                win.popleft()
+            win.append(ts)
+            join_count = len(win)
 
-        join_count = int(count)
         if join_count < settings.antiraid_join_threshold:
             return RaidVerdict(
                 triggered=False,
@@ -66,7 +76,10 @@ class AntiRaidService:
             lockdown_until=lockdown_until,
             triggered_captcha=settings.antiraid_enable_captcha,
         )
-        await self.redis.delete(key)
+        if self.redis is not None:
+            await self.redis.delete(key)
+        else:
+            self._mem_joins.pop(settings.group_id, None)
         return RaidVerdict(
             triggered=True,
             join_count=join_count,

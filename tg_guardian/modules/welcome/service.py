@@ -25,3 +25,20 @@ class WelcomeService:
             .replace("{group_name}", safe_group)
             .replace("{user_id}", str(user_id))
         )
+
+    def render(
+        self,
+        template: str,
+        username: str | None,
+        first_name: str,
+        user_id: int,
+        group_title: str = "",
+        group_name: str = "",
+    ) -> str:
+        return self.render_template(
+            template=template,
+            username=username,
+            first_name=first_name,
+            user_id=user_id,
+            group_name=group_title or group_name,
+        )

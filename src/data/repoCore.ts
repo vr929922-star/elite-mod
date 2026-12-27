@@ -119,6 +119,7 @@ from modules.captcha.service import CaptchaService
 from modules.giveaway.daily_stars import process_due_daily_payouts
 from modules.giveaway.service import giveaway_service
 from modules.warnings.service import WarningService
+from utils.auto_delete import cancel_pending_auto_deletes
 from utils.logging_setup import configure_logging
 
 logger = logging.getLogger("elitemoderationbot.bot")
@@ -137,14 +138,16 @@ GROUP_MEMBER_COMMANDS = [
 
 GROUP_ADMIN_COMMANDS = [
     BotCommand(command="settings", description="Toggle group protection modules"),
-    BotCommand(command="warn", description="Warn replied member"),
+    BotCommand(command="warn", description="Warn member (reply, @user, or ID)"),
+    BotCommand(command="dwarn", description="Delete replied message and warn member"),
     BotCommand(command="setwarns", description="Set warn limit before ban (3 or 6)"),
     BotCommand(command="resetwarns", description="Clear member warnings"),
-    BotCommand(command="mute", description="Restrict member messaging"),
-    BotCommand(command="unmute", description="Restore member messaging"),
-    BotCommand(command="ban", description="Ban replied member from group"),
-    BotCommand(command="unban", description="Revoke ban by numeric user ID"),
-    BotCommand(command="kick", description="Remove member without permanent ban"),
+    BotCommand(command="mute", description="Mute member (reply, @user, or ID)"),
+    BotCommand(command="dmute", description="Delete replied message and mute member"),
+    BotCommand(command="unmute", description="Unmute member (reply, @user, or ID)"),
+    BotCommand(command="ban", description="Ban member (reply, @user, or ID)"),
+    BotCommand(command="unban", description="Unban user (@user or numeric ID)"),
+    BotCommand(command="kick", description="Kick member (reply, @user, or ID)"),
     BotCommand(command="purge", description="Delete messages from replied message"),
     BotCommand(command="antilink", description="Toggle URL and invite blocking"),
     BotCommand(command="antiflood", description="Toggle flood protection"),
@@ -152,7 +155,6 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="antispam", description="Toggle repeat/promo/mention guard"),
     BotCommand(command="antiraid", description="Toggle automatic join-raid lockdown"),
     BotCommand(command="captcha", description="Toggle new-member button verification"),
-    BotCommand(command="englishonly", description="Toggle English-only enforcement"),
     BotCommand(command="lock", description="Lock group chat for non-admins"),
     BotCommand(command="unlock", description="Unlock chat and clear raid lockdown"),
     BotCommand(command="filters", description="Manage banned words and phrases"),
@@ -205,8 +207,7 @@ async def run_sweeper(
         try:
             async with session_factory() as session:
                 await captcha_service.expire_pending_sessions(bot, session)
-                if redis is not None:
-                    await antiraid_service.expire_lockdowns(session)
+                await antiraid_service.expire_lockdowns(session)
                 await warning_service.purge_expired_warnings(session)
                 await process_due_daily_payouts(bot, session)
                 await session.commit()
@@ -313,6 +314,12 @@ async def main() -> None:
                   )
                 """
             )
+            sync_conn.exec_driver_sql(
+                "UPDATE group_settings SET english_only_enabled = 0 WHERE english_only_enabled = 1"
+            )
+            sync_conn.exec_driver_sql(
+                "UPDATE group_settings SET warn_overflow_action = 'ban' WHERE warn_overflow_action != 'ban'"
+            )
 
         async with engine.begin() as conn:
             await conn.run_sync(_ensure_sqlite_schema)
@@ -384,6 +391,7 @@ async def main() -> None:
             await sweeper_task
         with suppress(asyncio.CancelledError):
             await giveaway_task
+        await cancel_pending_auto_deletes()
         if health_runner is not None:
             await health_runner.cleanup()
         await bot.session.close()
@@ -519,10 +527,10 @@ Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiog
 ## Core Modules
 - **Owner Dashboard (\`/dashboard\`)**: Bot-owner-only list of all connected groups, protections, lock status, and inline Lock/Unlock controls.
 - **Giveaway Events (\`/giveaway\`, \`/endgiveaway\`)**: Group-owner-only King-of-the-Hill hold-the-lead events with live banner updates, lead-steal alerts, and automatic winner announcements.
-- **English-Only (\`/englishonly on|off\`)**: Deletes non-English and mixed-language messages silently without mentioning or warning the user.
+- **Moderation & Auto-Clean**: \`/warn\`, \`/dwarn\`, \`/mute\`, \`/dmute\`, \`/unmute\`, \`/ban\`, \`/unban\`, \`/kick\`, \`/info\`, and \`/id\` work by reply, \`@username\`, or numeric user ID, and admin/bot command messages auto-delete after 2 minutes.
 - **Chat Summary (\`/summary\`)**: Compact topic-grouped recap from offline to online with shared cooldown flood protection.
-- **Anti-Spam / Anti-Flood / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (\`/captcha on|off\`)**.
-- **Warnings & Punishments**: Flexible escalation (\`warn\` -> \`warn\` -> \`mute\` -> configurable overflow), duration parsing (\`10m\`, \`2h\`, \`3d\`).
+- **Anti-Spam / Anti-Flood (\`/setflood\`) / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (\`/captcha on|off\`)**.
+- **Warnings & Punishments**: Escalates to automatic **ban** when warnings hit the configured limit (\`warn_limit = 3\` default), clears warnings on ban, and parses durations (\`10m\`, \`2h\`, \`3d\`).
 - **Logging**: Dedicated moderation log channel recording user ID, username, group ID, action, reason, admin, and UTC timestamp.
 
 ## Quick Start (Fadehost — Python Container)

@@ -46,6 +46,10 @@ class AntiFloodService:
             _, _, count, _ = await pipe.execute()
             current = int(count)
         else:
+            if len(self._mem_windows) > 2000:
+                stale = [k for k, v in self._mem_windows.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._mem_windows.pop(k, None)
             win = self._mem_windows[key]
             while win and win[0] <= cutoff:
                 win.popleft()

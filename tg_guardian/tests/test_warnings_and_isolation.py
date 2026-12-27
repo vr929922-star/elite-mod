@@ -21,6 +21,7 @@ async def test_warning_escalation_and_group_isolation():
         g1 = await repo.get_or_create_group_settings(-1001, "Alpha")
         g2 = await repo.get_or_create_group_settings(-1002, "Beta")
         g1.warn_limit = 3
+        g1.warn_overflow_action = "mute"
         g2.warn_limit = 2
 
         await repo.add_word_filter(-1001, "promo", "delete", 1)
@@ -35,7 +36,11 @@ async def test_warning_escalation_and_group_isolation():
         assert w1.escalation_action == "warn"
         assert w2.escalation_action == "warn"
         assert w3.escalation_action == "mute"
-        assert w4.escalation_action == "ban"
+        assert w4.escalation_action == "mute"
         assert await repo.count_active_warnings(-1002, 500) == 0
+
+        await svc.issue_warning(session, g2, 600, 1, "ban 1")
+        w_ban = await svc.issue_warning(session, g2, 600, 1, "ban 2")
+        assert w_ban.escalation_action == "ban"
 
     await engine.dispose()

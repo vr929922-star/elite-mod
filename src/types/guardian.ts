@@ -40,7 +40,6 @@ export interface GroupSettings {
   antiRaidWindowSec: number;
   antiRaidLockdownMinutes: number;
   antiRaidEnableCaptcha: boolean;
-  englishOnlyEnabled: boolean;
   summaryCooldownSec: number;
   lockdownActive: boolean;
   lockdownUntil: number | null;

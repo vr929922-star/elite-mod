@@ -14,6 +14,9 @@ modlog = ModLogService()
 
 @router.message(Command("report"))
 async def cmd_report(message: Message, session: AsyncSession) -> None:
+    if message.chat.type == "private" or not message.from_user:
+        await message.reply("Use /report inside a Telegram group.")
+        return
     if not message.reply_to_message or not message.reply_to_message.from_user:
         await message.reply("Reply to the message you want to report using /report [reason].")
         return

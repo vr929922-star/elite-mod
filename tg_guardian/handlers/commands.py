@@ -4,6 +4,7 @@ import html
 import time
 from collections import defaultdict, deque
 from aiogram import Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import Message
 from redis.asyncio import Redis
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.repositories import GuardianRepository
 from modules.summary.service import ChatSummaryService, SummaryEntry
+from utils.auto_delete import schedule_auto_delete
 
 router = Router(name="commands")
 
@@ -26,18 +28,27 @@ def record_summary_message(group_id: int, user_id: int, sender_name: str, text: 
     USER_LAST_SEEN[(group_id, user_id)] = now
 
 
+async def _reply_cmd(message: Message, text: str, is_admin: bool = False) -> Message:
+    sent = await message.reply(text)
+    if is_admin and message.chat.type in {"group", "supergroup"}:
+        schedule_auto_delete(message.bot, message.chat.id, message.message_id, sent.message_id)
+    return sent
+
+
 @router.message(Command("start"))
-async def cmd_start(message: Message) -> None:
-    await message.reply(
+async def cmd_start(message: Message, is_admin: bool = False) -> None:
+    await _reply_cmd(
+        message,
         "<b>Elite Moderation (@elitemoderationbot)</b>\n"
         "Deterministic multi-group moderation bot. Admins and owners are exempt from all restrictions.\n\n"
         "Add me to a group as an administrator with delete, restrict, ban, and invite permissions, "
-        "then run /help for commands or /dashboard (bot owner only)."
+        "then run /help for commands or /dashboard (bot owner only).",
+        is_admin=is_admin,
     )
 
 
 @router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
+async def cmd_help(message: Message, is_admin: bool = False) -> None:
     if message.chat.type == "private":
         await message.reply(
             "<b>@elitemoderationbot Command Index</b>\n\n"
@@ -51,20 +62,22 @@ async def cmd_help(message: Message) -> None:
             "/dailygiveaway &lt;1-20&gt; &lt;gift&gt; [msg|none] — Quick 1-day setup\n"
             "/fundstars &lt;amount&gt; /starvault /setgiftmsg /enddaily /canceldaily\n"
             "/giveaway &lt;duration&gt; &lt;prize&gt; /endgiveaway\n\n"
-            "<b>Moderation (Admins)</b>\n"
-            "/ban /unban /mute /unmute /kick /warn /warnings /resetwarns /purge\n\n"
+            "<b>Moderation (Admins — reply, @user, or user ID)</b>\n"
+            "/ban /unban /mute /dmute /unmute /kick /warn /dwarn /warnings /resetwarns /purge\n\n"
             "<b>Protection (Admins)</b>\n"
-            "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /englishonly /setwarns /lock /unlock /filters"
+            "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /filters"
         )
         return
-    await message.reply(
+    await _reply_cmd(
+        message,
         "<b>@elitemoderationbot Command Index</b>\n\n"
         "<b>General</b>\n"
         "/start /help /id /info /admins /rules /summary /report\n\n"
-        "<b>Moderation (Admins)</b>\n"
-        "/ban /unban /mute /unmute /kick /warn /warnings /resetwarns /purge\n\n"
+        "<b>Moderation (Admins — reply, @user, or user ID)</b>\n"
+        "/ban /unban /mute /dmute /unmute /kick /warn /dwarn /warnings /resetwarns /purge\n\n"
         "<b>Protection (Admins)</b>\n"
-        "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /englishonly /setwarns /lock /unlock /filters"
+        "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /filters",
+        is_admin=is_admin,
     )
 
 
@@ -96,35 +109,107 @@ async def cmd_summary(
     USER_LAST_SEEN[(message.chat.id, message.from_user.id)] = time.time()
 
 
+async def _resolve_lookup_user(
+    message: Message, session: AsyncSession
+) -> tuple[int, str, str | None] | None:
+    reply_msg = message.reply_to_message
+    if (
+        reply_msg
+        and reply_msg.from_user
+        and getattr(reply_msg, "forum_topic_created", None) is None
+    ):
+        u = reply_msg.from_user
+        return u.id, u.first_name, u.username
+    for ent in message.entities or ():
+        if ent.type == "text_mention" and ent.user:
+            return ent.user.id, ent.user.first_name, ent.user.username
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) > 1:
+        tok = parts[1].strip()
+        repo = GuardianRepository(session)
+        if tok.startswith("@") and len(tok) > 1:
+            uname = tok[1:]
+            db_user = await repo.find_user_by_username(uname)
+            if db_user:
+                return db_user.user_id, db_user.first_name, db_user.username
+            try:
+                chat = await message.bot.get_chat(tok)
+                if chat.id > 0:
+                    return chat.id, chat.first_name or uname, chat.username
+            except TelegramAPIError:
+                pass
+            if message.chat.type in {"group", "supergroup"}:
+                try:
+                    admins = await message.bot.get_chat_administrators(message.chat.id)
+                    for m in admins:
+                        if m.user.username and m.user.username.lower() == uname.lower():
+                            return m.user.id, m.user.first_name, m.user.username
+                except TelegramAPIError:
+                    pass
+            return None
+        if tok.lstrip("-").isdigit():
+            uid = int(tok)
+            try:
+                member = await message.bot.get_chat_member(message.chat.id, uid)
+                return member.user.id, member.user.first_name, member.user.username
+            except TelegramAPIError:
+                db_user = await repo.get_user_by_id(uid)
+                if db_user:
+                    return db_user.user_id, db_user.first_name, db_user.username
+                return uid, f"User {uid}", None
+    if message.from_user:
+        return message.from_user.id, message.from_user.first_name, message.from_user.username
+    return None
+
+
 @router.message(Command("id"))
-async def cmd_id(message: Message) -> None:
-    target = message.reply_to_message.from_user if message.reply_to_message else message.from_user
-    user_id = target.id if target else 0
-    await message.reply(
+async def cmd_id(
+    message: Message, session: AsyncSession, is_admin: bool = False
+) -> None:
+    resolved = await _resolve_lookup_user(message, session)
+    user_id = resolved[0] if resolved else 0
+    await _reply_cmd(
+        message,
         f"<b>Chat ID:</b> <code>{message.chat.id}</code>\n"
-        f"<b>User ID:</b> <code>{user_id}</code>"
+        f"<b>User ID:</b> <code>{user_id}</code>",
+        is_admin=is_admin,
     )
 
 
 @router.message(Command("info"))
-async def cmd_info(message: Message, session: AsyncSession) -> None:
-    target = message.reply_to_message.from_user if message.reply_to_message else message.from_user
-    if not target:
+async def cmd_info(
+    message: Message, session: AsyncSession, is_admin: bool = False
+) -> None:
+    resolved = await _resolve_lookup_user(message, session)
+    if not resolved:
+        await _reply_cmd(
+            message,
+            "Could not find that user. Reply to their message or pass their numeric user ID.",
+            is_admin=is_admin,
+        )
         return
+    uid, fname, uname = resolved
     repo = GuardianRepository(session)
-    warn_count = await repo.count_active_warnings(message.chat.id, target.id)
-    handle = f"@{html.escape(target.username)}" if target.username else "None"
-    await message.reply(
+    warn_count = await repo.count_active_warnings(message.chat.id, uid)
+    mention = (
+        f"@{html.escape(uname)}"
+        if uname
+        else f'<a href="tg://user?id={uid}">{html.escape(fname)}</a>'
+    )
+    handle = f"@{html.escape(uname)}" if uname else "None"
+    await _reply_cmd(
+        message,
         f"<b>User Information</b>\n"
-        f"<b>Name:</b> {html.escape(target.first_name)}\n"
+        f"<b>User:</b> {mention}\n"
         f"<b>Username:</b> {handle}\n"
-        f"<b>ID:</b> <code>{target.id}</code>\n"
-        f"<b>Active Warnings:</b> {warn_count}"
+        f"<b>ID:</b> <code>{uid}</code>\n"
+        f"<b>Active Warnings:</b> {warn_count}",
+        is_admin=is_admin,
     )
 
 
 @router.message(Command("admins"))
-async def cmd_admins(message: Message) -> None:
+async def cmd_admins(message: Message, is_admin: bool = False) -> None:
     if message.chat.type == "private":
         await message.reply("Use /admins inside a Telegram group.")
         return
@@ -133,15 +218,28 @@ async def cmd_admins(message: Message) -> None:
     for member in admins:
         user = member.user
         role = "Owner" if member.status == "creator" else "Admin"
-        label = f"@{user.username}" if user.username else user.first_name
-        lines.append(f"• {html.escape(label)} — {role}")
-    await message.reply("\n".join(lines))
+        label = (
+            f"@{html.escape(user.username)}"
+            if user.username
+            else f'<a href="tg://user?id={user.id}">{html.escape(user.first_name)}</a>'
+        )
+        lines.append(f"• {label} — {role}")
+    await _reply_cmd(message, "\n".join(lines), is_admin=is_admin)
 
 
 @router.message(Command("rules"))
-async def cmd_rules(message: Message, session: AsyncSession) -> None:
+async def cmd_rules(
+    message: Message, session: AsyncSession, is_admin: bool = False
+) -> None:
+    if message.chat.type == "private":
+        await message.reply("Use /rules inside a Telegram group.")
+        return
     repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
         message.chat.id, message.chat.title or "Group", message.chat.username
     )
-    await message.reply(f"<b>Group Rules</b>\n\n{html.escape(settings.rules_text)}")
+    await _reply_cmd(
+        message,
+        f"<b>Group Rules</b>\n\n{html.escape(settings.rules_text)}",
+        is_admin=is_admin,
+    )

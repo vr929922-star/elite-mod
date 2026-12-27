@@ -223,44 +223,6 @@ export function renderTemplate(
     .replaceAll('{user_id}', String(userId));
 }
 
-// Non-Latin Unicode scripts (covers Devanagari, Arabic, Cyrillic, CJK, Hangul, Thai, Hebrew, Greek, Tamil, Telugu, Bengali, etc.)
-const NON_LATIN_SCRIPT_RE =
-  /[\u0370-\u03FF\u0400-\u052F\u0590-\u06FF\u0750-\u077F\u0900-\u0D7F\u0E00-\u0E7F\u1100-\u11FF\u3040-\u30FF\u3130-\u318F\u3400-\u9FFF\uAC00-\uD7AF]/;
-
-// Latin diacritics commonly used in non-English European/Vietnamese/Turkish text
-const NON_ENGLISH_LATIN_RE =
-  /[àáâãäåçèéêëìíîïñòóôõöøùúûüýÿāăąćčďđēĕėęěğģīĭįıķĺļľłńņňōŏőœŕŗřśŝşšţťūŭůűųźżžßđơư]/i;
-
-// Common romanized non-English words / phrases (including mixed English + native language chat)
-const NON_ENGLISH_ROMANIZED_RE =
-  /\b(kaise|kaisa|kaisi|kya|bhai|yaar|nahi|nhi|haan|accha|achha|mera|meri|tera|teri|tum|aap|bahut|samajh|karo|karna|chalo|abhi|kidhar|kahan|kyun|kyu|thik|theek|mujhe|tumhe|wala|wali|bhi|sirf|arre|arey|paisa|paisay|dost|namaste|shukriya|hola|como\s+estas|gracias|por\s+favor|amigo|buenos\s+dias|buenas\s+noches|que\s+pasa|muchas|bonjour|bonsoir|merci|salut|pourquoi|comment\s+ca\s+va|oui|non|hallo|danke|bitte|guten\s+tag|wie\s+gehts|obrigado|obrigada|tudo\s+bem|valeu|ciao|grazie|prego|per\s+favore|privet|spasibo|poka|davai|horosho|habibi|wallah|inshallah|mashallah|salam|shukran|marhaba|terima\s+kasih|selamat|apa\s+kabar|merhaba|tesekkur|lutfen|naber|kamusta|salamat|mahal|sawadee|xin\s+chao|cam\s+on|konnichiwa|arigato|sayonara|annyeong|gamsahabnida|ni\s+hao|xie\s+xie|wo\s+ai\s+ni)\b/i;
-
-export function inspectEnglishOnly(text: string): { isNonEnglish: boolean; reason?: string } {
-  const trimmed = text.trim();
-  if (!trimmed || trimmed.startsWith('/')) {
-    return { isNonEnglish: false };
-  }
-  // Ignore pure URLs, mentions, numbers, or punctuation
-  const stripped = trimmed
-    .replace(/https?:\/\/\S+/gi, '')
-    .replace(/@[a-zA-Z0-9_]+/g, '')
-    .replace(/[\d\s\p{P}\p{S}]+/gu, '');
-  if (!stripped) {
-    return { isNonEnglish: false };
-  }
-
-  if (NON_LATIN_SCRIPT_RE.test(trimmed)) {
-    return { isNonEnglish: true, reason: 'non_latin_script' };
-  }
-  if (NON_ENGLISH_LATIN_RE.test(trimmed)) {
-    return { isNonEnglish: true, reason: 'non_english_diacritic' };
-  }
-  if (NON_ENGLISH_ROMANIZED_RE.test(trimmed)) {
-    return { isNonEnglish: true, reason: 'mixed_or_romanized_language' };
-  }
-  return { isNonEnglish: false };
-}
-
 export interface SummaryInputMessage {
   id: number;
   senderName: string;

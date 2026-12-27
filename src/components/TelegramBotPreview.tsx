@@ -20,7 +20,6 @@ import {
   checkRaidWindow,
   determineWarningEscalation,
   formatDuration,
-  inspectEnglishOnly,
   inspectLinks,
   inspectSpam,
   isPrivilegedRole,
@@ -211,7 +210,6 @@ function HelpButtons(): InlineBtn[][] {
     ],
     [
       { label: 'Summary', callbackData: 'help:summary' },
-      { label: 'English-Only', callbackData: 'help:english' },
     ],
   ];
 }
@@ -244,12 +242,6 @@ function SettingsButtons(g: GroupSettings): InlineBtn[][] {
         callbackData: `cfg:${g.groupId}:captchaEnabled`,
       },
       {
-        label: `English-Only: ${g.englishOnlyEnabled ? 'ON' : 'OFF'}`,
-        callbackData: `cfg:${g.groupId}:englishOnlyEnabled`,
-      },
-    ],
-    [
-      {
         label: `Chat Lock: ${g.chatLocked ? 'ON' : 'OFF'}`,
         callbackData: `cfg:${g.groupId}:chatLocked`,
       },
@@ -267,7 +259,6 @@ export default function TelegramBotPreview() {
           return parsed.map((g: Partial<GroupSettings>, idx: number) => ({
             ...(DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]),
             ...g,
-            englishOnlyEnabled: g.englishOnlyEnabled ?? true,
             summaryCooldownSec: g.summaryCooldownSec ?? 60,
           }));
         }
@@ -330,7 +321,6 @@ export default function TelegramBotPreview() {
   const summaryCooldownRef = useRef<
     Map<number, { postedAt: number; msgId: number }>
   >(new Map());
-  const englishNoticeRef = useRef<Map<number, number>>(new Map());
   const nextIdRef = useRef(20);
   const logIdRef = useRef(1);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -647,7 +637,6 @@ export default function TelegramBotPreview() {
       const liveEv = giveaways.some((e) => e.groupId === g.groupId && e.active);
       const flags = [
         g.antiLinkEnabled ? 'Link' : null,
-        g.englishOnlyEnabled ? 'EN' : null,
         g.captchaEnabled ? 'CAPTCHA' : null,
         g.antiRaidEnabled ? 'Raid' : null,
         g.chatLocked ? 'LOCKED' : null,
@@ -902,18 +891,14 @@ export default function TelegramBotPreview() {
           '• `/lock` / `/unlock` — Emergency admin chat lock',
         warns:
           '**Warning System**\n' +
-          '• `/warn [reason]` — Warnings auto-ban when limit is reached (default 3)\n' +
+          '• `/warn [@user|id] [reason]` / `/dwarn [reason]` — Auto-bans when 3 warns reached\n' +
           '• `/setwarns <1-20>` — Group owner sets warn limit (e.g. `/setwarns 3` or `/setwarns 6`)\n' +
-          '• `/warnings` — View active warnings\n' +
-          '• `/resetwarns` — Clear user warnings',
+          '• `/warnings [@user|id]` — View active warnings\n' +
+          '• `/resetwarns [@user|id]` — Clear user warnings',
         summary:
           '**Chat Summary**\n' +
           '• `/summary` — Recaps messages from when you were last online until now.\n' +
           'Flood protection shares one summary if multiple members request it within the cooldown window.',
-        english:
-          '**English-Only Enforcement**\n' +
-          '• `/englishonly on|off` — Deletes non-English messages (including mixed English + other languages).\n' +
-          'Removes text without mentioning the user, posting only: `⚠️ Warn: Speak english only.`',
       };
       setMessages((prev) =>
         prev.map((m) =>
@@ -1453,7 +1438,6 @@ export default function TelegramBotPreview() {
     `• Anti-Spam: **${g.antiSpamEnabled ? 'ON' : 'OFF'}** (repeat ${g.antiSpamRepeatThreshold})\n` +
     `• Anti-Raid: **${g.antiRaidEnabled ? 'ON' : 'OFF'}** (${g.antiRaidJoinThreshold}/${g.antiRaidWindowSec}s)\n` +
     `• CAPTCHA: **${g.captchaEnabled ? 'ON' : 'OFF'}** (${g.captchaTimeoutSec}s)\n` +
-    `• English-Only: **${g.englishOnlyEnabled ? 'ON' : 'OFF'}**\n` +
     `• Summary Cooldown: **${g.summaryCooldownSec}s**\n` +
     `• Warnings: **${g.warnThreshold}** → \`${g.warnOverflowAction}\`\n` +
     `• Log Channel: \`${g.logChannelId}\``;
@@ -1767,14 +1751,65 @@ export default function TelegramBotPreview() {
       return;
     }
 
-    const targetUser = replyTargetMsg
-      ? SIM_USERS.find((u) => u.id === replyTargetMsg.senderId) ?? {
+    const resolveTarget = (): {
+      user: { id: number; username: string; firstName: string; role: 'owner' | 'admin' | 'trusted' | 'member' } | null;
+      tail: string;
+    } => {
+      if (replyTargetMsg) {
+        const found = SIM_USERS.find((u) => u.id === replyTargetMsg.senderId) ?? {
           id: replyTargetMsg.senderId,
           username: replyTargetMsg.senderUsername,
           firstName: replyTargetMsg.senderName,
           role: replyTargetMsg.senderRole === 'bot' ? ('admin' as const) : replyTargetMsg.senderRole,
+        };
+        return { user: found, tail: argText };
+      }
+      const tok = restParts[0];
+      if (!tok) return { user: null, tail: '' };
+      const tail = restParts.slice(1).join(' ');
+      if (tok.startsWith('@') && tok.length > 1) {
+        const uname = tok.slice(1).toLowerCase();
+        const found = SIM_USERS.find((u) => u.username.toLowerCase() === uname);
+        if (found) return { user: found, tail };
+        const msgMatch = messages.find((m) => m.senderUsername.toLowerCase() === uname);
+        if (msgMatch) {
+          return {
+            user: {
+              id: msgMatch.senderId,
+              username: msgMatch.senderUsername,
+              firstName: msgMatch.senderName,
+              role: msgMatch.senderRole === 'bot' ? 'admin' : msgMatch.senderRole,
+            },
+            tail,
+          };
         }
-      : null;
+        return { user: null, tail };
+      }
+      if (/^\d+$/.test(tok)) {
+        const uid = Number(tok);
+        const found = SIM_USERS.find((u) => u.id === uid) ?? {
+          id: uid,
+          username: '',
+          firstName: `User ${uid}`,
+          role: 'member' as const,
+        };
+        return { user: found, tail };
+      }
+      return { user: null, tail: argText };
+    };
+
+    const { user: targetUser, tail: resolvedTail } = resolveTarget();
+    const formatMention = (u: { id: number; username: string; firstName: string }) =>
+      u.username ? `@${u.username}` : `[${u.firstName}](tg://user?id=${u.id})`;
+
+    const adminAutoReply = (text: string, buttons?: InlineBtn[][]) => {
+      const replyId = botReply(activeGroup.groupId, text, userMsgId, buttons);
+      window.setTimeout(() => {
+        markDeleted(userMsgId, 'Auto-deleted after 2m');
+        markDeleted(replyId, 'Auto-deleted after 2m');
+      }, 120_000);
+      return replyId;
+    };
 
     const requireAdmin = () => {
       if (!isAdmin) {
@@ -1887,12 +1922,11 @@ export default function TelegramBotPreview() {
       case '/antiflood':
       case '/antispam':
       case '/antiraid':
-      case '/captcha':
-      case '/englishonly': {
+      case '/captcha': {
         if (!requireAdmin()) return;
         const val = restParts[0]?.toLowerCase();
         if (val !== 'on' && val !== 'off') {
-          botReply(activeGroup.groupId, `Usage: \`${cmd} on|off\``, userMsgId);
+          adminAutoReply(`Usage: \`${cmd} on|off\``);
           return;
         }
         const map: Record<string, keyof GroupSettings> = {
@@ -1901,7 +1935,6 @@ export default function TelegramBotPreview() {
           '/antispam': 'antiSpamEnabled',
           '/antiraid': 'antiRaidEnabled',
           '/captcha': 'captchaEnabled',
-          '/englishonly': 'englishOnlyEnabled',
         };
         const field = map[cmd];
         updateGroup(activeGroup.groupId, { [field]: val === 'on' } as Partial<GroupSettings>);
@@ -1914,7 +1947,7 @@ export default function TelegramBotPreview() {
           `@${activeSender.username}`,
           `${cmd} → ${val.toUpperCase()}`
         );
-        botReply(activeGroup.groupId, `${cmd.slice(1)} set to **${val.toUpperCase()}**.`, userMsgId);
+        adminAutoReply(`${cmd.slice(1)} set to **${val.toUpperCase()}**.`);
         return;
       }
 
@@ -2005,17 +2038,29 @@ export default function TelegramBotPreview() {
         return;
       }
 
-      case '/warn': {
+      case '/warn':
+      case '/dwarn': {
         if (!requireAdmin()) return;
         if (!targetUser) {
-          botReply(activeGroup.groupId, 'Reply to a member message first, then send `/warn [reason]`.', userMsgId);
+          adminAutoReply('Reply to a member or pass `@user` / `user_id` (e.g. `/warn @user reason`).');
           return;
         }
         if (isPrivilegedRole(targetUser.role)) {
-          botReply(activeGroup.groupId, 'Cannot warn a group administrator.', userMsgId);
+          adminAutoReply('Cannot warn a group administrator.');
           return;
         }
-        const reason = argText || 'No reason provided';
+        if (cmd === '/dwarn' && replyTargetMsg) {
+          markDeleted(replyTargetMsg.id, 'Deleted via /dwarn');
+        }
+        const mention = formatMention(targetUser);
+        const alreadyBanned = restrictions.some(
+          (r) => r.groupId === activeGroup.groupId && r.userId === targetUser.id && r.type === 'ban'
+        );
+        if (alreadyBanned) {
+          adminAutoReply(`🚫 ${mention} is already banned from this group.`);
+          return;
+        }
+        const reason = resolvedTail || 'No reason provided';
         const nextCount = getActiveWarnings(activeGroup.groupId, targetUser.id).length + 1;
         setWarnings((prev) => [
           ...prev,
@@ -2031,11 +2076,16 @@ export default function TelegramBotPreview() {
         ]);
         const esc = determineWarningEscalation(nextCount, activeGroup);
         applyRestriction(activeGroup.groupId, targetUser.id, esc.action, reason, esc.durationSec);
+        if (esc.action === 'ban') {
+          setWarnings((prev) =>
+            prev.filter((w) => !(w.groupId === activeGroup.groupId && w.userId === targetUser.id))
+          );
+        }
         emitLog(
           activeGroup.groupId,
           esc.action,
           targetUser.id,
-          targetUser.username,
+          targetUser.username || null,
           activeSender.id,
           `@${activeSender.username}`,
           `Warning ${nextCount}/${activeGroup.warnThreshold}: ${reason}`
@@ -2046,12 +2096,11 @@ export default function TelegramBotPreview() {
             : esc.action === 'ban'
             ? [[{ label: 'Unban User', callbackData: `unban:${activeGroup.groupId}:${targetUser.id}` }]]
             : undefined;
-        botReply(
-          activeGroup.groupId,
-          `User @${targetUser.username} warned (**${nextCount}/${activeGroup.warnThreshold}**).\n` +
-            `Reason: ${reason}\n` +
-            `Action: **${esc.action.toUpperCase()}**${esc.durationSec ? ` (${formatDuration(esc.durationSec)})` : ''}`,
-          userMsgId,
+        adminAutoReply(
+          esc.action === 'ban'
+            ? `🚫 ${mention} reached **${nextCount}/${activeGroup.warnThreshold}** warnings and has been **banned**.`
+            : `⚠️ Warning issued to ${mention} (**${nextCount}/${activeGroup.warnThreshold}**).\n` +
+                `Action: **${esc.action.toUpperCase()}**${esc.durationSec ? ` (${formatDuration(esc.durationSec)})` : ''}`,
           btn
         );
         return;
@@ -2059,54 +2108,55 @@ export default function TelegramBotPreview() {
 
       case '/warnings': {
         const subject = targetUser ?? activeSender;
+        const mention = formatMention(subject);
         const list = getActiveWarnings(activeGroup.groupId, subject.id);
-        if (list.length === 0) {
-          botReply(activeGroup.groupId, `@${subject.username} has **0** active warnings.`, userMsgId);
-          return;
-        }
-        botReply(
-          activeGroup.groupId,
-          `**Active Warnings — @${subject.username} (${list.length}/${activeGroup.warnThreshold})**\n` +
-            list.map((w, i) => `${i + 1}. ${w.reason}`).join('\n'),
-          userMsgId
-        );
+        const msgText =
+          list.length === 0
+            ? `${mention} has **0** active warnings.`
+            : `**Active Warnings — ${mention} (${list.length}/${activeGroup.warnThreshold})**\n` +
+              list.map((w, i) => `${i + 1}. ${w.reason}`).join('\n');
+        if (isAdmin) adminAutoReply(msgText);
+        else botReply(activeGroup.groupId, msgText, userMsgId);
         return;
       }
 
       case '/resetwarns': {
         if (!requireAdmin()) return;
         if (!targetUser) {
-          botReply(activeGroup.groupId, 'Reply to a member to reset warnings.', userMsgId);
+          adminAutoReply('Reply to a member or specify `@user` / `user_id` to reset warnings.');
           return;
         }
         const count = getActiveWarnings(activeGroup.groupId, targetUser.id).length;
         setWarnings((prev) =>
           prev.filter((w) => !(w.groupId === activeGroup.groupId && w.userId === targetUser.id))
         );
-        emitLog(activeGroup.groupId, 'resetwarns', targetUser.id, targetUser.username, activeSender.id, `@${activeSender.username}`, `Cleared ${count} warning(s)`);
-        botReply(activeGroup.groupId, `Cleared **${count}** active warning(s) for @${targetUser.username}.`, userMsgId);
+        emitLog(activeGroup.groupId, 'resetwarns', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, `Cleared ${count} warning(s)`);
+        adminAutoReply(`Cleared **${count}** active warning(s) for ${formatMention(targetUser)}.`);
         return;
       }
 
-      case '/mute': {
+      case '/mute':
+      case '/dmute': {
         if (!requireAdmin()) return;
         if (!targetUser) {
-          botReply(activeGroup.groupId, 'Reply to a member message to run `/mute [10m|2h] [reason]`.', userMsgId);
+          adminAutoReply('Reply to a member or pass `@user` / `user_id` (e.g. `/mute @user 10m reason`).');
           return;
         }
         if (isPrivilegedRole(targetUser.role)) {
-          botReply(activeGroup.groupId, 'Cannot mute an administrator.', userMsgId);
+          adminAutoReply('Cannot mute an administrator.');
           return;
         }
-        const parsed = restParts[0] ? parseDuration(restParts[0]) : null;
+        if (cmd === '/dmute' && replyTargetMsg) {
+          markDeleted(replyTargetMsg.id, 'Deleted via /dmute');
+        }
+        const tailWords = resolvedTail ? resolvedTail.split(/\s+/) : [];
+        const parsed = tailWords[0] ? parseDuration(tailWords[0]) : null;
         const durationSec = parsed ?? activeGroup.muteDurationMinutes * 60;
-        const reason = (parsed ? restParts.slice(1).join(' ') : argText) || 'Manual mute';
+        const reason = (parsed ? tailWords.slice(1).join(' ') : resolvedTail) || 'Manual mute';
         applyRestriction(activeGroup.groupId, targetUser.id, 'mute', reason, durationSec);
-        emitLog(activeGroup.groupId, 'mute', targetUser.id, targetUser.username, activeSender.id, `@${activeSender.username}`, `${reason} (${formatDuration(durationSec)})`);
-        botReply(
-          activeGroup.groupId,
-          `Muted @${targetUser.username} for **${formatDuration(durationSec)}**.\nReason: ${reason}`,
-          userMsgId,
+        emitLog(activeGroup.groupId, 'mute', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, `${reason} (${formatDuration(durationSec)})`);
+        adminAutoReply(
+          `🔇 Muted ${formatMention(targetUser)} for **${formatDuration(durationSec)}**.\nReason: ${reason}`,
           [[{ label: 'Unmute User', callbackData: `unmute:${activeGroup.groupId}:${targetUser.id}` }]]
         );
         return;
@@ -2115,34 +2165,35 @@ export default function TelegramBotPreview() {
       case '/unmute': {
         if (!requireAdmin()) return;
         if (!targetUser) {
-          botReply(activeGroup.groupId, 'Reply to a member to unmute them.', userMsgId);
+          adminAutoReply('Reply to a member or specify `@user` / `user_id` to unmute.');
           return;
         }
         setRestrictions((prev) =>
           prev.filter((r) => !(r.groupId === activeGroup.groupId && r.userId === targetUser.id && r.type === 'mute'))
         );
-        emitLog(activeGroup.groupId, 'unmute', targetUser.id, targetUser.username, activeSender.id, `@${activeSender.username}`, 'Mute lifted');
-        botReply(activeGroup.groupId, `Unmuted @${targetUser.username}.`, userMsgId);
+        emitLog(activeGroup.groupId, 'unmute', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, 'Mute lifted');
+        adminAutoReply(`🔊 Unmuted ${formatMention(targetUser)}.`);
         return;
       }
 
       case '/ban': {
         if (!requireAdmin()) return;
         if (!targetUser) {
-          botReply(activeGroup.groupId, 'Reply to a member message to run `/ban [reason]`.', userMsgId);
+          adminAutoReply('Reply to a member or pass `@user` / `user_id` to ban.');
           return;
         }
         if (isPrivilegedRole(targetUser.role)) {
-          botReply(activeGroup.groupId, 'Cannot ban an administrator.', userMsgId);
+          adminAutoReply('Cannot ban an administrator.');
           return;
         }
-        const reason = argText || 'Manual ban';
+        const reason = resolvedTail || 'Manual ban';
         applyRestriction(activeGroup.groupId, targetUser.id, 'ban', reason, null);
-        emitLog(activeGroup.groupId, 'ban', targetUser.id, targetUser.username, activeSender.id, `@${activeSender.username}`, reason);
-        botReply(
-          activeGroup.groupId,
-          `Banned @${targetUser.username}.\nReason: ${reason}`,
-          userMsgId,
+        setWarnings((prev) =>
+          prev.filter((w) => !(w.groupId === activeGroup.groupId && w.userId === targetUser.id))
+        );
+        emitLog(activeGroup.groupId, 'ban', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, reason);
+        adminAutoReply(
+          `🚫 Banned ${formatMention(targetUser)}.\nReason: ${reason}`,
           [[{ label: 'Unban User', callbackData: `unban:${activeGroup.groupId}:${targetUser.id}` }]]
         );
         return;
@@ -2150,32 +2201,30 @@ export default function TelegramBotPreview() {
 
       case '/unban': {
         if (!requireAdmin()) return;
-        const rawId = restParts[0];
-        if (!rawId || !/^\d+$/.test(rawId)) {
-          botReply(activeGroup.groupId, 'Usage: `/unban <user_id>`', userMsgId);
+        if (!targetUser) {
+          adminAutoReply('Usage: `/unban <@user|user_id>`');
           return;
         }
-        const uid = Number(rawId);
         setRestrictions((prev) =>
-          prev.filter((r) => !(r.groupId === activeGroup.groupId && r.userId === uid && r.type === 'ban'))
+          prev.filter((r) => !(r.groupId === activeGroup.groupId && r.userId === targetUser.id && r.type === 'ban'))
         );
-        emitLog(activeGroup.groupId, 'unban', uid, null, activeSender.id, `@${activeSender.username}`, 'Ban revoked');
-        botReply(activeGroup.groupId, `Unbanned user ID \`${uid}\`.`, userMsgId);
+        emitLog(activeGroup.groupId, 'unban', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, 'Ban revoked');
+        adminAutoReply(`✅ Unbanned ${formatMention(targetUser)}.`);
         return;
       }
 
       case '/kick': {
         if (!requireAdmin()) return;
         if (!targetUser) {
-          botReply(activeGroup.groupId, 'Reply to a member message to kick them.', userMsgId);
+          adminAutoReply('Reply to a member or specify `@user` / `user_id` to kick.');
           return;
         }
         if (isPrivilegedRole(targetUser.role)) {
-          botReply(activeGroup.groupId, 'Cannot kick an administrator.', userMsgId);
+          adminAutoReply('Cannot kick an administrator.');
           return;
         }
-        emitLog(activeGroup.groupId, 'kick', targetUser.id, targetUser.username, activeSender.id, `@${activeSender.username}`, argText || 'Manual kick');
-        botReply(activeGroup.groupId, `Kicked @${targetUser.username}.`, userMsgId);
+        emitLog(activeGroup.groupId, 'kick', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, resolvedTail || 'Manual kick');
+        adminAutoReply(`👢 Kicked ${formatMention(targetUser)}.`);
         return;
       }
 
@@ -2322,46 +2371,6 @@ export default function TelegramBotPreview() {
     const now = Date.now();
     const key = `${activeGroup.groupId}:${sender.id}`;
 
-    // English-only enforcement: delete silently without mention, record warn, ban at limit
-    if (activeGroup.englishOnlyEnabled) {
-      const langCheck = inspectEnglishOnly(trimmed);
-      if (langCheck.isNonEnglish) {
-        markDeleted(msgId, 'Non-English text removed');
-        const nextCount = getActiveWarnings(activeGroup.groupId, sender.id).length + 1;
-        setWarnings((prev) => [
-          ...prev,
-          {
-            id: Date.now() + Math.floor(Math.random() * 1000),
-            groupId: activeGroup.groupId,
-            userId: sender.id,
-            reason: 'Speak english only',
-            issuedBy: BOT_ID,
-            issuedAt: now,
-            expiresAt: now + activeGroup.warnExpiryHours * 3600 * 1000,
-          },
-        ]);
-        const esc = determineWarningEscalation(nextCount, activeGroup);
-        if (esc.action !== 'warn') {
-          applyRestriction(activeGroup.groupId, sender.id, esc.action, 'Warn limit reached (English-only)', esc.durationSec);
-        }
-        emitLog(
-          activeGroup.groupId,
-          esc.action === 'warn' ? 'english_only_warn' : esc.action,
-          sender.id,
-          sender.username,
-          BOT_ID,
-          BOT_NAME,
-          `Warning ${nextCount}/${activeGroup.warnThreshold}: non-English (${langCheck.reason})`
-        );
-        const lastNotice = englishNoticeRef.current.get(activeGroup.groupId) ?? 0;
-        if (now - lastNotice > 4000) {
-          englishNoticeRef.current.set(activeGroup.groupId, now);
-          botReply(activeGroup.groupId, '⚠️ Warn: Speak english only.');
-        }
-        return;
-      }
-    }
-
     // Track user activity timestamp for /summary offline-to-online window
     lastSeenRef.current.set(key, now);
 
@@ -2489,8 +2498,6 @@ export default function TelegramBotPreview() {
       | 'flood'
       | 'word'
       | 'raid'
-      | 'non_english'
-      | 'mixed_english'
       | 'summary'
       | 'giveaway'
       | 'fundstars'
@@ -2501,8 +2508,6 @@ export default function TelegramBotPreview() {
     if (kind === 'join') triggerMemberJoin(activeGroup);
     if (kind === 'link') sendMessage('Join free channel t.me/+ScamGroup99', SIM_USERS[4].id);
     if (kind === 'word') sendMessage('Claim FREE CRYPTO airdrop right now', SIM_USERS[4].id);
-    if (kind === 'non_english') sendMessage('नमस्ते सभी लोग, कैसे हैं?', SIM_USERS[4].id);
-    if (kind === 'mixed_english') sendMessage('Hey bhai kaise ho, is this server fast?', SIM_USERS[3].id);
     if (kind === 'summary') sendMessage('/summary', activeSender.id);
     if (kind === 'giveaway') sendMessage('/giveaway 2m 300 stars', BOT_OWNER_ID);
     if (kind === 'fundstars') sendMessage('/fundstars 100', BOT_OWNER_ID);
@@ -2687,18 +2692,6 @@ export default function TelegramBotPreview() {
                     className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
                   >
                     Simulate raid wave
-                  </button>
-                  <button
-                    onClick={() => triggerEvent('non_english')}
-                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
-                  >
-                    Simulate non-English text
-                  </button>
-                  <button
-                    onClick={() => triggerEvent('mixed_english')}
-                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
-                  >
-                    Simulate mixed English + native
                   </button>
                   <button
                     onClick={() => triggerEvent('summary')}

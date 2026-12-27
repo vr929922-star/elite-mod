@@ -36,7 +36,6 @@ def _render_dashboard(rows) -> tuple[str, InlineKeyboardMarkup | None]:
         live = giveaway_service.get_active(group.group_id) is not None
         flags = [
             "Link" if cfg.antilink_enabled else None,
-            "EN" if cfg.english_only_enabled else None,
             "CAPTCHA" if cfg.captcha_enabled else None,
             "Raid" if cfg.antiraid_enabled else None,
             "LOCKED" if cfg.chat_locked else None,

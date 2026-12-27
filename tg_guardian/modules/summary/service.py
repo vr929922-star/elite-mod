@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import re
 import time
 from collections import Counter
@@ -97,24 +98,28 @@ class ChatSummaryService:
         sections: list[str] = []
         for topic in main_topics:
             freq = Counter(kw for e in topic["items"] for kw in self._keywords(e.text))
-            title = " ".join(w.capitalize() for w, _ in freq.most_common(3)) or "Group Discussion"
+            title = html.escape(
+                " ".join(w.capitalize() for w, _ in freq.most_common(3)) or "Group Discussion"
+            )
             first, last = topic["items"][0], topic["items"][-1]
             verb = "asked about" if "?" in first.text else "brought up"
-            opener = self._shorten(first.text)
+            opener = html.escape(self._shorten(first.text))
+            first_name = html.escape(first.sender_name)
+            last_name = html.escape(last.sender_name)
             if len(topic["items"]) == 1:
-                body = f"<b>{first.sender_name}</b> {verb} \"{opener}.\""
+                body = f"<b>{first_name}</b> {verb} \"{opener}.\""
             else:
-                follow = self._shorten(last.text)
+                follow = html.escape(self._shorten(last.text))
                 if last.sender_name == first.sender_name:
-                    body = f"<b>{first.sender_name}</b> {verb} \"{opener}\" and added \"{follow}.\""
+                    body = f"<b>{first_name}</b> {verb} \"{opener}\" and added \"{follow}.\""
                 else:
                     reply_verb = "asked" if "?" in last.text else "noted"
-                    body = f"<b>{first.sender_name}</b> {verb} \"{opener}.\" <b>{last.sender_name}</b> {reply_verb} \"{follow}.\""
+                    body = f"<b>{first_name}</b> {verb} \"{opener}.\" <b>{last_name}</b> {reply_verb} \"{follow}.\""
             sections.append(f"📌 <b>{title}</b>\n{body}")
 
         if remaining:
             bullets = [
-                f"• <b>{c['items'][0].sender_name}</b> mentioned \"{self._shorten(c['items'][0].text, 68)}.\""
+                f"• <b>{html.escape(c['items'][0].sender_name)}</b> mentioned \"{html.escape(self._shorten(c['items'][0].text, 68))}.\""
                 for c in remaining[:3]
             ]
             sections.append("📌 <b>Other Topics</b>\n" + "\n".join(bullets))

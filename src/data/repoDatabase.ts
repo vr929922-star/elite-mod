@@ -415,12 +415,33 @@ class GuardianRepository:
                     last_seen_at=now,
                 )
             )
-        else:
+            await self.session.flush()
+            return
+        if (
+            user.username != username
+            or user.first_name != first_name
+            or user.last_name != last_name
+        ):
             user.username = username
             user.first_name = first_name
             user.last_name = last_name
             user.last_seen_at = now
-        await self.session.flush()
+            await self.session.flush()
+
+    async def get_user_by_id(self, user_id: int) -> User | None:
+        return await self.session.get(User, user_id)
+
+    async def find_user_by_username(self, username: str) -> User | None:
+        clean = username.strip().lstrip("@").lower()
+        if not clean:
+            return None
+        stmt = (
+            select(User)
+            .where(func.lower(User.username) == clean)
+            .order_by(User.last_seen_at.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
 
     async def list_groups_with_settings(self) -> list[tuple[Group, GroupSettings]]:
         stmt = (
@@ -660,6 +681,15 @@ class GuardianRepository:
         timeout_sec: int,
         prompt_message_id: int | None = None,
     ) -> CaptchaSession:
+        await self.session.execute(
+            update(CaptchaSession)
+            .where(
+                CaptchaSession.group_id == group_id,
+                CaptchaSession.user_id == user_id,
+                CaptchaSession.status == "pending",
+            )
+            .values(status="superseded")
+        )
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=timeout_sec)
         session = CaptchaSession(
             group_id=group_id,

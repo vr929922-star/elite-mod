@@ -21,8 +21,22 @@ class PermissionContextMiddleware(BaseMiddleware):
             chat, user = event.message.chat, event.from_user
 
         if chat and user and chat.type in {"group", "supergroup"}:
-            data["is_admin"] = await is_user_admin(event.bot, chat.id, user.id)
-            data["is_group_owner"] = await is_group_owner(event.bot, chat.id, user.id)
+            is_anon_group_admin = (
+                isinstance(event, Message)
+                and event.sender_chat is not None
+                and event.sender_chat.id == chat.id
+                and user.id == 1087968824
+            )
+            data["is_admin"] = (
+                True
+                if is_anon_group_admin
+                else await is_user_admin(event.bot, chat.id, user.id)
+            )
+            data["is_group_owner"] = (
+                False
+                if is_anon_group_admin
+                else await is_group_owner(event.bot, chat.id, user.id)
+            )
         else:
             data["is_admin"] = False
             data["is_group_owner"] = False

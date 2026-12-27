@@ -7,10 +7,10 @@ Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiog
 ## Core Modules
 - **Owner Dashboard (`/dashboard`)**: Bot-owner-only list of all connected groups, protections, lock status, and inline Lock/Unlock controls.
 - **Giveaway Events (`/giveaway`, `/endgiveaway`)**: Group-owner-only King-of-the-Hill hold-the-lead events with live banner updates, lead-steal alerts, and automatic winner announcements.
-- **English-Only (`/englishonly on|off`)**: Deletes non-English and mixed-language messages silently without mentioning or warning the user.
+- **Moderation & Auto-Clean**: `/warn`, `/dwarn`, `/mute`, `/dmute`, `/unmute`, `/ban`, `/unban`, `/kick`, `/info`, and `/id` work by reply, `@username`, or numeric user ID, and admin/bot command messages auto-delete after 2 minutes.
 - **Chat Summary (`/summary`)**: Compact topic-grouped recap from offline to online with shared cooldown flood protection.
-- **Anti-Spam / Anti-Flood / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (`/captcha on|off`)**.
-- **Warnings & Punishments**: Flexible escalation (`warn` -> `warn` -> `mute` -> configurable overflow), duration parsing (`10m`, `2h`, `3d`).
+- **Anti-Spam / Anti-Flood (`/setflood`) / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (`/captcha on|off`)**.
+- **Warnings & Punishments**: Escalates to automatic **ban** when warnings hit the configured limit (`warn_limit = 3` default), clears warnings on ban, and parses durations (`10m`, `2h`, `3d`).
 - **Logging**: Dedicated moderation log channel recording user ID, username, group ID, action, reason, admin, and UTC timestamp.
 
 ## Quick Start (Fadehost — Python Container)

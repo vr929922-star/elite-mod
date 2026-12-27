@@ -103,6 +103,13 @@ async def deliver_daily_payout(
     cost = max(1, min(int(cfg.daily_gift_cost), MAX_GIFT_STARS))
     comment = (cfg.daily_gift_comment or "").strip()
     gift_id = await pick_available_gift_id(bot, cost, cfg.daily_gift_id)
+    if gift_id is None:
+        return (
+            f"Could not deliver gifts: no matching Telegram Star gift found in catalog for <b>{cost}⭐</b>.\n"
+            f"💰 Vault balance untouched: <b>{cfg.star_balance} Stars</b>.\n"
+            "🏁 <i>This 1-day giveaway has ended. Run /startdaily to host another.</i>"
+        )
+
     delivered: list[str] = []
     skipped = 0
     failed = 0
@@ -111,27 +118,21 @@ async def deliver_daily_payout(
         if cfg.star_balance < cost:
             skipped += 1
             continue
-        ok = False
-        if gift_id:
-            try:
-                kwargs = {"user_id": entry.user_id, "gift_id": gift_id}
-                if comment:
-                    kwargs["text"] = comment
-                await bot.send_gift(**kwargs)
-                ok = True
-            except TelegramAPIError as exc:
-                failed += 1
-                logger.warning("send_gift failed for user %s: %s", entry.user_id, exc)
-                continue
-        else:
-            ok = True
+        try:
+            kwargs = {"user_id": entry.user_id, "gift_id": gift_id}
+            if comment:
+                kwargs["text"] = comment
+            await bot.send_gift(**kwargs)
+        except TelegramAPIError as exc:
+            failed += 1
+            logger.warning("send_gift failed for user %s: %s", entry.user_id, exc)
+            continue
 
-        if ok:
-            await repo.deduct_stars(cfg.group_id, cost)
-            handle = f"@{html.escape(entry.username)}" if entry.username else html.escape(entry.first_name)
-            delivered.append(
-                f"{len(delivered) + 1}. {handle} ({entry.message_count} msgs) → <b>{html.escape(cfg.daily_gift_label)}</b>"
-            )
+        await repo.deduct_stars(cfg.group_id, cost)
+        handle = f"@{html.escape(entry.username)}" if entry.username else html.escape(entry.first_name)
+        delivered.append(
+            f"{len(delivered) + 1}. {handle} ({entry.message_count} msgs) → <b>{html.escape(cfg.daily_gift_label)}</b>"
+        )
 
     if not delivered:
         return (

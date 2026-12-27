@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import CaptchaSession
@@ -57,12 +57,28 @@ class CaptchaService:
             CaptchaSession.status == "pending",
         )
         row = (await session.execute(stmt)).scalar_one_or_none()
-        if row is None or row.expires_at <= now:
-            if row is not None:
-                row.status = "expired"
+        if row is None:
+            return False
+        expires_at = (
+            row.expires_at
+            if row.expires_at.tzinfo is not None
+            else row.expires_at.replace(tzinfo=timezone.utc)
+        )
+        if expires_at <= now:
+            row.status = "expired"
             return False
 
         row.status = "verified"
+        await session.execute(
+            update(CaptchaSession)
+            .where(
+                CaptchaSession.group_id == group_id,
+                CaptchaSession.user_id == user_id,
+                CaptchaSession.status == "pending",
+                CaptchaSession.id != row.id,
+            )
+            .values(status="superseded")
+        )
         await session.flush()
         return True
 

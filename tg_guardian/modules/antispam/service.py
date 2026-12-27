@@ -85,6 +85,10 @@ class AntiSpamService:
         else:
             now = time.time()
             cutoff = now - repeat_window_sec
+            if len(self._mem_repeats) > 2000:
+                stale = [k for k, v in self._mem_repeats.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._mem_repeats.pop(k, None)
             win = self._mem_repeats[key]
             while win and win[0] <= cutoff:
                 win.popleft()

@@ -370,11 +370,18 @@ async def cmd_giveaway(message: Message, session: AsyncSession) -> None:
         hold_duration_sec=hold_sec,
         started_by=message.from_user.id if message.from_user else 0,
     )
-    banner_msg = await message.bot.send_message(
-        chat_id=group.group_id,
-        text=render_banner(ev),
-        reply_markup=owner_end_keyboard(ev.event_id),
-    )
+    try:
+        banner_msg = await message.bot.send_message(
+            chat_id=group.group_id,
+            text=render_banner(ev),
+            reply_markup=owner_end_keyboard(ev.event_id),
+        )
+    except TelegramAPIError as exc:
+        giveaway_service.cancel_event(group.group_id)
+        await message.reply(
+            f"Could not post giveaway banner in <b>{html.escape(group.title)}</b>: {html.escape(str(exc))}"
+        )
+        return
     ev.banner_message_id = banner_msg.message_id
     await message.reply(
         f"🚀 Live giveaway started in <b>{html.escape(group.title)}</b>!\n"
