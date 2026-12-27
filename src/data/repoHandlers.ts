@@ -104,7 +104,7 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
         "<b>General</b>\\n"
         "/start /help /id /info /admins /rules /summary /report\\n\\n"
         "<b>Moderation (Admins)</b>\\n"
-        "/ban /unban /mute /dmute /unmute /kick /warn /dwarn /warnings /resetwarns /purge\\n\\n"
+        "/ban /unban /mute /dmute /unmute /kick /warn /dwarn /warns /resetwarns /purge\\n\\n"
         "<b>Protection (Admins)</b>\\n"
         "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /filters",
         is_admin=is_admin,
@@ -310,13 +310,13 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, ChatMemberUpdated, ChatPermissions, Message
+from aiogram.types import CallbackQuery, ChatMemberUpdated, ChatPermissions, InlineKeyboardMarkup, Message
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.repositories import GuardianRepository
 from handlers.commands import record_summary_message
-from keyboards.inline import captcha_keyboard
+from keyboards.inline import captcha_keyboard, remove_warn_keyboard
 from modules.antiflood.service import AntiFloodService
 from modules.antilink.service import AntiLinkService
 from modules.antiraid.service import AntiRaidService
@@ -358,8 +358,12 @@ def format_user_mention(user_id: int, first_name: str, username: str | None) -> 
     return f'<a href="tg://user?id={user_id}">{label}</a>'
 
 
-async def _reply_admin_auto_delete(message: Message, text: str) -> Message:
-    sent = await message.reply(text)
+async def _reply_admin_auto_delete(
+    message: Message,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message:
+    sent = await message.reply(text, reply_markup=reply_markup)
     if message.chat.type in {"group", "supergroup"}:
         schedule_auto_delete(message.bot, message.chat.id, message.message_id, sent.message_id)
     return sent
@@ -404,7 +408,7 @@ async def _resolve_target_and_args(
         )
 
     for ent in message.entities or ():
-        if ent.type == "text_mention" and ent.user and ent.offset <= cmd_len + 2:
+        if ent.type == "text_mention" and ent.user and ent.offset >= cmd_len and not raw_text[cmd_len:ent.offset].strip():
             u = ent.user
             await repo.upsert_user(
                 user_id=u.id,
@@ -653,18 +657,20 @@ async def _execute_warn(
         reason=f"{reason} ({outcome.active_count}/{outcome.limit})",
     )
 
+    reason_block = f"\\n<b>Reason:</b>\\n{html.escape(tail)}" if tail else ""
+
     if outcome.escalation_action == "ban":
         if applied:
             await repo.reset_warnings(message.chat.id, target.user_id)
             await _reply_admin_auto_delete(
                 message,
-                f"🚫 {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>banned</b>.",
+                f"🚫 User {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>banned</b>.{reason_block}",
             )
         else:
             await _reply_admin_auto_delete(
                 message,
-                f"⚠️ Warning <b>{outcome.active_count}/{outcome.limit}</b> issued to {mention}, "
-                f"but <b>ban failed</b> — ensure @elitemoderationbot has the <b>Ban Users</b> permission.",
+                f"⚠️ User {mention} has <b>{outcome.active_count}/{outcome.limit}</b> warnings, "
+                f"but <b>ban failed</b> — ensure @elitemoderationbot has the <b>Ban Users</b> permission.{reason_block}",
             )
         return
 
@@ -672,20 +678,61 @@ async def _execute_warn(
         if applied:
             await _reply_admin_auto_delete(
                 message,
-                f"🔇 {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>muted</b>.",
+                f"🔇 User {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>muted</b>.{reason_block}",
             )
         else:
             await _reply_admin_auto_delete(
                 message,
-                f"⚠️ Warning <b>{outcome.active_count}/{outcome.limit}</b> issued to {mention}, "
-                f"but mute failed — check bot permissions.",
+                f"⚠️ User {mention} has <b>{outcome.active_count}/{outcome.limit}</b> warnings, "
+                f"but mute failed — check bot permissions.{reason_block}",
             )
         return
 
+    markup = (
+        remove_warn_keyboard(outcome.warning_id, target.user_id)
+        if outcome.warning_id
+        else None
+    )
     await _reply_admin_auto_delete(
         message,
-        f"⚠️ Warning issued to {mention} (<b>{outcome.active_count}/{outcome.limit}</b>).",
+        f"User {mention} has <b>{outcome.active_count}/{outcome.limit}</b> warnings; be careful!{reason_block}",
+        reply_markup=markup,
     )
+
+
+@router.callback_query(F.data.startswith("rmwarn:"))
+async def cb_remove_warn(
+    callback: CallbackQuery, session: AsyncSession, is_admin: bool
+) -> None:
+    if not callback.message or not is_admin:
+        await callback.answer("Administrator permissions required.", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].lstrip("-").isdigit():
+        await callback.answer("Invalid warning reference.", show_alert=True)
+        return
+    warning_id = int(parts[1])
+    target_user_id = int(parts[2])
+    repo = GuardianRepository(session)
+    removed = await repo.deactivate_warning(callback.message.chat.id, warning_id)
+    if not removed:
+        await callback.answer("Warning already removed or expired.", show_alert=True)
+        return
+    remaining = await repo.count_active_warnings(callback.message.chat.id, target_user_id)
+    cfg = await repo.get_or_create_group_settings(
+        callback.message.chat.id,
+        callback.message.chat.title or "Group",
+        callback.message.chat.username,
+        sync_username=True,
+    )
+    admin_label = format_user_mention(
+        callback.from_user.id, callback.from_user.first_name, callback.from_user.username
+    )
+    await callback.message.edit_text(
+        f"✅ Warning removed by {admin_label} (active warnings: <b>{remaining}/{cfg.warn_limit}</b>).",
+        reply_markup=None,
+    )
+    await callback.answer("Warning removed.")
 
 
 @router.message(Command("warn"))
@@ -702,12 +749,12 @@ async def cmd_dwarn(
     await _execute_warn(message, session, redis, is_admin, delete_replied=True)
 
 
-@router.message(Command("warnings"))
-async def cmd_warnings(
+@router.message(Command("warns"))
+async def cmd_warns(
     message: Message, session: AsyncSession, is_admin: bool = False
 ) -> None:
     if message.chat.type == "private":
-        await message.reply("Use /warnings inside a Telegram group.")
+        await message.reply("Use /warns inside a Telegram group.")
         return
     target, _, err_hint = await _resolve_target_and_args(message, session)
     if not target:
@@ -725,11 +772,17 @@ async def cmd_warnings(
         )
     mention = format_user_mention(target.user_id, target.first_name, target.username)
     repo = GuardianRepository(session)
+    cfg = await repo.get_or_create_group_settings(
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
+    )
     warns = await repo.list_active_warnings(message.chat.id, target.user_id)
     if not warns:
-        text = f"{mention} has 0 active warnings."
+        text = f"{mention} has <b>0/{cfg.warn_limit}</b> active warnings."
     else:
-        lines = [f"<b>Active Warnings for {mention} ({len(warns)})</b>"]
+        lines = [f"<b>Active Warnings for {mention}: {len(warns)}/{cfg.warn_limit}</b>"]
         for idx, warn in enumerate(warns, start=1):
             lines.append(f"{idx}. {html.escape(warn.reason)}")
         text = "\\n".join(lines)
@@ -831,8 +884,13 @@ async def _execute_mute(
         reason=reason,
     )
     dur_label = f"{effective_sec}s" if effective_sec < 60 else f"{effective_sec // 60}m"
+    reason_block = (
+        f"\\n<b>Reason:</b>\\n{html.escape(reason)}"
+        if reason != "No reason provided"
+        else ""
+    )
     await _reply_admin_auto_delete(
-        message, f"🔇 Muted {mention} for <b>{dur_label}</b>."
+        message, f"🔇 Muted {mention} for <b>{dur_label}</b>.{reason_block}"
     )
 
 
@@ -936,7 +994,8 @@ async def cmd_ban(
         admin_label=message.from_user.username or message.from_user.first_name,
         reason=reason,
     )
-    await _reply_admin_auto_delete(message, f"🚫 Banned {mention}.")
+    reason_block = f"\\n<b>Reason:</b>\\n{html.escape(tail)}" if tail else ""
+    await _reply_admin_auto_delete(message, f"🚫 Banned {mention}.{reason_block}")
 
 
 @router.message(Command("unban"))
@@ -978,7 +1037,7 @@ async def cmd_kick(
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    target, _, err_hint = await _resolve_target_and_args(message, session)
+    target, tail, err_hint = await _resolve_target_and_args(message, session)
     if not target:
         await _reply_admin_auto_delete(
             message,
@@ -1001,7 +1060,31 @@ async def cmd_kick(
             f"⚠️ Could not kick {mention}. Verify @elitemoderationbot has the <b>Ban Users</b> permission.",
         )
         return
-    await _reply_admin_auto_delete(message, f"👢 Kicked {mention}.")
+    reason = tail or "No reason provided"
+    if message.from_user:
+        repo = GuardianRepository(session)
+        settings = await repo.get_or_create_group_settings(
+            message.chat.id,
+            message.chat.title or "Group",
+            message.chat.username,
+            sync_username=True,
+        )
+        await repo.record_moderation_action(
+            message.chat.id, target.user_id, message.from_user.id, "kick", reason, "manual"
+        )
+        await modlog.emit(
+            message.bot,
+            settings.log_channel_id,
+            group_id=message.chat.id,
+            action="kick",
+            target_user_id=target.user_id,
+            target_username=target.username,
+            admin_id=message.from_user.id,
+            admin_label=message.from_user.username or message.from_user.first_name,
+            reason=reason,
+        )
+    reason_block = f"\\n<b>Reason:</b>\\n{html.escape(tail)}" if tail else ""
+    await _reply_admin_auto_delete(message, f"👢 Kicked {mention}.{reason_block}")
 
 
 @router.message(Command("purge"))
@@ -2097,6 +2180,19 @@ def captcha_keyboard(token: str, group_id: int | None = None) -> InlineKeyboardM
     )
 
 
+def remove_warn_keyboard(warning_id: int, user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Remove warn (admin only)",
+                    callback_data=f"rmwarn:{warning_id}:{user_id}",
+                )
+            ]
+        ]
+    )
+
+
 def settings_keyboard(cfg: GroupSettings) -> InlineKeyboardMarkup:
     def state(flag: bool) -> str:
         return "ON" if flag else "OFF"
@@ -2388,9 +2484,16 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestUsers,
     LabeledPrice,
     Message,
+    MessageOriginChannel,
+    MessageOriginHiddenUser,
+    MessageOriginUser,
     PreCheckoutQuery,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -3351,7 +3454,7 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
                 "⭐ Payment received, but this /sendgifts session expired. Contact the bot owner."
             )
             return
-        targets: list[tuple[int, str]] = list(order.get("targets", []))  # type: ignore[arg-type]
+        targets: list[tuple[int | str, str]] = list(order.get("targets", []))  # type: ignore[arg-type]
         gifts_each = max(1, int(order.get("gifts_each", 1)))
         cost = max(1, min(int(order.get("gift_cost", 15)), MAX_GIFT_STARS))
         gift_label = str(order.get("gift_label", "🧸 Teddy (15⭐)"))
@@ -3808,24 +3911,98 @@ def _sendgifts_gift_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _sendgifts_pick_users_keyboard(planned_count: int) -> ReplyKeyboardMarkup:
+    qty = max(1, min(10, int(planned_count)))
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(
+                    text="👤 Pick Any Telegram User(s)",
+                    request_users=KeyboardButtonRequestUsers(
+                        request_id=7001,
+                        user_is_bot=False,
+                        max_quantity=qty,
+                        request_name=True,
+                        request_username=True,
+                    ),
+                )
+            ]
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=False,
+    )
+
+
+async def _send_picker_helper(
+    bot: Bot, chat_id: int, wiz: dict[str, object]
+) -> None:
+    old_id = wiz.get("picker_msg_id")
+    if isinstance(old_id, int):
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=old_id)
+        except TelegramAPIError:
+            pass
+        wiz.pop("picker_msg_id", None)
+    rec_count = int(wiz.get("recipients_count", 1))
+    try:
+        helper = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "👇 Tap <b>👤 Pick Any Telegram User(s)</b> to choose anyone across Telegram "
+                "(no shared group needed), or forward a message / send numeric IDs."
+            ),
+            reply_markup=_sendgifts_pick_users_keyboard(rec_count),
+        )
+        wiz["picker_msg_id"] = helper.message_id
+    except TelegramAPIError:
+        pass
+
+
+async def _clear_picker_helper(
+    bot: Bot, chat_id: int, wiz: dict[str, object]
+) -> None:
+    old_id = wiz.pop("picker_msg_id", None)
+    if isinstance(old_id, int):
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=old_id)
+        except TelegramAPIError:
+            pass
+
+
 def _sendgifts_targets_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboardMarkup]:
     rec_count = int(wiz.get("recipients_count", 1))
     gifts_each = int(wiz.get("gifts_per_recipient", 1))
     gift_label = html.escape(str(wiz.get("gift_label", "🧸 Teddy (15⭐)")))
+    existing: list[tuple[int | str, str]] = list(wiz.get("resolved_targets") or [])  # type: ignore[arg-type]
+    selected_line = ""
+    rows: list[list[InlineKeyboardButton]] = []
+    if existing:
+        preview = ", ".join(html.escape(lbl) for _, lbl in existing[:8])
+        if len(existing) > 8:
+            preview += f" (+{len(existing) - 8} more)"
+        selected_line = f"• <b>Selected ({len(existing)}/{rec_count}):</b> {preview}\\n\\n"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"➡️ Continue with {len(existing)} Recipient(s)",
+                    callback_data="sg:step_cmt",
+                ),
+                InlineKeyboardButton(text="🗑 Clear", callback_data="sg:clear_targets"),
+            ]
+        )
     text = (
-        f"👤 <b>Step 4/6 — Recipients (@username or User ID)</b>\\n\\n"
+        f"👤 <b>Step 4/6 — Recipients (Anyone in Telegram)</b>\\n\\n"
         f"• <b>Gift:</b> {gift_label}\\n"
-        f"• <b>Recipients Planned:</b> {rec_count} · <b>Gifts Each:</b> {gifts_each}\\n\\n"
-        f"Send the <b>@usernames</b> or numeric <b>user IDs</b> separated by spaces, commas, or newlines\\n"
-        f"(e.g. <code>@alice @bob 123456789</code>):"
+        f"• <b>Recipients Planned:</b> {rec_count} · <b>Gifts Each:</b> {gifts_each}\\n"
+        f"{selected_line}\\n"
+        f"You can add <b>anyone on Telegram</b> using any method:\\n"
+        f"• Tap <b>👤 Pick Any Telegram User(s)</b> at the bottom to search globally\\n"
+        f"• <b>Forward</b> any message or share a <b>Contact</b> from them\\n"
+        f"• Send numeric <b>User ID(s)</b> (e.g. <code>123456789</code>) or public <code>@username</code> / <code>@channel</code>:"
     )
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="« Back", callback_data="sg:step_gift")],
-            [InlineKeyboardButton(text="Cancel", callback_data="sg:cancel")],
-        ]
-    )
-    return text, markup
+    rows.append([InlineKeyboardButton(text="« Back", callback_data="sg:step_gift")])
+    rows.append([InlineKeyboardButton(text="Cancel", callback_data="sg:cancel")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _sendgifts_comment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboardMarkup]:
@@ -3859,7 +4036,7 @@ def _sendgifts_comment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboa
 
 
 def _sendgifts_payment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboardMarkup]:
-    resolved: list[tuple[int, str]] = list(wiz.get("resolved_targets") or [])  # type: ignore[arg-type]
+    resolved: list[tuple[int | str, str]] = list(wiz.get("resolved_targets") or [])  # type: ignore[arg-type]
     rec_count = len(resolved)
     gifts_each = int(wiz.get("gifts_per_recipient", 1))
     cost = int(wiz.get("gift_cost", 15))
@@ -3901,23 +4078,82 @@ def _sendgifts_payment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboa
     return text, markup
 
 
+def _merge_gift_targets(
+    existing: list[tuple[int | str, str]],
+    incoming: list[tuple[int | str, str]],
+) -> list[tuple[int | str, str]]:
+    merged: list[tuple[int | str, str]] = list(existing)
+    seen = {
+        str(item[0]).lower() if isinstance(item[0], str) else str(item[0])
+        for item in existing
+    }
+    for target_id, label in incoming:
+        key = str(target_id).lower() if isinstance(target_id, str) else str(target_id)
+        if key not in seen:
+            seen.add(key)
+            merged.append((target_id, label))
+    return merged
+
+
+def _normalize_handle_token(raw_tok: str) -> str:
+    tok = raw_tok.strip()
+    m = re.match(r"^(?:https?://)?(?:t\\.me|telegram\\.me)/([a-zA-Z0-9_]{3,64})/?$", tok, re.IGNORECASE)
+    if m:
+        return f"@{m.group(1)}"
+    return tok
+
+
 async def _resolve_gift_targets(
-    bot: Bot, session: AsyncSession, raw: str
-) -> tuple[list[tuple[int, str]], list[str]]:
-    tokens = [t.strip() for t in re.split(r"[\\s,]+", raw.strip()) if t.strip()]
+    bot: Bot,
+    session: AsyncSession,
+    raw: str,
+    entities: list[object] | None = None,
+) -> tuple[list[tuple[int | str, str]], list[str]]:
     repo = GuardianRepository(session)
-    resolved: list[tuple[int, str]] = []
-    seen_ids: set[int] = set()
+    resolved: list[tuple[int | str, str]] = []
+    seen_keys: set[str] = set()
     unresolved: list[str] = []
+
+    mention_ranges: list[tuple[int, int]] = []
+    for ent in entities or ():
+        if getattr(ent, "type", None) == "text_mention" and getattr(ent, "user", None):
+            u = ent.user
+            if getattr(u, "is_bot", False):
+                continue
+            await repo.upsert_user(
+                user_id=u.id,
+                first_name=u.first_name or f"User {u.id}",
+                username=u.username,
+                last_name=u.last_name,
+            )
+            key = str(u.id)
+            if key not in seen_keys:
+                lbl = f"@{u.username}" if u.username else (u.first_name or f"ID {u.id}")
+                resolved.append((u.id, lbl))
+                seen_keys.add(key)
+            mention_ranges.append((int(ent.offset), int(ent.offset) + int(ent.length)))
+
+    if mention_ranges:
+        chars = list(raw)
+        for start, end in sorted(mention_ranges, reverse=True):
+            del chars[start:end]
+        raw = "".join(chars)
+
+    tokens = [
+        _normalize_handle_token(t)
+        for t in re.split(r"[\\s,]+", raw.strip())
+        if t.strip()
+    ]
 
     for tok in tokens:
         if tok.lstrip("-").isdigit():
             uid = int(tok)
-            if uid <= 0:
+            if uid == 0:
                 unresolved.append(tok)
                 continue
-            if uid not in seen_ids:
-                db_user = await repo.get_user_by_id(uid)
+            key = str(uid)
+            if key not in seen_keys:
+                db_user = await repo.get_user_by_id(uid) if uid > 0 else None
                 if db_user:
                     if db_user.is_bot:
                         unresolved.append(tok)
@@ -3927,26 +4163,24 @@ async def _resolve_gift_targets(
                         if db_user.username
                         else (db_user.first_name or f"ID {uid}")
                     )
-                    resolved.append((uid, label))
-                    seen_ids.add(uid)
                 else:
                     label = f"ID {uid}"
                     try:
                         chat = await bot.get_chat(uid)
-                        if getattr(chat, "type", None) != "private":
-                            unresolved.append(tok)
-                            continue
-                        label = f"@{chat.username}" if chat.username else (chat.first_name or label)
-                        await repo.upsert_user(
-                            user_id=chat.id,
-                            first_name=chat.first_name or f"User {uid}",
-                            username=chat.username,
-                            last_name=chat.last_name,
-                        )
+                        if getattr(chat, "type", None) == "private":
+                            label = f"@{chat.username}" if chat.username else (chat.first_name or label)
+                            await repo.upsert_user(
+                                user_id=chat.id,
+                                first_name=chat.first_name or f"User {uid}",
+                                username=chat.username,
+                                last_name=chat.last_name,
+                            )
+                        elif getattr(chat, "type", None) == "channel":
+                            label = f"@{chat.username}" if chat.username else (chat.title or label)
                     except TelegramAPIError:
                         pass
-                    resolved.append((uid, label))
-                    seen_ids.add(uid)
+                resolved.append((uid, label))
+                seen_keys.add(key)
             continue
 
         uname = tok.lstrip("@")
@@ -3959,23 +4193,33 @@ async def _resolve_gift_targets(
             if db_user.is_bot:
                 unresolved.append(f"@{uname}")
                 continue
-            if db_user.user_id not in seen_ids:
+            key = str(db_user.user_id)
+            if key not in seen_keys:
                 resolved.append((db_user.user_id, f"@{db_user.username or uname}"))
-                seen_ids.add(db_user.user_id)
+                seen_keys.add(key)
             continue
 
         try:
             chat = await bot.get_chat(f"@{uname}")
-            if chat.id > 0 and getattr(chat, "type", None) == "private":
+            chat_type = getattr(chat, "type", None)
+            if chat.id > 0 and chat_type == "private":
                 await repo.upsert_user(
                     user_id=chat.id,
                     first_name=chat.first_name or uname,
                     username=chat.username or uname,
                     last_name=chat.last_name,
                 )
-                if chat.id not in seen_ids:
+                key = str(chat.id)
+                if key not in seen_keys:
                     resolved.append((chat.id, f"@{chat.username or uname}"))
-                    seen_ids.add(chat.id)
+                    seen_keys.add(key)
+                continue
+            if chat_type == "channel":
+                handle = f"@{chat.username or uname}"
+                key = handle.lower()
+                if key not in seen_keys:
+                    resolved.append((handle, handle))
+                    seen_keys.add(key)
                 continue
         except TelegramAPIError:
             pass
@@ -4044,7 +4288,9 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
     action = parts[1]
 
     if action == "cancel":
-        SEND_GIFTS_WIZARD.pop(user_id, None)
+        old_wiz = SEND_GIFTS_WIZARD.pop(user_id, None)
+        if old_wiz:
+            await _clear_picker_helper(callback.bot, callback.message.chat.id, old_wiz)
         await callback.message.edit_text("Gift sending cancelled.", reply_markup=None)
         await callback.answer()
         return
@@ -4104,6 +4350,7 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
             wiz["gifts_per_recipient"] = cnt
         else:
             cnt = int(wiz.get("gifts_per_recipient", 1))
+            await _clear_picker_helper(callback.bot, callback.message.chat.id, wiz)
         wiz["step"] = "gift"
         await callback.message.edit_text(
             f"🎁 <b>Step 3/6 — Choose Star Gift</b>\\n\\n"
@@ -4126,23 +4373,37 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
         wiz["step"] = "targets"
         text, markup = _sendgifts_targets_prompt(wiz)
         await callback.message.edit_text(text, reply_markup=markup)
+        await _send_picker_helper(callback.bot, callback.message.chat.id, wiz)
         await callback.answer()
+        return
+
+    if action == "clear_targets":
+        wiz["resolved_targets"] = []
+        wiz["step"] = "targets"
+        text, markup = _sendgifts_targets_prompt(wiz)
+        await callback.message.edit_text(text, reply_markup=markup)
+        await callback.answer("Cleared recipient list.")
         return
 
     if action == "step_targets":
         wiz["step"] = "targets"
         text, markup = _sendgifts_targets_prompt(wiz)
         await callback.message.edit_text(text, reply_markup=markup)
+        await _send_picker_helper(callback.bot, callback.message.chat.id, wiz)
         await callback.answer()
         return
 
     if action == "step_cmt":
-        if not list(wiz.get("resolved_targets") or []):  # type: ignore[arg-type]
+        existing = list(wiz.get("resolved_targets") or [])  # type: ignore[arg-type]
+        if not existing:
             wiz["step"] = "targets"
             text, markup = _sendgifts_targets_prompt(wiz)
             await callback.message.edit_text(text, reply_markup=markup)
+            await _send_picker_helper(callback.bot, callback.message.chat.id, wiz)
             await callback.answer()
             return
+        await _clear_picker_helper(callback.bot, callback.message.chat.id, wiz)
+        wiz["recipients_count"] = len(existing)
         wiz["step"] = "comment"
         text, markup = _sendgifts_comment_prompt(wiz)
         await callback.message.edit_text(text, reply_markup=markup)
@@ -4154,6 +4415,7 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
             wiz["step"] = "targets"
             text, markup = _sendgifts_targets_prompt(wiz)
             await callback.message.edit_text(text, reply_markup=markup)
+            await _send_picker_helper(callback.bot, callback.message.chat.id, wiz)
             await callback.answer("Enter recipients first.")
             return
         mode = parts[2]
@@ -4241,6 +4503,125 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+async def _accept_sendgifts_batch(
+    message: Message,
+    wiz_sg: dict[str, object],
+    batch: list[tuple[int | str, str]],
+    *,
+    single_shot_text: bool = False,
+) -> None:
+    planned = max(1, int(wiz_sg.get("recipients_count", 1)))
+    existing: list[tuple[int | str, str]] = list(wiz_sg.get("resolved_targets") or [])  # type: ignore[arg-type]
+    merged = _merge_gift_targets(existing, batch) if not single_shot_text else (
+        _merge_gift_targets(existing, batch) if existing else batch
+    )
+    if len(merged) > MAX_SENDGIFT_RECIPIENTS:
+        await message.reply(f"Maximum {MAX_SENDGIFT_RECIPIENTS} recipients per batch.")
+        return
+
+    wiz_sg["resolved_targets"] = merged
+    if len(merged) >= planned or (single_shot_text and not existing):
+        wiz_sg["recipients_count"] = len(merged)
+        wiz_sg["step"] = "comment"
+        await _clear_picker_helper(message.bot, message.chat.id, wiz_sg)
+        text, markup = _sendgifts_comment_prompt(wiz_sg)
+        await message.reply(text, reply_markup=markup)
+        return
+
+    text, markup = _sendgifts_targets_prompt(wiz_sg)
+    await message.reply(text, reply_markup=markup)
+
+
+@router.message(F.chat.type == "private", F.users_shared)
+async def handle_sendgifts_users_shared(message: Message, session: AsyncSession) -> None:
+    if not message.from_user or not message.users_shared:
+        return
+    wiz_sg = SEND_GIFTS_WIZARD.get(message.from_user.id)
+    if not wiz_sg or wiz_sg.get("step") != "targets":
+        return
+    repo = GuardianRepository(session)
+    batch: list[tuple[int | str, str]] = []
+    for u in message.users_shared.users:
+        if u.user_id <= 0:
+            continue
+        uname = getattr(u, "username", None)
+        fname = getattr(u, "first_name", None) or getattr(u, "last_name", None) or f"User {u.user_id}"
+        await repo.upsert_user(
+            user_id=u.user_id,
+            first_name=fname,
+            username=uname,
+            last_name=getattr(u, "last_name", None),
+        )
+        label = f"@{uname}" if uname else (fname or f"ID {u.user_id}")
+        batch.append((u.user_id, label))
+    if not batch:
+        await message.reply("Select at least one Telegram user.")
+        return
+    await _accept_sendgifts_batch(message, wiz_sg, batch)
+
+
+@router.message(F.chat.type == "private", F.forward_origin)
+async def handle_sendgifts_forwarded(message: Message, session: AsyncSession) -> None:
+    if not message.from_user or not message.forward_origin:
+        return
+    wiz_sg = SEND_GIFTS_WIZARD.get(message.from_user.id)
+    if not wiz_sg or wiz_sg.get("step") != "targets":
+        return
+    repo = GuardianRepository(session)
+    origin = message.forward_origin
+    if isinstance(origin, MessageOriginUser):
+        u = origin.sender_user
+        if u.is_bot:
+            await message.reply("Bots cannot receive Telegram Star gifts. Pick a regular user.")
+            return
+        await repo.upsert_user(
+            user_id=u.id,
+            first_name=u.first_name or f"User {u.id}",
+            username=u.username,
+            last_name=u.last_name,
+        )
+        label = f"@{u.username}" if u.username else (u.first_name or f"ID {u.id}")
+        await _accept_sendgifts_batch(message, wiz_sg, [(u.id, label)])
+        return
+    if isinstance(origin, MessageOriginChannel):
+        c = origin.chat
+        target_id: int | str = f"@{c.username}" if c.username else c.id
+        label = f"@{c.username}" if c.username else (c.title or f"Channel {c.id}")
+        await _accept_sendgifts_batch(message, wiz_sg, [(target_id, label)])
+        return
+    if isinstance(origin, MessageOriginHiddenUser):
+        await message.reply(
+            "That user hides forwarded profile links in Privacy Settings.\\n"
+            "Tap <b>👤 Pick Any Telegram User(s)</b> below or paste their numeric user ID."
+        )
+        return
+    await message.reply("Forward a message from a Telegram user or channel to add them as a recipient.")
+
+
+@router.message(F.chat.type == "private", F.contact)
+async def handle_sendgifts_contact(message: Message, session: AsyncSession) -> None:
+    if not message.from_user or not message.contact:
+        return
+    wiz_sg = SEND_GIFTS_WIZARD.get(message.from_user.id)
+    if not wiz_sg or wiz_sg.get("step") != "targets":
+        return
+    c = message.contact
+    if not c.user_id:
+        await message.reply(
+            "That contact does not include a Telegram user ID.\\n"
+            "Tap <b>👤 Pick Any Telegram User(s)</b> below to select them."
+        )
+        return
+    repo = GuardianRepository(session)
+    await repo.upsert_user(
+        user_id=c.user_id,
+        first_name=c.first_name or f"User {c.user_id}",
+        last_name=c.last_name,
+    )
+    label = c.first_name or f"ID {c.user_id}"
+    await _accept_sendgifts_batch(message, wiz_sg, [(c.user_id, label)])
+
+
 @router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"))
 async def handle_private_wizard_text(message: Message, session: AsyncSession) -> None:
     if not message.from_user or not message.text:
@@ -4297,29 +4678,33 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             wiz_sg["step"] = "targets"
             text, markup = _sendgifts_targets_prompt(wiz_sg)
             await message.reply(text, reply_markup=markup)
+            await _send_picker_helper(message.bot, message.chat.id, wiz_sg)
             return
 
         if sg_step == "targets":
-            resolved, unresolved = await _resolve_gift_targets(message.bot, session, raw)
+            resolved, unresolved = await _resolve_gift_targets(
+                message.bot, session, raw, entities=list(message.entities or ())
+            )
             if unresolved:
                 bad = ", ".join(html.escape(u) for u in unresolved)
+                if resolved:
+                    wiz_sg["resolved_targets"] = _merge_gift_targets(
+                        list(wiz_sg.get("resolved_targets") or []), resolved  # type: ignore[arg-type]
+                    )
                 await message.reply(
-                    f"⚠️ Could not resolve: {bad}\\n\\n"
-                    "Send numeric Telegram user IDs (e.g. <code>123456789</code>) or @usernames of users seen in a connected group."
+                    f"⚠️ Telegram didn't expose user ID for: {bad}\\n\\n"
+                    "Tap <b>👤 Pick Any Telegram User(s)</b> at the bottom to pick them directly from anywhere on Telegram, "
+                    "forward any message from them, share their contact, or paste their numeric user ID.",
                 )
+                await _send_picker_helper(message.bot, message.chat.id, wiz_sg)
                 return
             if not resolved:
-                await message.reply("Send at least one valid @username or numeric user ID.")
+                await message.reply(
+                    "Send at least one numeric user ID / @username, forward a message, "
+                    "or tap <b>👤 Pick Any Telegram User(s)</b> below."
+                )
                 return
-            if len(resolved) > MAX_SENDGIFT_RECIPIENTS:
-                await message.reply(f"Maximum {MAX_SENDGIFT_RECIPIENTS} recipients per batch.")
-                return
-
-            wiz_sg["resolved_targets"] = resolved
-            wiz_sg["recipients_count"] = len(resolved)
-            wiz_sg["step"] = "comment"
-            text, markup = _sendgifts_comment_prompt(wiz_sg)
-            await message.reply(text, reply_markup=markup)
+            await _accept_sendgifts_batch(message, wiz_sg, resolved, single_shot_text=True)
             return
 
         if sg_step == "comment_text":

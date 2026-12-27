@@ -929,7 +929,7 @@ export default function TelegramBotPreview() {
           '**Warning System**\n' +
           '• `/warn [@user|id] [reason]` / `/dwarn [reason]` — Auto-bans when 3 warns reached\n' +
           '• `/setwarns <1-20>` — Group owner sets warn limit (e.g. `/setwarns 3` or `/setwarns 6`)\n' +
-          '• `/warnings [@user|id]` — View active warnings\n' +
+          '• `/warns [@user|id]` — Check how many active warns a member has\n' +
           '• `/resetwarns [@user|id]` — Clear user warnings',
         summary:
           '**Chat Summary**\n' +
@@ -1055,6 +1055,32 @@ export default function TelegramBotPreview() {
       setRestrictions((prev) => prev.filter((r) => !(r.groupId === gid && r.userId === uid)));
       emitLog(gid, 'unmute', uid, null, activeSender.id, `@${activeSender.username}`, 'Quick unmute button');
       botReply(gid, `Unmuted user \`${uid}\` (by @${activeSender.username}).`);
+      return;
+    }
+
+    if (callbackData.startsWith('rmwarn:')) {
+      const [, warnIdStr, gidStr, uidStr] = callbackData.split(':');
+      const gid = Number(gidStr);
+      if (!isPrivilegedRole(activeSender.role)) {
+        botReply(gid, 'Administrator permissions required.');
+        return;
+      }
+      const warnId = Number(warnIdStr);
+      const uid = Number(uidStr);
+      const warnThreshold = groups.find((g) => g.groupId === gid)?.warnThreshold ?? activeGroup?.warnThreshold ?? 3;
+      const remaining = getActiveWarnings(gid, uid).filter((w) => w.id !== warnId).length;
+      setWarnings((prev) => prev.filter((w) => w.id !== warnId));
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? {
+                ...m,
+                text: `✅ Warning removed by @${activeSender.username} (active warnings: **${remaining}/${warnThreshold}**).`,
+                inlineButtons: undefined,
+              }
+            : m
+        )
+      );
       return;
     }
 
@@ -1454,10 +1480,10 @@ export default function TelegramBotPreview() {
 
   const buildSgTargetsPrompt = (wiz: SendGiftsWizardState) => ({
     text:
-      `👤 **Step 4/6 — Recipients (@username or User ID)**\n\n` +
+      `👤 **Step 4/6 — Recipients (Anyone in Telegram)**\n\n` +
       `• **Gift:** ${wiz.giftLabel}\n` +
       `• **Recipients Planned:** ${wiz.recipientsCount} · **Gifts Each:** ${wiz.giftsEach}\n\n` +
-      `Send the **@usernames** or numeric **user IDs** separated by spaces or newlines (e.g. \`@alice @bob 123456789\`):`,
+      `Pick any Telegram user, forward a message, share a contact, or send **@usernames** / numeric **user IDs** (e.g. \`@alice @bob 123456789\`):`,
     buttons: [
       [{ label: '« Back', callbackData: 'sg:step_gift' }],
       [{ label: 'Cancel', callbackData: 'sg:cancel' }],
@@ -2245,11 +2271,13 @@ export default function TelegramBotPreview() {
           return;
         }
         const reason = resolvedTail || 'No reason provided';
+        const reasonBlock = resolvedTail ? `\n**Reason:**\n${resolvedTail}` : '';
+        const warnId = Date.now() + Math.floor(Math.random() * 1000);
         const nextCount = getActiveWarnings(activeGroup.groupId, targetUser.id).length + 1;
         setWarnings((prev) => [
           ...prev,
           {
-            id: Date.now() + Math.floor(Math.random() * 1000),
+            id: warnId,
             groupId: activeGroup.groupId,
             userId: targetUser.id,
             reason,
@@ -2278,25 +2306,26 @@ export default function TelegramBotPreview() {
           esc.action === 'mute'
             ? [[{ label: 'Unmute User', callbackData: `unmute:${activeGroup.groupId}:${targetUser.id}` }]]
             : esc.action === 'ban'
-            ? [[{ label: 'Unban User', callbackData: `unban:${activeGroup.groupId}:${targetUser.id}` }]]
-            : undefined;
+            ? undefined
+            : [[{ label: 'Remove warn (admin only)', callbackData: `rmwarn:${warnId}:${activeGroup.groupId}:${targetUser.id}` }]];
         adminAutoReply(
           esc.action === 'ban'
-            ? `🚫 ${mention} reached **${nextCount}/${activeGroup.warnThreshold}** warnings and has been **banned**.`
-            : `⚠️ Warning issued to ${mention} (**${nextCount}/${activeGroup.warnThreshold}**).\n` +
-                `Action: **${esc.action.toUpperCase()}**${esc.durationSec ? ` (${formatDuration(esc.durationSec)})` : ''}`,
+            ? `🚫 User ${mention} reached **${nextCount}/${activeGroup.warnThreshold}** warnings and has been **banned**.${reasonBlock}`
+            : esc.action === 'mute'
+            ? `🔇 User ${mention} reached **${nextCount}/${activeGroup.warnThreshold}** warnings and has been **muted**.${reasonBlock}`
+            : `User ${mention} has **${nextCount}/${activeGroup.warnThreshold}** warnings; be careful!${reasonBlock}`,
           btn
         );
         return;
       }
 
-      case '/warnings': {
+      case '/warns': {
         const subject = targetUser ?? activeSender;
         const mention = formatMention(subject);
         const list = getActiveWarnings(activeGroup.groupId, subject.id);
         const msgText =
           list.length === 0
-            ? `${mention} has **0** active warnings.`
+            ? `${mention} has **0/${activeGroup.warnThreshold}** active warnings.`
             : `**Active Warnings — ${mention} (${list.length}/${activeGroup.warnThreshold})**\n` +
               list.map((w, i) => `${i + 1}. ${w.reason}`).join('\n');
         if (isAdmin) adminAutoReply(msgText);
@@ -2370,16 +2399,14 @@ export default function TelegramBotPreview() {
           adminAutoReply('Cannot ban an administrator.');
           return;
         }
-        const reason = resolvedTail || 'Manual ban';
+        const reason = resolvedTail || 'No reason provided';
+        const reasonBlock = resolvedTail ? `\n**Reason:**\n${resolvedTail}` : '';
         applyRestriction(activeGroup.groupId, targetUser.id, 'ban', reason, null);
         setWarnings((prev) =>
           prev.filter((w) => !(w.groupId === activeGroup.groupId && w.userId === targetUser.id))
         );
         emitLog(activeGroup.groupId, 'ban', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, reason);
-        adminAutoReply(
-          `🚫 Banned ${formatMention(targetUser)}.\nReason: ${reason}`,
-          [[{ label: 'Unban User', callbackData: `unban:${activeGroup.groupId}:${targetUser.id}` }]]
-        );
+        adminAutoReply(`🚫 Banned ${formatMention(targetUser)}.${reasonBlock}`);
         return;
       }
 
@@ -2407,8 +2434,9 @@ export default function TelegramBotPreview() {
           adminAutoReply('Cannot kick an administrator.');
           return;
         }
-        emitLog(activeGroup.groupId, 'kick', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, resolvedTail || 'Manual kick');
-        adminAutoReply(`👢 Kicked ${formatMention(targetUser)}.`);
+        const kickReasonBlock = resolvedTail ? `\n**Reason:**\n${resolvedTail}` : '';
+        emitLog(activeGroup.groupId, 'kick', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, resolvedTail || 'No reason provided');
+        adminAutoReply(`👢 Kicked ${formatMention(targetUser)}.${kickReasonBlock}`);
         return;
       }
 

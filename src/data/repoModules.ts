@@ -574,6 +574,7 @@ class WarningOutcome:
     limit: int
     escalation_action: str
     duration_sec: int | None
+    warning_id: int | None = None
 
 
 class WarningService:
@@ -598,7 +599,7 @@ class WarningService:
         reason: str,
     ) -> WarningOutcome:
         repo = GuardianRepository(session)
-        _, active_count = await repo.add_warning(
+        warn, active_count = await repo.add_warning(
             group_id=settings.group_id,
             user_id=user_id,
             issued_by=issued_by,
@@ -620,6 +621,7 @@ class WarningService:
             limit=settings.warn_limit,
             escalation_action=action,
             duration_sec=duration,
+            warning_id=warn.id,
         )
 
     async def purge_expired_warnings(self, session: AsyncSession) -> int:
@@ -1366,11 +1368,15 @@ async def pick_available_gift_id(
 
 async def send_gift_with_retry(
     bot: Bot,
-    user_id: int,
+    user_id: int | str,
     gift_id: str,
     comment: str = "",
 ) -> None:
-    kwargs: dict[str, object] = {"user_id": user_id, "gift_id": gift_id}
+    kwargs: dict[str, object] = {"gift_id": gift_id}
+    if isinstance(user_id, str) or int(user_id) < 0:
+        kwargs["chat_id"] = user_id
+    else:
+        kwargs["user_id"] = int(user_id)
     clean_comment = comment.strip()[:MAX_GIFT_COMMENT_LEN]
     if clean_comment:
         kwargs["text"] = clean_comment

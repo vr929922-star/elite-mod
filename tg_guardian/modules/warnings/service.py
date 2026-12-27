@@ -15,6 +15,7 @@ class WarningOutcome:
     limit: int
     escalation_action: str
     duration_sec: int | None
+    warning_id: int | None = None
 
 
 class WarningService:
@@ -39,7 +40,7 @@ class WarningService:
         reason: str,
     ) -> WarningOutcome:
         repo = GuardianRepository(session)
-        _, active_count = await repo.add_warning(
+        warn, active_count = await repo.add_warning(
             group_id=settings.group_id,
             user_id=user_id,
             issued_by=issued_by,
@@ -61,6 +62,7 @@ class WarningService:
             limit=settings.warn_limit,
             escalation_action=action,
             duration_sec=duration,
+            warning_id=warn.id,
         )
 
     async def purge_expired_warnings(self, session: AsyncSession) -> int:

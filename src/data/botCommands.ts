@@ -25,7 +25,7 @@ export const BOT_COMMANDS: BotCommandSpec[] = [
   { command: '/warn', usage: '/warn [@user|id] [reason]', description: 'Warn member (reply, @user, or ID)', adminOnly: true },
   { command: '/dwarn', usage: '/dwarn [reason]', description: 'Delete replied message and warn member', adminOnly: true },
   { command: '/setwarns', usage: '/setwarns <1-20>', description: 'Set warn limit before ban (group owner only)', adminOnly: true },
-  { command: '/warnings', usage: '/warnings [@user|id]', description: 'List active warnings for a member' },
+  { command: '/warns', usage: '/warns [@user|id]', description: 'Check how many warns a member has' },
   { command: '/resetwarns', usage: '/resetwarns [@user|id]', description: 'Clear active warnings', adminOnly: true },
   { command: '/mute', usage: '/mute [@user|id] [10m|2h] [reason]', description: 'Mute member (reply, @user, or ID)', adminOnly: true },
   { command: '/dmute', usage: '/dmute [10m|2h] [reason]', description: 'Delete replied message and mute member', adminOnly: true },

@@ -46,7 +46,7 @@ GROUP_MEMBER_COMMANDS = [
     BotCommand(command="report", description="Report replied message to admins"),
     BotCommand(command="admins", description="List group administrators"),
     BotCommand(command="info", description="Inspect user details and warnings"),
-    BotCommand(command="warnings", description="List active warnings for a member"),
+    BotCommand(command="warns", description="Check how many warns a member has"),
     BotCommand(command="id", description="Get chat or user ID"),
 ]
 

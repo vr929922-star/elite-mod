@@ -17,6 +17,19 @@ def captcha_keyboard(token: str, group_id: int | None = None) -> InlineKeyboardM
     )
 
 
+def remove_warn_keyboard(warning_id: int, user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Remove warn (admin only)",
+                    callback_data=f"rmwarn:{warning_id}:{user_id}",
+                )
+            ]
+        ]
+    )
+
+
 def settings_keyboard(cfg: GroupSettings) -> InlineKeyboardMarkup:
     def state(flag: bool) -> str:
         return "ON" if flag else "OFF"

@@ -10,13 +10,13 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, ChatMemberUpdated, ChatPermissions, Message
+from aiogram.types import CallbackQuery, ChatMemberUpdated, ChatPermissions, InlineKeyboardMarkup, Message
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.repositories import GuardianRepository
 from handlers.commands import record_summary_message
-from keyboards.inline import captcha_keyboard
+from keyboards.inline import captcha_keyboard, remove_warn_keyboard
 from modules.antiflood.service import AntiFloodService
 from modules.antilink.service import AntiLinkService
 from modules.antiraid.service import AntiRaidService
@@ -58,8 +58,12 @@ def format_user_mention(user_id: int, first_name: str, username: str | None) -> 
     return f'<a href="tg://user?id={user_id}">{label}</a>'
 
 
-async def _reply_admin_auto_delete(message: Message, text: str) -> Message:
-    sent = await message.reply(text)
+async def _reply_admin_auto_delete(
+    message: Message,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message:
+    sent = await message.reply(text, reply_markup=reply_markup)
     if message.chat.type in {"group", "supergroup"}:
         schedule_auto_delete(message.bot, message.chat.id, message.message_id, sent.message_id)
     return sent
@@ -104,7 +108,7 @@ async def _resolve_target_and_args(
         )
 
     for ent in message.entities or ():
-        if ent.type == "text_mention" and ent.user and ent.offset <= cmd_len + 2:
+        if ent.type == "text_mention" and ent.user and ent.offset >= cmd_len and not raw_text[cmd_len:ent.offset].strip():
             u = ent.user
             await repo.upsert_user(
                 user_id=u.id,
@@ -353,18 +357,20 @@ async def _execute_warn(
         reason=f"{reason} ({outcome.active_count}/{outcome.limit})",
     )
 
+    reason_block = f"\n<b>Reason:</b>\n{html.escape(tail)}" if tail else ""
+
     if outcome.escalation_action == "ban":
         if applied:
             await repo.reset_warnings(message.chat.id, target.user_id)
             await _reply_admin_auto_delete(
                 message,
-                f"🚫 {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>banned</b>.",
+                f"🚫 User {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>banned</b>.{reason_block}",
             )
         else:
             await _reply_admin_auto_delete(
                 message,
-                f"⚠️ Warning <b>{outcome.active_count}/{outcome.limit}</b> issued to {mention}, "
-                f"but <b>ban failed</b> — ensure @elitemoderationbot has the <b>Ban Users</b> permission.",
+                f"⚠️ User {mention} has <b>{outcome.active_count}/{outcome.limit}</b> warnings, "
+                f"but <b>ban failed</b> — ensure @elitemoderationbot has the <b>Ban Users</b> permission.{reason_block}",
             )
         return
 
@@ -372,20 +378,61 @@ async def _execute_warn(
         if applied:
             await _reply_admin_auto_delete(
                 message,
-                f"🔇 {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>muted</b>.",
+                f"🔇 User {mention} reached <b>{outcome.active_count}/{outcome.limit}</b> warnings and has been <b>muted</b>.{reason_block}",
             )
         else:
             await _reply_admin_auto_delete(
                 message,
-                f"⚠️ Warning <b>{outcome.active_count}/{outcome.limit}</b> issued to {mention}, "
-                f"but mute failed — check bot permissions.",
+                f"⚠️ User {mention} has <b>{outcome.active_count}/{outcome.limit}</b> warnings, "
+                f"but mute failed — check bot permissions.{reason_block}",
             )
         return
 
+    markup = (
+        remove_warn_keyboard(outcome.warning_id, target.user_id)
+        if outcome.warning_id
+        else None
+    )
     await _reply_admin_auto_delete(
         message,
-        f"⚠️ Warning issued to {mention} (<b>{outcome.active_count}/{outcome.limit}</b>).",
+        f"User {mention} has <b>{outcome.active_count}/{outcome.limit}</b> warnings; be careful!{reason_block}",
+        reply_markup=markup,
     )
+
+
+@router.callback_query(F.data.startswith("rmwarn:"))
+async def cb_remove_warn(
+    callback: CallbackQuery, session: AsyncSession, is_admin: bool
+) -> None:
+    if not callback.message or not is_admin:
+        await callback.answer("Administrator permissions required.", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].lstrip("-").isdigit():
+        await callback.answer("Invalid warning reference.", show_alert=True)
+        return
+    warning_id = int(parts[1])
+    target_user_id = int(parts[2])
+    repo = GuardianRepository(session)
+    removed = await repo.deactivate_warning(callback.message.chat.id, warning_id)
+    if not removed:
+        await callback.answer("Warning already removed or expired.", show_alert=True)
+        return
+    remaining = await repo.count_active_warnings(callback.message.chat.id, target_user_id)
+    cfg = await repo.get_or_create_group_settings(
+        callback.message.chat.id,
+        callback.message.chat.title or "Group",
+        callback.message.chat.username,
+        sync_username=True,
+    )
+    admin_label = format_user_mention(
+        callback.from_user.id, callback.from_user.first_name, callback.from_user.username
+    )
+    await callback.message.edit_text(
+        f"✅ Warning removed by {admin_label} (active warnings: <b>{remaining}/{cfg.warn_limit}</b>).",
+        reply_markup=None,
+    )
+    await callback.answer("Warning removed.")
 
 
 @router.message(Command("warn"))
@@ -402,12 +449,12 @@ async def cmd_dwarn(
     await _execute_warn(message, session, redis, is_admin, delete_replied=True)
 
 
-@router.message(Command("warnings"))
-async def cmd_warnings(
+@router.message(Command("warns"))
+async def cmd_warns(
     message: Message, session: AsyncSession, is_admin: bool = False
 ) -> None:
     if message.chat.type == "private":
-        await message.reply("Use /warnings inside a Telegram group.")
+        await message.reply("Use /warns inside a Telegram group.")
         return
     target, _, err_hint = await _resolve_target_and_args(message, session)
     if not target:
@@ -425,11 +472,17 @@ async def cmd_warnings(
         )
     mention = format_user_mention(target.user_id, target.first_name, target.username)
     repo = GuardianRepository(session)
+    cfg = await repo.get_or_create_group_settings(
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
+    )
     warns = await repo.list_active_warnings(message.chat.id, target.user_id)
     if not warns:
-        text = f"{mention} has 0 active warnings."
+        text = f"{mention} has <b>0/{cfg.warn_limit}</b> active warnings."
     else:
-        lines = [f"<b>Active Warnings for {mention} ({len(warns)})</b>"]
+        lines = [f"<b>Active Warnings for {mention}: {len(warns)}/{cfg.warn_limit}</b>"]
         for idx, warn in enumerate(warns, start=1):
             lines.append(f"{idx}. {html.escape(warn.reason)}")
         text = "\n".join(lines)
@@ -531,8 +584,13 @@ async def _execute_mute(
         reason=reason,
     )
     dur_label = f"{effective_sec}s" if effective_sec < 60 else f"{effective_sec // 60}m"
+    reason_block = (
+        f"\n<b>Reason:</b>\n{html.escape(reason)}"
+        if reason != "No reason provided"
+        else ""
+    )
     await _reply_admin_auto_delete(
-        message, f"🔇 Muted {mention} for <b>{dur_label}</b>."
+        message, f"🔇 Muted {mention} for <b>{dur_label}</b>.{reason_block}"
     )
 
 
@@ -636,7 +694,8 @@ async def cmd_ban(
         admin_label=message.from_user.username or message.from_user.first_name,
         reason=reason,
     )
-    await _reply_admin_auto_delete(message, f"🚫 Banned {mention}.")
+    reason_block = f"\n<b>Reason:</b>\n{html.escape(tail)}" if tail else ""
+    await _reply_admin_auto_delete(message, f"🚫 Banned {mention}.{reason_block}")
 
 
 @router.message(Command("unban"))
@@ -678,7 +737,7 @@ async def cmd_kick(
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    target, _, err_hint = await _resolve_target_and_args(message, session)
+    target, tail, err_hint = await _resolve_target_and_args(message, session)
     if not target:
         await _reply_admin_auto_delete(
             message,
@@ -701,7 +760,31 @@ async def cmd_kick(
             f"⚠️ Could not kick {mention}. Verify @elitemoderationbot has the <b>Ban Users</b> permission.",
         )
         return
-    await _reply_admin_auto_delete(message, f"👢 Kicked {mention}.")
+    reason = tail or "No reason provided"
+    if message.from_user:
+        repo = GuardianRepository(session)
+        settings = await repo.get_or_create_group_settings(
+            message.chat.id,
+            message.chat.title or "Group",
+            message.chat.username,
+            sync_username=True,
+        )
+        await repo.record_moderation_action(
+            message.chat.id, target.user_id, message.from_user.id, "kick", reason, "manual"
+        )
+        await modlog.emit(
+            message.bot,
+            settings.log_channel_id,
+            group_id=message.chat.id,
+            action="kick",
+            target_user_id=target.user_id,
+            target_username=target.username,
+            admin_id=message.from_user.id,
+            admin_label=message.from_user.username or message.from_user.first_name,
+            reason=reason,
+        )
+    reason_block = f"\n<b>Reason:</b>\n{html.escape(tail)}" if tail else ""
+    await _reply_admin_auto_delete(message, f"👢 Kicked {mention}.{reason_block}")
 
 
 @router.message(Command("purge"))

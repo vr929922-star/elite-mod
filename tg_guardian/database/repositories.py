@@ -237,6 +237,19 @@ class GuardianRepository:
         result = await self.session.execute(stmt)
         return int(result.rowcount or 0)
 
+    async def deactivate_warning(self, group_id: int, warning_id: int) -> bool:
+        stmt = (
+            update(Warning)
+            .where(
+                Warning.group_id == group_id,
+                Warning.id == warning_id,
+                Warning.is_active.is_(True),
+            )
+            .values(is_active=False)
+        )
+        result = await self.session.execute(stmt)
+        return (result.rowcount or 0) > 0
+
     async def list_word_filters(self, group_id: int) -> list[WordFilter]:
         stmt = (
             select(WordFilter)

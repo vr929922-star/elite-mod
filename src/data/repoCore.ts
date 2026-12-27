@@ -139,7 +139,7 @@ GROUP_MEMBER_COMMANDS = [
     BotCommand(command="report", description="Report replied message to admins"),
     BotCommand(command="admins", description="List group administrators"),
     BotCommand(command="info", description="Inspect user details and warnings"),
-    BotCommand(command="warnings", description="List active warnings for a member"),
+    BotCommand(command="warns", description="Check how many warns a member has"),
     BotCommand(command="id", description="Get chat or user ID"),
 ]
 
@@ -579,8 +579,8 @@ Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiog
 
 ## Core Modules
 - **Owner Dashboard (\`/dashboard\`)**: Bot-owner-only list of all connected groups, protections, lock status, and inline Lock/Unlock controls.
-- **Giveaway Events (\`/giveaway\`, \`/endgiveaway\`)**: Group-owner-only King-of-the-Hill hold-the-lead events with live banner updates, lead-steal alerts, and automatic winner announcements.
-- **Moderation & Auto-Clean**: \`/warn\`, \`/dwarn\`, \`/mute\`, \`/dmute\`, \`/unmute\`, \`/ban\`, \`/unban\`, \`/kick\`, \`/info\`, and \`/id\` work by reply, \`@username\`, or numeric user ID, and admin/bot command messages auto-delete after 2 minutes.
+- **Giveaways & Star Gifts (\`/sendgifts\`, \`/pickgc\`, \`/starvault\`, \`/startdaily\`, \`/giveaway\`)**: Anyone in Telegram can send Star gifts (up to 100⭐ per gift) via \`/sendgifts\` in DM using Telegram's global user picker, forwarded messages, contacts, user IDs, or channels; group owners manage Star vaults and 1-day/live giveaways per connected group.
+- **Moderation & Auto-Clean**: \`/warn\`, \`/dwarn\`, \`/warns\`, \`/mute\`, \`/dmute\`, \`/unmute\`, \`/ban\`, \`/unban\`, \`/kick\`, \`/info\`, and \`/id\` work by reply, \`@username\`, or numeric user ID, displaying explicit reasons alongside warnings/bans and a one-tap \`Remove warn (admin only)\` button; admin/bot command messages auto-delete after 2 minutes.
 - **Chat Summary (\`/summary\`)**: Compact topic-grouped recap from offline to online with shared cooldown flood protection.
 - **Anti-Spam / Anti-Flood (\`/setflood\`) / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (\`/captcha on|off\`)**.
 - **Warnings & Punishments**: Escalates to automatic **ban** when warnings hit the configured limit (\`warn_limit = 3\` default), clears warnings on ban, and parses durations (\`10m\`, \`2h\`, \`3d\`).
