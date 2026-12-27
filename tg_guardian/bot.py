@@ -38,6 +38,7 @@ from utils.logging_setup import configure_logging
 logger = logging.getLogger("elitemoderationbot.bot")
 
 GROUP_MEMBER_COMMANDS = [
+    BotCommand(command="start", description="Show @elitemoderationbot info"),
     BotCommand(command="help", description="Show group command index"),
     BotCommand(command="rules", description="Display group rules"),
     BotCommand(command="summary", description="Summarize missed chat messages"),
