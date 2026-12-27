@@ -8,6 +8,7 @@ from database.models import (
     AdminLog,
     AllowedDomain,
     CaptchaSession,
+    DailyChatCount,
     Group,
     GroupSettings,
     ModerationAction,
@@ -295,3 +296,64 @@ class GuardianRepository:
         self.session.add(session)
         await self.session.flush()
         return session
+
+    async def add_stars(self, group_id: int, amount: int) -> int:
+        settings = await self.session.get(GroupSettings, group_id)
+        if settings is None:
+            raise ValueError(f"Group {group_id} is not registered")
+        settings.star_balance = int(settings.star_balance or 0) + max(0, int(amount))
+        await self.session.flush()
+        return settings.star_balance
+
+    async def deduct_stars(self, group_id: int, amount: int) -> bool:
+        settings = await self.session.get(GroupSettings, group_id)
+        if settings is None or int(settings.star_balance or 0) < amount:
+            return False
+        settings.star_balance -= amount
+        await self.session.flush()
+        return True
+
+    async def increment_daily_chat(
+        self,
+        group_id: int,
+        day_key: str,
+        user_id: int,
+        username: str | None,
+        first_name: str,
+    ) -> None:
+        stmt = select(DailyChatCount).where(
+            DailyChatCount.group_id == group_id,
+            DailyChatCount.day_key == day_key,
+            DailyChatCount.user_id == user_id,
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            self.session.add(
+                DailyChatCount(
+                    group_id=group_id,
+                    day_key=day_key,
+                    user_id=user_id,
+                    username=username,
+                    first_name=first_name[:128],
+                    message_count=1,
+                )
+            )
+        else:
+            row.message_count += 1
+            row.username = username
+            row.first_name = first_name[:128]
+        await self.session.flush()
+
+    async def get_top_chatters(
+        self, group_id: int, day_key: str, limit: int = 10
+    ) -> list[DailyChatCount]:
+        stmt = (
+            select(DailyChatCount)
+            .where(
+                DailyChatCount.group_id == group_id,
+                DailyChatCount.day_key == day_key,
+            )
+            .order_by(DailyChatCount.message_count.desc(), DailyChatCount.id.asc())
+            .limit(max(1, min(limit, 20)))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())

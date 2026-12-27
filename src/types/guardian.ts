@@ -135,6 +135,17 @@ export interface GiveawayEvent {
   active: boolean;
 }
 
+export interface DailyGiveawayConfig {
+  groupId: number;
+  enabled: boolean;
+  topN: number;
+  giftLabel: string;
+  giftCostStars: number;
+  comment: string;
+  configuredBy: number;
+  lastPayoutDay: string | null;
+}
+
 export interface RepoFile {
   path: string;
   language: 'python' | 'sql' | 'yaml' | 'dockerfile' | 'ini' | 'markdown' | 'env' | 'txt' | 'systemd';

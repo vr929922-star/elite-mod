@@ -26,6 +26,7 @@ from modules.warnings.service import WarningService
 from modules.welcome.service import WelcomeService
 from services.duration_parser import parse_duration
 from services.moderation_service import PunishmentExecutor
+from utils.ephemeral import delete_ephemeral_or_normal, send_ephemeral_message
 from utils.permissions import is_user_admin
 
 router = Router(name="moderation")
@@ -283,25 +284,151 @@ async def cmd_purge(message: Message, is_admin: bool) -> None:
         pass
 
 
+async def _challenge_new_member(
+    bot: Bot,
+    chat_id: int,
+    chat_title: str,
+    chat_username: str | None,
+    user_id: int,
+    first_name: str,
+    username: str | None,
+    session: AsyncSession,
+    redis: Redis | None,
+) -> None:
+    if await is_user_admin(bot, chat_id, user_id):
+        return
+    repo = GuardianRepository(session)
+    settings = await repo.get_or_create_group_settings(chat_id, chat_title, chat_username)
+    if not settings.captcha_enabled:
+        return
+
+    # Mute new member until they verify via their private ephemeral button
+    try:
+        await bot.restrict_chat_member(
+            chat_id=chat_id,
+            user_id=user_id,
+            permissions=ChatPermissions(can_send_messages=False),
+        )
+    except TelegramAPIError:
+        pass
+
+    svc = CaptchaService(redis=redis)  # type: ignore[arg-type]
+    challenge = await svc.create_challenge(
+        session=session,
+        group_id=chat_id,
+        user_id=user_id,
+        timeout_sec=settings.captcha_timeout_sec,
+    )
+    welcome_text = welcome_svc.render(
+        settings.welcome_message,
+        first_name=first_name,
+        username=username or first_name,
+        user_id=user_id,
+        group_title=chat_title,
+    )
+    prompt_text = (
+        f"{welcome_text}\n"
+        f"Click below within <b>{settings.captcha_timeout_sec}s</b> to verify and unlock messaging."
+    )
+    msg_id, _ = await send_ephemeral_message(
+        bot=bot,
+        chat_id=chat_id,
+        receiver_user_id=user_id,
+        text=prompt_text,
+        reply_markup=captcha_keyboard(challenge.token, group_id=chat_id),
+    )
+    if msg_id is not None:
+        challenge.prompt_message_id = msg_id
+        await session.flush()
+
+
+@router.message(F.chat.type.in_({"group", "supergroup"}), F.new_chat_members)
+async def on_new_chat_members(
+    message: Message, session: AsyncSession, redis: Redis | None = None
+) -> None:
+    for member in message.new_chat_members or []:
+        if member.is_bot:
+            continue
+        await _challenge_new_member(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            chat_title=message.chat.title or "Group",
+            chat_username=message.chat.username,
+            user_id=member.id,
+            first_name=member.first_name,
+            username=member.username,
+            session=session,
+            redis=redis,
+        )
+
+
+@router.chat_member()
+async def on_chat_member_join(
+    event: ChatMemberUpdated, session: AsyncSession, redis: Redis | None = None
+) -> None:
+    old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+    user = event.new_chat_member.user
+    if user.is_bot:
+        return
+    if old_status in {"left", "kicked"} and new_status in {"member", "restricted"}:
+        await _challenge_new_member(
+            bot=event.bot,
+            chat_id=event.chat.id,
+            chat_title=event.chat.title or "Group",
+            chat_username=event.chat.username,
+            user_id=user.id,
+            first_name=user.first_name,
+            username=user.username,
+            session=session,
+            redis=redis,
+        )
+
+
 @router.callback_query(F.data.startswith("captcha:"))
 async def cb_verify_captcha(
     callback: CallbackQuery, session: AsyncSession
 ) -> None:
-    _, token = callback.data.split(":", 1)
+    parts = callback.data.split(":")
+    if len(parts) >= 3 and parts[1].lstrip("-").isdigit():
+        group_id = int(parts[1])
+        token = parts[2]
+    elif callback.message:
+        group_id = callback.message.chat.id
+        token = parts[1]
+    else:
+        await callback.answer("Invalid verification challenge.", show_alert=True)
+        return
+
     svc = CaptchaService(redis=None)  # type: ignore[arg-type]
     ok = await svc.verify_token(
-        session, callback.message.chat.id, callback.from_user.id, token
+        session, group_id, callback.from_user.id, token
     )
     if not ok:
         await callback.answer("Invalid or expired verification challenge.", show_alert=True)
         return
-    await callback.bot.restrict_chat_member(
-        chat_id=callback.message.chat.id,
-        user_id=callback.from_user.id,
-        permissions=ChatPermissions(can_send_messages=True, can_send_other_messages=True),
+    try:
+        await callback.bot.restrict_chat_member(
+            chat_id=group_id,
+            user_id=callback.from_user.id,
+            permissions=ChatPermissions(can_send_messages=True, can_send_other_messages=True),
+        )
+    except TelegramAPIError:
+        pass
+    await callback.answer("Verification complete!", show_alert=False)
+    if callback.message:
+        await delete_ephemeral_or_normal(
+            bot=callback.bot,
+            chat_id=group_id,
+            message_id=callback.message.message_id,
+            receiver_user_id=callback.from_user.id,
+        )
+    await send_ephemeral_message(
+        bot=callback.bot,
+        chat_id=group_id,
+        receiver_user_id=callback.from_user.id,
+        text="✅ <b>Verified!</b> You can now chat in this group.",
     )
-    await callback.answer("Verification complete.")
-    await callback.message.delete()
 
 
 @router.message(F.chat.type.in_({"group", "supergroup"}))
@@ -314,9 +441,15 @@ async def inspect_group_message(
     text = message.text or message.caption or ""
     username = message.from_user.username or message.from_user.first_name
 
+    repo = GuardianRepository(session)
+    from modules.giveaway.daily_stars import utc_day_key
+
     # ALL moderation restrictions are strictly bypassed for admins and owners
     if is_admin:
         if text:
+            await repo.increment_daily_chat(
+                message.chat.id, utc_day_key(), message.from_user.id, message.from_user.username, message.from_user.first_name
+            )
             record_summary_message(
                 message.chat.id, message.from_user.id, message.from_user.first_name, text
             )
@@ -325,7 +458,6 @@ async def inspect_group_message(
             )
         return
 
-    repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
         message.chat.id, message.chat.title or "Group", message.chat.username
     )
@@ -420,6 +552,9 @@ async def inspect_group_message(
             return
 
     if text:
+        await repo.increment_daily_chat(
+            message.chat.id, utc_day_key(), message.from_user.id, message.from_user.username, message.from_user.first_name
+        )
         record_summary_message(
             message.chat.id, message.from_user.id, message.from_user.first_name, text
         )

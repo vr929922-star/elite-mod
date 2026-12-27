@@ -4,12 +4,13 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from database.models import GroupSettings
 
 
-def captcha_keyboard(token: str) -> InlineKeyboardMarkup:
+def captcha_keyboard(token: str, group_id: int | None = None) -> InlineKeyboardMarkup:
+    cb_data = f"captcha:{group_id}:{token}" if group_id is not None else f"captcha:{token}"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Verify Human Access", callback_data=f"captcha:{token}"
+                    text="Click to Verify", callback_data=cb_data
                 )
             ]
         ]

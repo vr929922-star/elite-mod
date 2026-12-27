@@ -67,6 +67,14 @@ def upgrade() -> None:
         sa.Column("warn_expiry_hours", sa.Integer(), nullable=False, server_default="168"),
         sa.Column("warn_overflow_action", sa.String(16), nullable=False, server_default="ban"),
         sa.Column("default_mute_minutes", sa.Integer(), nullable=False, server_default="60"),
+        sa.Column("star_balance", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("daily_giveaway_enabled", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("daily_top_n", sa.Integer(), nullable=False, server_default="5"),
+        sa.Column("daily_gift_label", sa.String(64), nullable=False, server_default="Teddy Bear (15⭐)"),
+        sa.Column("daily_gift_id", sa.String(64), nullable=True),
+        sa.Column("daily_gift_cost", sa.Integer(), nullable=False, server_default="15"),
+        sa.Column("daily_gift_comment", sa.String(256), nullable=False, server_default=""),
+        sa.Column("daily_last_payout_day", sa.String(16), nullable=True),
         sa.Column("welcome_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("welcome_message", sa.Text(), nullable=False),
         sa.Column("goodbye_enabled", sa.Boolean(), nullable=False, server_default=sa.text("false")),
@@ -168,9 +176,23 @@ def upgrade() -> None:
     )
     op.create_index("ix_admin_logs_group_created", "admin_logs", ["group_id", "created_at"])
 
+    op.create_table(
+        "daily_chat_counts",
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("day_key", sa.String(16), nullable=False),
+        sa.Column("user_id", sa.BigInteger(), nullable=False),
+        sa.Column("username", sa.String(64), nullable=True),
+        sa.Column("first_name", sa.String(128), nullable=False, server_default="Member"),
+        sa.Column("message_count", sa.Integer(), nullable=False, server_default="0"),
+        sa.UniqueConstraint("group_id", "day_key", "user_id", name="uq_daily_chat_group_day_user"),
+    )
+    op.create_index("ix_daily_chat_group_day_count", "daily_chat_counts", ["group_id", "day_key", "message_count"])
+
 
 def downgrade() -> None:
     for table in [
+        "daily_chat_counts",
         "admin_logs",
         "raid_events",
         "captcha_sessions",

@@ -11,12 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import CaptchaSession
 from database.repositories import GuardianRepository
+from utils.ephemeral import delete_ephemeral_or_normal
 
 logger = logging.getLogger("tg_guardian.captcha")
 
 
 class CaptchaService:
-    def __init__(self, redis: Redis, prefix: str = "tgg") -> None:
+    def __init__(self, redis: Redis | None, prefix: str = "tgg") -> None:
         self.redis = redis
         self.prefix = prefix
 
@@ -80,7 +81,12 @@ class CaptchaService:
                     chat_id=item.group_id, user_id=item.user_id, only_if_banned=True
                 )
                 if item.prompt_message_id:
-                    await bot.delete_message(item.group_id, item.prompt_message_id)
+                    await delete_ephemeral_or_normal(
+                        bot=bot,
+                        chat_id=item.group_id,
+                        message_id=item.prompt_message_id,
+                        receiver_user_id=item.user_id,
+                    )
             except TelegramAPIError as exc:
                 logger.warning("CAPTCHA expiry kick failed for %s: %s", item.user_id, exc)
         return len(expired)

@@ -23,6 +23,7 @@ from middlewares.error_handler import StructuredErrorMiddleware
 from middlewares.permissions import PermissionContextMiddleware
 from modules.antiraid.service import AntiRaidService
 from modules.captcha.service import CaptchaService
+from modules.giveaway.daily_stars import process_due_daily_payouts
 from modules.giveaway.service import giveaway_service
 from modules.warnings.service import WarningService
 from utils.logging_setup import configure_logging
@@ -49,6 +50,7 @@ async def run_sweeper(
                 if redis is not None:
                     await antiraid_service.expire_lockdowns(session)
                 await warning_service.purge_expired_warnings(session)
+                await process_due_daily_payouts(bot, session)
                 await session.commit()
         except Exception:
             logger.exception("Sweeper iteration failed")

@@ -111,6 +111,18 @@ class GroupSettings(Base):
     warn_overflow_action: Mapped[str] = mapped_column(String(16), default="ban", nullable=False)
     default_mute_minutes: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
 
+    # Star Vault & Daily Top-Chatter Gift Giveaway (Group Owner Only)
+    star_balance: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    daily_giveaway_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    daily_top_n: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    daily_gift_label: Mapped[str] = mapped_column(String(64), default="Teddy Bear (15⭐)", nullable=False)
+    daily_gift_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    daily_gift_cost: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    daily_gift_comment: Mapped[str] = mapped_column(
+        String(256), default="", nullable=False
+    )
+    daily_last_payout_day: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
     # Community
     welcome_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     welcome_message: Mapped[str] = mapped_column(
@@ -268,6 +280,24 @@ class AdminLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class DailyChatCount(Base):
+    __tablename__ = "daily_chat_counts"
+    __table_args__ = (
+        UniqueConstraint("group_id", "day_key", "user_id", name="uq_daily_chat_group_day_user"),
+        Index("ix_daily_chat_group_day_count", "group_id", "day_key", "message_count"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
+    )
+    day_key: Mapped[str] = mapped_column(String(16), nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64))
+    first_name: Mapped[str] = mapped_column(String(128), default="Member", nullable=False)
+    message_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 `,
   },
   {
@@ -344,6 +374,7 @@ from database.models import (
     AdminLog,
     AllowedDomain,
     CaptchaSession,
+    DailyChatCount,
     Group,
     GroupSettings,
     ModerationAction,
@@ -631,6 +662,67 @@ class GuardianRepository:
         self.session.add(session)
         await self.session.flush()
         return session
+
+    async def add_stars(self, group_id: int, amount: int) -> int:
+        settings = await self.session.get(GroupSettings, group_id)
+        if settings is None:
+            raise ValueError(f"Group {group_id} is not registered")
+        settings.star_balance = int(settings.star_balance or 0) + max(0, int(amount))
+        await self.session.flush()
+        return settings.star_balance
+
+    async def deduct_stars(self, group_id: int, amount: int) -> bool:
+        settings = await self.session.get(GroupSettings, group_id)
+        if settings is None or int(settings.star_balance or 0) < amount:
+            return False
+        settings.star_balance -= amount
+        await self.session.flush()
+        return True
+
+    async def increment_daily_chat(
+        self,
+        group_id: int,
+        day_key: str,
+        user_id: int,
+        username: str | None,
+        first_name: str,
+    ) -> None:
+        stmt = select(DailyChatCount).where(
+            DailyChatCount.group_id == group_id,
+            DailyChatCount.day_key == day_key,
+            DailyChatCount.user_id == user_id,
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            self.session.add(
+                DailyChatCount(
+                    group_id=group_id,
+                    day_key=day_key,
+                    user_id=user_id,
+                    username=username,
+                    first_name=first_name[:128],
+                    message_count=1,
+                )
+            )
+        else:
+            row.message_count += 1
+            row.username = username
+            row.first_name = first_name[:128]
+        await self.session.flush()
+
+    async def get_top_chatters(
+        self, group_id: int, day_key: str, limit: int = 10
+    ) -> list[DailyChatCount]:
+        stmt = (
+            select(DailyChatCount)
+            .where(
+                DailyChatCount.group_id == group_id,
+                DailyChatCount.day_key == day_key,
+            )
+            .order_by(DailyChatCount.message_count.desc(), DailyChatCount.id.asc())
+            .limit(max(1, min(limit, 20)))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
 `,
   },
   {
@@ -774,6 +866,14 @@ def upgrade() -> None:
         sa.Column("warn_expiry_hours", sa.Integer(), nullable=False, server_default="168"),
         sa.Column("warn_overflow_action", sa.String(16), nullable=False, server_default="ban"),
         sa.Column("default_mute_minutes", sa.Integer(), nullable=False, server_default="60"),
+        sa.Column("star_balance", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("daily_giveaway_enabled", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("daily_top_n", sa.Integer(), nullable=False, server_default="5"),
+        sa.Column("daily_gift_label", sa.String(64), nullable=False, server_default="Teddy Bear (15⭐)"),
+        sa.Column("daily_gift_id", sa.String(64), nullable=True),
+        sa.Column("daily_gift_cost", sa.Integer(), nullable=False, server_default="15"),
+        sa.Column("daily_gift_comment", sa.String(256), nullable=False, server_default=""),
+        sa.Column("daily_last_payout_day", sa.String(16), nullable=True),
         sa.Column("welcome_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("welcome_message", sa.Text(), nullable=False),
         sa.Column("goodbye_enabled", sa.Boolean(), nullable=False, server_default=sa.text("false")),
@@ -875,9 +975,23 @@ def upgrade() -> None:
     )
     op.create_index("ix_admin_logs_group_created", "admin_logs", ["group_id", "created_at"])
 
+    op.create_table(
+        "daily_chat_counts",
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("day_key", sa.String(16), nullable=False),
+        sa.Column("user_id", sa.BigInteger(), nullable=False),
+        sa.Column("username", sa.String(64), nullable=True),
+        sa.Column("first_name", sa.String(128), nullable=False, server_default="Member"),
+        sa.Column("message_count", sa.Integer(), nullable=False, server_default="0"),
+        sa.UniqueConstraint("group_id", "day_key", "user_id", name="uq_daily_chat_group_day_user"),
+    )
+    op.create_index("ix_daily_chat_group_day_count", "daily_chat_counts", ["group_id", "day_key", "message_count"])
+
 
 def downgrade() -> None:
     for table in [
+        "daily_chat_counts",
         "admin_logs",
         "raid_events",
         "captcha_sessions",

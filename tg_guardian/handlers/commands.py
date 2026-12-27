@@ -38,18 +38,33 @@ async def cmd_start(message: Message) -> None:
 
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
+    if message.chat.type == "private":
+        await message.reply(
+            "<b>@elitemoderationbot Command Index</b>\n\n"
+            "<b>General</b>\n"
+            "/start /help /id /info /admins /rules /summary /report\n\n"
+            "<b>Bot Owner Only</b>\n"
+            "/dashboard /groups\n\n"
+            "<b>Group Owner Giveaways (DM Only)</b>\n"
+            "/pickgc — Select which group you own first\n"
+            "/startdaily — Guided 1-day giveaway (winners → gift → comment → deposit)\n"
+            "/dailygiveaway &lt;1-20&gt; &lt;gift&gt; [msg|none] — Quick 1-day setup\n"
+            "/fundstars &lt;amount&gt; /starvault /setgiftmsg /enddaily /canceldaily\n"
+            "/giveaway &lt;duration&gt; &lt;prize&gt; /endgiveaway\n\n"
+            "<b>Moderation (Admins)</b>\n"
+            "/ban /unban /mute /unmute /kick /warn /warnings /resetwarns /purge\n\n"
+            "<b>Protection (Admins)</b>\n"
+            "/settings /antilink /antiflood /antispam /antiraid /captcha /englishonly /setwarns /lock /unlock /filters"
+        )
+        return
     await message.reply(
         "<b>@elitemoderationbot Command Index</b>\n\n"
         "<b>General</b>\n"
         "/start /help /id /info /admins /rules /summary /report\n\n"
-        "<b>Bot Owner Only</b>\n"
-        "/dashboard /groups\n\n"
-        "<b>Group Owner Only</b>\n"
-        "/giveaway &lt;duration&gt; &lt;prize&gt; /endgiveaway /setwarns &lt;1-20&gt;\n\n"
         "<b>Moderation (Admins)</b>\n"
         "/ban /unban /mute /unmute /kick /warn /warnings /resetwarns /purge\n\n"
         "<b>Protection (Admins)</b>\n"
-        "/settings /antilink /antiflood /antispam /antiraid /captcha /englishonly /lock /unlock /filters"
+        "/settings /antilink /antiflood /antispam /antiraid /captcha /englishonly /setwarns /lock /unlock /filters"
     )
 
 

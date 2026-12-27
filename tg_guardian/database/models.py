@@ -103,6 +103,18 @@ class GroupSettings(Base):
     warn_overflow_action: Mapped[str] = mapped_column(String(16), default="ban", nullable=False)
     default_mute_minutes: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
 
+    # Star Vault & Daily Top-Chatter Gift Giveaway (Group Owner Only)
+    star_balance: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    daily_giveaway_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    daily_top_n: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    daily_gift_label: Mapped[str] = mapped_column(String(64), default="Teddy Bear (15⭐)", nullable=False)
+    daily_gift_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    daily_gift_cost: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    daily_gift_comment: Mapped[str] = mapped_column(
+        String(256), default="", nullable=False
+    )
+    daily_last_payout_day: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
     # Community
     welcome_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     welcome_message: Mapped[str] = mapped_column(
@@ -260,3 +272,21 @@ class AdminLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class DailyChatCount(Base):
+    __tablename__ = "daily_chat_counts"
+    __table_args__ = (
+        UniqueConstraint("group_id", "day_key", "user_id", name="uq_daily_chat_group_day_user"),
+        Index("ix_daily_chat_group_day_count", "group_id", "day_key", "message_count"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
+    )
+    day_key: Mapped[str] = mapped_column(String(16), nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64))
+    first_name: Mapped[str] = mapped_column(String(128), default="Member", nullable=False)
+    message_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
