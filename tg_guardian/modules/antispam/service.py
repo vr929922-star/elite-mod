@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from redis.asyncio import Redis
 
@@ -32,7 +34,9 @@ def hash_message(text: str) -> str:
 
 
 class AntiSpamService:
-    def __init__(self, redis: Redis, prefix: str = "tgg") -> None:
+    _mem_repeats: dict[str, deque[float]] = defaultdict(deque)
+
+    def __init__(self, redis: Redis | None = None, prefix: str = "tgg") -> None:
         self.redis = redis
         self.prefix = prefix
 
@@ -74,9 +78,18 @@ class AntiSpamService:
 
         digest = hash_message(text)
         key = f"{self.prefix}:spam:{group_id}:{user_id}:{digest}"
-        count = await self.redis.incr(key)
-        if count == 1:
-            await self.redis.expire(key, repeat_window_sec)
+        if self.redis is not None:
+            count = await self.redis.incr(key)
+            if count == 1:
+                await self.redis.expire(key, repeat_window_sec)
+        else:
+            now = time.time()
+            cutoff = now - repeat_window_sec
+            win = self._mem_repeats[key]
+            while win and win[0] <= cutoff:
+                win.popleft()
+            win.append(now)
+            count = len(win)
         if count >= repeat_threshold:
             return SpamVerdict(
                 flagged=True,

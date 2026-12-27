@@ -84,17 +84,27 @@ async def _toggle_module(
     if not is_admin:
         await message.reply("Administrator permissions required.")
         return
-    parts = (message.text or "").split()
-    if len(parts) < 2 or parts[1].lower() not in {"on", "off"}:
-        await message.reply(f"Usage: /{label.lower().replace('-', '')} on|off")
-        return
-    enabled = parts[1].lower() == "on"
     repo = GuardianRepository(session)
-    await repo.get_or_create_group_settings(
+    cfg = await repo.get_or_create_group_settings(
         message.chat.id, message.chat.title or "Group", message.chat.username
     )
+    cmd_name = label.lower().replace("-", "")
+    parts = (message.text or "").split()
+    if len(parts) < 2 or parts[1].lower() not in {"on", "off"}:
+        active = bool(getattr(cfg, field))
+        extra = ""
+        if field == "antiflood_enabled":
+            extra = f" ({cfg.antiflood_limit} msgs / {cfg.antiflood_window_sec}s → {cfg.antiflood_action})"
+        elif field == "captcha_enabled":
+            extra = f" (timeout: {cfg.captcha_timeout_sec}s)"
+        await message.reply(
+            f"{label} is currently <b>{'ACTIVE (ON)' if active else 'OFF'}</b>{extra}.\n"
+            f"Use <code>/{cmd_name} on</code> or <code>/{cmd_name} off</code>."
+        )
+        return
+    enabled = parts[1].lower() == "on"
     await repo.update_setting(message.chat.id, message.from_user.id, field, enabled)
-    await message.reply(f"{label} set to <b>{'ON' if enabled else 'OFF'}</b>.")
+    await message.reply(f"✅ {label} is now <b>{'ACTIVE (ON)' if enabled else 'OFF'}</b>.")
 
 
 @router.message(Command("antilink"))
@@ -105,6 +115,41 @@ async def cmd_antilink(message: Message, session: AsyncSession, is_admin: bool) 
 @router.message(Command("antiflood"))
 async def cmd_antiflood(message: Message, session: AsyncSession, is_admin: bool) -> None:
     await _toggle_module(message, session, is_admin, "antiflood_enabled", "Anti-Flood")
+
+
+@router.message(Command("setflood"))
+async def cmd_setflood(message: Message, session: AsyncSession, is_admin: bool) -> None:
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    repo = GuardianRepository(session)
+    cfg = await repo.get_or_create_group_settings(
+        message.chat.id, message.chat.title or "Group", message.chat.username
+    )
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        status = f"ACTIVE ({cfg.antiflood_limit} msgs / {cfg.antiflood_window_sec}s → {cfg.antiflood_action})" if cfg.antiflood_enabled else "OFF"
+        await message.reply(
+            f"Anti-Flood is currently <b>{status}</b>.\n"
+            "Usage: <code>/setflood 10</code> (mute after 10 rapid messages) or <code>/setflood off</code>."
+        )
+        return
+    arg = parts[1].lower()
+    if arg in {"off", "0", "disable"}:
+        await repo.update_setting(message.chat.id, message.from_user.id, "antiflood_enabled", False)
+        await message.reply("✅ Anti-Flood is now <b>OFF</b>.")
+        return
+    if not arg.isdigit() or int(arg) < 2 or int(arg) > 100:
+        await message.reply("Usage: <code>/setflood &lt;2-100&gt;</code> or <code>/setflood off</code>")
+        return
+    limit = int(arg)
+    await repo.update_setting(message.chat.id, message.from_user.id, "antiflood_limit", limit)
+    await repo.update_setting(message.chat.id, message.from_user.id, "antiflood_action", "mute")
+    await repo.update_setting(message.chat.id, message.from_user.id, "antiflood_enabled", True)
+    await message.reply(
+        f"✅ <b>Anti-Flood ACTIVE:</b> users sending more than <b>{limit}</b> messages "
+        f"within <b>{cfg.antiflood_window_sec}s</b> will be <b>muted</b> for <b>{cfg.default_mute_minutes}m</b>."
+    )
 
 
 @router.message(Command("antispam"))

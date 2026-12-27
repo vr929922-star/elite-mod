@@ -10,6 +10,8 @@ export const repoModuleFiles: RepoFile[] = [
 
 import hashlib
 import re
+import time
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from redis.asyncio import Redis
 
@@ -40,7 +42,9 @@ def hash_message(text: str) -> str:
 
 
 class AntiSpamService:
-    def __init__(self, redis: Redis, prefix: str = "tgg") -> None:
+    _mem_repeats: dict[str, deque[float]] = defaultdict(deque)
+
+    def __init__(self, redis: Redis | None = None, prefix: str = "tgg") -> None:
         self.redis = redis
         self.prefix = prefix
 
@@ -82,9 +86,18 @@ class AntiSpamService:
 
         digest = hash_message(text)
         key = f"{self.prefix}:spam:{group_id}:{user_id}:{digest}"
-        count = await self.redis.incr(key)
-        if count == 1:
-            await self.redis.expire(key, repeat_window_sec)
+        if self.redis is not None:
+            count = await self.redis.incr(key)
+            if count == 1:
+                await self.redis.expire(key, repeat_window_sec)
+        else:
+            now = time.time()
+            cutoff = now - repeat_window_sec
+            win = self._mem_repeats[key]
+            while win and win[0] <= cutoff:
+                win.popleft()
+            win.append(now)
+            count = len(win)
         if count >= repeat_threshold:
             return SpamVerdict(
                 flagged=True,
@@ -104,6 +117,7 @@ class AntiSpamService:
 
 import time
 import uuid
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from redis.asyncio import Redis
 
@@ -117,9 +131,11 @@ class FloodVerdict:
 
 
 class AntiFloodService:
-    """Sliding-window counter backed by Redis sorted sets to avoid fixed-window spikes."""
+    """Sliding-window counter backed by Redis sorted sets with in-memory fallback."""
 
-    def __init__(self, redis: Redis, prefix: str = "tgg") -> None:
+    _mem_windows: dict[str, deque[float]] = defaultdict(deque)
+
+    def __init__(self, redis: Redis | None = None, prefix: str = "tgg") -> None:
         self.redis = redis
         self.prefix = prefix
 
@@ -134,16 +150,23 @@ class AntiFloodService:
         ts = now if now is not None else time.time()
         cutoff = ts - window_sec
         key = f"{self.prefix}:flood:{group_id}:{user_id}"
-        member = f"{ts:.6f}:{uuid.uuid4().hex[:6]}"
 
-        pipe = self.redis.pipeline(transaction=True)
-        pipe.zremrangebyscore(key, 0, cutoff)
-        pipe.zadd(key, {member: ts})
-        pipe.zcard(key)
-        pipe.expire(key, window_sec + 5)
-        _, _, count, _ = await pipe.execute()
+        if self.redis is not None:
+            member = f"{ts:.6f}:{uuid.uuid4().hex[:6]}"
+            pipe = self.redis.pipeline(transaction=True)
+            pipe.zremrangebyscore(key, 0, cutoff)
+            pipe.zadd(key, {member: ts})
+            pipe.zcard(key)
+            pipe.expire(key, window_sec + 5)
+            _, _, count, _ = await pipe.execute()
+            current = int(count)
+        else:
+            win = self._mem_windows[key]
+            while win and win[0] <= cutoff:
+                win.popleft()
+            win.append(ts)
+            current = len(win)
 
-        current = int(count)
         return FloodVerdict(
             exceeded=current > limit,
             count=current,
@@ -152,7 +175,11 @@ class AntiFloodService:
         )
 
     async def reset(self, group_id: int, user_id: int) -> None:
-        await self.redis.delete(f"{self.prefix}:flood:{group_id}:{user_id}")
+        key = f"{self.prefix}:flood:{group_id}:{user_id}"
+        if self.redis is not None:
+            await self.redis.delete(key)
+        else:
+            self._mem_windows.pop(key, None)
 `,
   },
   {

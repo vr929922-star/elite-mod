@@ -24,6 +24,9 @@ class Base(DeclarativeBase):
     pass
 
 
+PKInt = BigInteger().with_variant(Integer, "sqlite")
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -65,23 +68,23 @@ class GroupSettings(Base):
     log_channel_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
 
     # Anti-Link
-    antilink_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    antilink_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     antilink_action: Mapped[str] = mapped_column(String(16), default="delete", nullable=False)
 
     # Anti-Spam
-    antispam_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    antispam_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     antispam_repeat_threshold: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     antispam_max_mentions: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     antispam_action: Mapped[str] = mapped_column(String(16), default="mute", nullable=False)
 
     # Anti-Flood
-    antiflood_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    antiflood_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     antiflood_limit: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     antiflood_window_sec: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     antiflood_action: Mapped[str] = mapped_column(String(16), default="mute", nullable=False)
 
     # Anti-Raid & Lock
-    antiraid_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    antiraid_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     antiraid_join_threshold: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
     antiraid_window_sec: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
     antiraid_lockdown_minutes: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
@@ -90,11 +93,11 @@ class GroupSettings(Base):
     chat_locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     # CAPTCHA
-    captcha_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    captcha_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     captcha_timeout_sec: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
 
     # English-Only & Summary
-    english_only_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    english_only_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     summary_cooldown_sec: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
 
     # Warnings & Punishments
@@ -145,7 +148,7 @@ class Warning(Base):
         Index("ix_warnings_expires_active", "is_active", "expires_at"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
     )
@@ -166,7 +169,7 @@ class ModerationAction(Base):
         Index("ix_mod_actions_group_user", "group_id", "target_user_id"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
     )
@@ -188,7 +191,7 @@ class WordFilter(Base):
         Index("ix_word_filters_group", "group_id"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
     )
@@ -207,7 +210,7 @@ class AllowedDomain(Base):
         Index("ix_allowed_domains_group", "group_id"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
     )
@@ -225,7 +228,7 @@ class CaptchaSession(Base):
         Index("ix_captcha_group_user", "group_id", "user_id"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
     )
@@ -243,7 +246,7 @@ class RaidEvent(Base):
     __tablename__ = "raid_events"
     __table_args__ = (Index("ix_raid_events_group_started", "group_id", "started_at"),)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
     )
@@ -261,7 +264,7 @@ class AdminLog(Base):
     __tablename__ = "admin_logs"
     __table_args__ = (Index("ix_admin_logs_group_created", "group_id", "created_at"),)
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
     )
@@ -281,7 +284,7 @@ class DailyChatCount(Base):
         Index("ix_daily_chat_group_day_count", "group_id", "day_key", "message_count"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
     )

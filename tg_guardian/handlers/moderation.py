@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 from datetime import datetime, timedelta, timezone
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -507,28 +508,43 @@ async def inspect_group_message(
 
     executor = PunishmentExecutor(message.bot, redis)
 
-    if settings.antiflood_enabled and redis is not None:
-        verdict = await AntiFloodService(redis).check_and_record(
+    if settings.antiflood_enabled:
+        flood_svc = AntiFloodService(redis)
+        verdict = await flood_svc.check_and_record(
             message.chat.id,
             message.from_user.id,
             settings.antiflood_limit,
             settings.antiflood_window_sec,
         )
         if verdict.exceeded:
-            await message.delete()
-            await executor.apply(
+            try:
+                await message.delete()
+            except TelegramAPIError:
+                pass
+            punished = await executor.apply(
                 message.chat.id,
                 message.from_user.id,
                 settings.antiflood_action,
                 settings.default_mute_minutes * 60,
             )
+            await flood_svc.reset(message.chat.id, message.from_user.id)
+            if punished:
+                await message.bot.send_message(
+                    message.chat.id,
+                    f"🔇 <b>{html.escape(message.from_user.first_name)}</b> "
+                    f"{'muted for ' + str(settings.default_mute_minutes) + 'm' if settings.antiflood_action == 'mute' else settings.antiflood_action} "
+                    f"(flooding: {verdict.count}/{verdict.limit} messages).",
+                )
             return
 
     if settings.antilink_enabled:
         allowed = await repo.list_allowed_domains(message.chat.id)
         link_verdict = antilink_svc.inspect(text, allowed)
         if link_verdict.blocked:
-            await message.delete()
+            try:
+                await message.delete()
+            except TelegramAPIError:
+                pass
             await executor.apply(
                 message.chat.id,
                 message.from_user.id,
@@ -540,7 +556,10 @@ async def inspect_group_message(
     filters = await repo.list_word_filters(message.chat.id)
     match = filter_svc.match(text, filters)
     if match.matched:
-        await message.delete()
+        try:
+            await message.delete()
+        except TelegramAPIError:
+            pass
         await executor.apply(
             message.chat.id,
             message.from_user.id,
@@ -549,7 +568,7 @@ async def inspect_group_message(
         )
         return
 
-    if settings.antispam_enabled and redis is not None:
+    if settings.antispam_enabled:
         spam = await AntiSpamService(redis).inspect(
             message.chat.id,
             message.from_user.id,
@@ -558,13 +577,21 @@ async def inspect_group_message(
             settings.antispam_max_mentions,
         )
         if spam.flagged:
-            await message.delete()
-            await executor.apply(
+            try:
+                await message.delete()
+            except TelegramAPIError:
+                pass
+            punished = await executor.apply(
                 message.chat.id,
                 message.from_user.id,
                 settings.antispam_action,
                 settings.default_mute_minutes * 60,
             )
+            if punished and settings.antispam_action == "mute":
+                await message.bot.send_message(
+                    message.chat.id,
+                    f"🔇 <b>{html.escape(message.from_user.first_name)}</b> muted for {settings.default_mute_minutes}m ({html.escape(spam.reason)}).",
+                )
             return
 
     if text:

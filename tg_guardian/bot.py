@@ -62,6 +62,7 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="purge", description="Delete messages from replied message"),
     BotCommand(command="antilink", description="Toggle URL and invite blocking"),
     BotCommand(command="antiflood", description="Toggle flood protection"),
+    BotCommand(command="setflood", description="Set flood mute limit (e.g. /setflood 10)"),
     BotCommand(command="antispam", description="Toggle repeat/promo/mention guard"),
     BotCommand(command="antiraid", description="Toggle automatic join-raid lockdown"),
     BotCommand(command="captcha", description="Toggle new-member button verification"),
@@ -175,9 +176,61 @@ async def main() -> None:
     )
 
     if cfg.database_url.startswith("sqlite+aiosqlite://"):
+        def _ensure_sqlite_schema(sync_conn) -> None:
+            legacy_tables = (
+                "warnings",
+                "moderation_actions",
+                "word_filters",
+                "allowed_domains",
+                "captcha_sessions",
+                "raid_events",
+                "admin_logs",
+                "daily_chat_counts",
+            )
+            tables = [
+                row[0]
+                for row in sync_conn.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            ]
+            for name in tables:
+                if name in legacy_tables:
+                    cols = sync_conn.exec_driver_sql(
+                        f'PRAGMA table_info("{name}")'
+                    ).fetchall()
+                    id_col = next((c for c in cols if c[1] == "id"), None)
+                    if id_col and str(id_col[2]).upper() != "INTEGER":
+                        count = sync_conn.exec_driver_sql(
+                            f'SELECT COUNT(*) FROM "{name}"'
+                        ).scalar()
+                        if count == 0:
+                            sync_conn.exec_driver_sql(f'DROP TABLE "{name}"')
+            Base.metadata.create_all(sync_conn)
+            # Reset old aggressive all-ON defaults on unconfigured groups that have zero admin logs
+            sync_conn.exec_driver_sql(
+                """
+                UPDATE group_settings
+                SET antilink_enabled = 0,
+                    antispam_enabled = 0,
+                    antiflood_enabled = 0,
+                    antiraid_enabled = 0,
+                    captcha_enabled = 0,
+                    english_only_enabled = 0
+                WHERE antilink_enabled = 1
+                  AND antispam_enabled = 1
+                  AND antiflood_enabled = 1
+                  AND antiraid_enabled = 1
+                  AND captcha_enabled = 1
+                  AND english_only_enabled = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM admin_logs WHERE admin_logs.group_id = group_settings.group_id
+                  )
+                """
+            )
+
         async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        logger.info("SQLite schema ready (Fadehost single-container mode)")
+            await conn.run_sync(_ensure_sqlite_schema)
+        logger.info("SQLite schema ready (Bot-Hosting single-container mode)")
 
     redis: Redis | None = None
     if cfg.redis_url.strip():

@@ -54,7 +54,7 @@ async def cmd_help(message: Message) -> None:
             "<b>Moderation (Admins)</b>\n"
             "/ban /unban /mute /unmute /kick /warn /warnings /resetwarns /purge\n\n"
             "<b>Protection (Admins)</b>\n"
-            "/settings /antilink /antiflood /antispam /antiraid /captcha /englishonly /setwarns /lock /unlock /filters"
+            "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /englishonly /setwarns /lock /unlock /filters"
         )
         return
     await message.reply(
@@ -64,7 +64,7 @@ async def cmd_help(message: Message) -> None:
         "<b>Moderation (Admins)</b>\n"
         "/ban /unban /mute /unmute /kick /warn /warnings /resetwarns /purge\n\n"
         "<b>Protection (Admins)</b>\n"
-        "/settings /antilink /antiflood /antispam /antiraid /captcha /englishonly /setwarns /lock /unlock /filters"
+        "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /englishonly /setwarns /lock /unlock /filters"
     )
 
 
