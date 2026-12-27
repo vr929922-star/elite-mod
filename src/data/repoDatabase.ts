@@ -437,9 +437,10 @@ class GuardianRepository:
             group = Group(group_id=group_id, title=title, username=username, is_active=True)
             self.session.add(group)
             await self.session.flush()
-        elif group.title != title or group.username != username:
+        elif group.title != title or group.username != username or not group.is_active:
             group.title = title
             group.username = username
+            group.is_active = True
 
         settings = await self.session.get(GroupSettings, group_id)
         if settings is None:
@@ -447,6 +448,12 @@ class GuardianRepository:
             self.session.add(settings)
             await self.session.flush()
         return settings
+
+    async def set_group_active(self, group_id: int, is_active: bool) -> None:
+        group = await self.session.get(Group, group_id)
+        if group is not None and group.is_active != is_active:
+            group.is_active = is_active
+            await self.session.flush()
 
     async def update_setting(
         self, group_id: int, admin_id: int, key: str, value: object

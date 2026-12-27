@@ -524,6 +524,22 @@ async def on_new_chat_members(
         )
 
 
+@router.my_chat_member()
+async def on_my_chat_member(
+    event: ChatMemberUpdated, session: AsyncSession
+) -> None:
+    if event.chat.type not in {"group", "supergroup"}:
+        return
+    repo = GuardianRepository(session)
+    new_status = event.new_chat_member.status
+    if new_status in {"member", "administrator"}:
+        await repo.get_or_create_group_settings(
+            event.chat.id, event.chat.title or "Group", event.chat.username
+        )
+    elif new_status in {"left", "kicked"}:
+        await repo.set_group_active(event.chat.id, False)
+
+
 @router.chat_member()
 async def on_chat_member_join(
     event: ChatMemberUpdated, session: AsyncSession, redis: Redis | None = None
@@ -604,6 +620,9 @@ async def inspect_group_message(
     username = message.from_user.username or message.from_user.first_name
 
     repo = GuardianRepository(session)
+    settings = await repo.get_or_create_group_settings(
+        message.chat.id, message.chat.title or "Group", message.chat.username
+    )
     from modules.giveaway.daily_stars import utc_day_key
 
     # ALL moderation restrictions are strictly bypassed for admins and owners
@@ -620,9 +639,6 @@ async def inspect_group_message(
             )
         return
 
-    settings = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
-    )
     if settings.chat_locked:
         await message.delete()
         return
@@ -1433,7 +1449,9 @@ def _is_bot_owner(user_id: int | None) -> bool:
 def _render_dashboard(rows) -> tuple[str, InlineKeyboardMarkup | None]:
     if not rows:
         return (
-            "🛡 <b>Owner Dashboard — @elitemoderationbot</b>\\n\\nNo groups connected yet.",
+            "🛡 <b>Owner Dashboard — @elitemoderationbot</b>\\n\\n"
+            "No groups connected yet.\\n"
+            "Add me as admin in a group (or send any message or /settings inside a group where I'm already added) to register it.",
             None,
         )
     lines = [

@@ -12,6 +12,13 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.storage.redis import RedisStorage
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllChatAdministrators,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeDefault,
+)
 from redis.asyncio import Redis
 
 from config import get_settings
@@ -29,6 +36,69 @@ from modules.warnings.service import WarningService
 from utils.logging_setup import configure_logging
 
 logger = logging.getLogger("elitemoderationbot.bot")
+
+GROUP_MEMBER_COMMANDS = [
+    BotCommand(command="help", description="Show group command index"),
+    BotCommand(command="rules", description="Display group rules"),
+    BotCommand(command="summary", description="Summarize missed chat messages"),
+    BotCommand(command="report", description="Report replied message to admins"),
+    BotCommand(command="admins", description="List group administrators"),
+    BotCommand(command="info", description="Inspect user details and warnings"),
+    BotCommand(command="warnings", description="List active warnings for a member"),
+    BotCommand(command="id", description="Get chat or user ID"),
+]
+
+GROUP_ADMIN_COMMANDS = [
+    BotCommand(command="settings", description="Toggle group protection modules"),
+    BotCommand(command="warn", description="Warn replied member"),
+    BotCommand(command="setwarns", description="Set warn limit before ban (3 or 6)"),
+    BotCommand(command="resetwarns", description="Clear member warnings"),
+    BotCommand(command="mute", description="Restrict member messaging"),
+    BotCommand(command="unmute", description="Restore member messaging"),
+    BotCommand(command="ban", description="Ban replied member from group"),
+    BotCommand(command="unban", description="Revoke ban by numeric user ID"),
+    BotCommand(command="kick", description="Remove member without permanent ban"),
+    BotCommand(command="purge", description="Delete messages from replied message"),
+    BotCommand(command="antilink", description="Toggle URL and invite blocking"),
+    BotCommand(command="antiflood", description="Toggle flood protection"),
+    BotCommand(command="antispam", description="Toggle repeat/promo/mention guard"),
+    BotCommand(command="antiraid", description="Toggle automatic join-raid lockdown"),
+    BotCommand(command="captcha", description="Toggle new-member button verification"),
+    BotCommand(command="englishonly", description="Toggle English-only enforcement"),
+    BotCommand(command="lock", description="Lock group chat for non-admins"),
+    BotCommand(command="unlock", description="Unlock chat and clear raid lockdown"),
+    BotCommand(command="filters", description="Manage banned words and phrases"),
+    *GROUP_MEMBER_COMMANDS,
+]
+
+PRIVATE_COMMANDS = [
+    BotCommand(command="start", description="Show @elitemoderationbot welcome menu"),
+    BotCommand(command="help", description="Open full command reference"),
+    BotCommand(command="pickgc", description="Select group you own for giveaways"),
+    BotCommand(command="startdaily", description="Guided 1-day Star giveaway wizard"),
+    BotCommand(command="dailygiveaway", description="Quick 1-day top-chatter giveaway"),
+    BotCommand(command="starvault", description="View Star balance and daily leaders"),
+    BotCommand(command="fundstars", description="Deposit Telegram Stars into vault"),
+    BotCommand(command="setgiftmsg", description="Set or clear gift comment"),
+    BotCommand(command="enddaily", description="Deliver daily gifts now and stop"),
+    BotCommand(command="canceldaily", description="Cancel active 1-day giveaway"),
+    BotCommand(command="giveaway", description="Start live hold-the-lead event"),
+    BotCommand(command="endgiveaway", description="Stop active giveaway event"),
+    BotCommand(command="dashboard", description="Bot owner connected groups dashboard"),
+    BotCommand(command="groups", description="List all connected groups"),
+    BotCommand(command="id", description="Get your Telegram user ID"),
+]
+
+
+async def configure_bot_commands(bot: Bot) -> None:
+    try:
+        await bot.set_my_commands(GROUP_MEMBER_COMMANDS, scope=BotCommandScopeDefault())
+        await bot.set_my_commands(GROUP_MEMBER_COMMANDS, scope=BotCommandScopeAllGroupChats())
+        await bot.set_my_commands(GROUP_ADMIN_COMMANDS, scope=BotCommandScopeAllChatAdministrators())
+        await bot.set_my_commands(PRIVATE_COMMANDS, scope=BotCommandScopeAllPrivateChats())
+        logger.info("Registered Telegram slash command menus")
+    except Exception:
+        logger.exception("Failed to register Telegram slash command menus")
 
 
 async def run_sweeper(
@@ -151,6 +221,7 @@ async def main() -> None:
         run_sweeper(bot, redis, cfg.scheduler_interval_sec, stop_event)
     )
     giveaway_task = asyncio.create_task(run_giveaway_ticker(bot, stop_event))
+    await configure_bot_commands(bot)
 
     logger.info("Elite Moderation (@elitemoderationbot) starting long polling...")
     try:

@@ -22,7 +22,9 @@ def _is_bot_owner(user_id: int | None) -> bool:
 def _render_dashboard(rows) -> tuple[str, InlineKeyboardMarkup | None]:
     if not rows:
         return (
-            "🛡 <b>Owner Dashboard — @elitemoderationbot</b>\n\nNo groups connected yet.",
+            "🛡 <b>Owner Dashboard — @elitemoderationbot</b>\n\n"
+            "No groups connected yet.\n"
+            "Add me as admin in a group (or send any message or /settings inside a group where I'm already added) to register it.",
             None,
         )
     lines = [
