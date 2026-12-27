@@ -26,7 +26,10 @@ async def cmd_report(message: Message, session: AsyncSession) -> None:
 
     repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     await modlog.emit(
         message.bot,

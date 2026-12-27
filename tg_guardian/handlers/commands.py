@@ -36,13 +36,37 @@ async def _reply_cmd(message: Message, text: str, is_admin: bool = False) -> Mes
 
 
 @router.message(Command("start"))
-async def cmd_start(message: Message, is_admin: bool = False) -> None:
+async def cmd_start(
+    message: Message, session: AsyncSession, is_admin: bool = False
+) -> None:
+    if message.chat.type == "private":
+        parts = (message.text or "").split(maxsplit=1)
+        payload = parts[1].strip().lower() if len(parts) > 1 else ""
+        if payload == "sendgifts":
+            from handlers.giveaway import start_sendgifts_flow
+
+            await start_sendgifts_flow(message)
+            return
+        if payload == "giveaway":
+            from handlers.giveaway import start_pickgc_flow
+
+            await start_pickgc_flow(message, session)
+            return
+        await message.reply(
+            "<b>Elite Moderation (@elitemoderationbot)</b>\n"
+            "Deterministic multi-group moderation &amp; Telegram Stars gift bot.\n\n"
+            "• Run /sendgifts to send Telegram Star gifts (up to 100⭐) to anyone\n"
+            "• Run /pickgc &amp; /starvault to manage giveaways for your connected group\n"
+            "• Add me to a group as admin with delete, restrict, and ban permissions\n"
+            "• Run /help for the command list"
+        )
+        return
+
     await _reply_cmd(
         message,
         "<b>Elite Moderation (@elitemoderationbot)</b>\n"
-        "Deterministic multi-group moderation bot. Admins and owners are exempt from all restrictions.\n\n"
-        "Add me to a group as an administrator with delete, restrict, ban, and invite permissions, "
-        "then run /help for commands or /dashboard (bot owner only).",
+        "Deterministic group moderation bot. Admins and owners are exempt from all restrictions.\n\n"
+        "Run /help for commands or /settings (admins) to configure protection.",
         is_admin=is_admin,
     )
 
@@ -51,30 +75,27 @@ async def cmd_start(message: Message, is_admin: bool = False) -> None:
 async def cmd_help(message: Message, is_admin: bool = False) -> None:
     if message.chat.type == "private":
         await message.reply(
-            "<b>@elitemoderationbot Command Index</b>\n\n"
+            "<b>@elitemoderationbot Commands</b>\n\n"
+            "<b>Star Gifts (Anyone — DM)</b>\n"
+            "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\n\n"
+            "<b>Group Owner Giveaways (DM)</b>\n"
+            "/pickgc — Select connected group/channel\n"
+            "/starvault — View Star balance, leaders &amp; End This Giveaway\n"
+            "/startdaily — Launch guided 1-day top-chatter giveaway\n"
+            "/giveaway — Start live Staying Still or Chat Race event\n"
+            "/endgiveaway — Stop active live event\n\n"
+            "<b>Bot Owner</b>\n"
+            "/dashboard — View connected groups\n\n"
             "<b>General</b>\n"
-            "/start /help /id /info /admins /rules /summary /report\n\n"
-            "<b>Bot Owner Only</b>\n"
-            "/dashboard /groups\n\n"
-            "<b>Group Owner Giveaways (DM Only)</b>\n"
-            "/pickgc — Select which group you own first\n"
-            "/startdaily — Guided 1-day giveaway (winners → gift → comment → deposit)\n"
-            "/dailygiveaway &lt;1-20&gt; &lt;gift&gt; [msg|none] — Quick 1-day setup\n"
-            "/fundstars &lt;amount&gt; /starvault /setgiftmsg /enddaily /canceldaily\n"
-            "/giveaway &lt;duration&gt; &lt;prize&gt; /endgiveaway\n"
-            "/sendgifts — Send Telegram Star gifts to users\n\n"
-            "<b>Moderation (Admins — reply, @user, or user ID)</b>\n"
-            "/ban /unban /mute /dmute /unmute /kick /warn /dwarn /warnings /resetwarns /purge\n\n"
-            "<b>Protection (Admins)</b>\n"
-            "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /filters"
+            "/start /help /id"
         )
         return
     await _reply_cmd(
         message,
-        "<b>@elitemoderationbot Command Index</b>\n\n"
+        "<b>@elitemoderationbot Group Commands</b>\n\n"
         "<b>General</b>\n"
         "/start /help /id /info /admins /rules /summary /report\n\n"
-        "<b>Moderation (Admins — reply, @user, or user ID)</b>\n"
+        "<b>Moderation (Admins)</b>\n"
         "/ban /unban /mute /dmute /unmute /kick /warn /dwarn /warnings /resetwarns /purge\n\n"
         "<b>Protection (Admins)</b>\n"
         "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /filters",
@@ -91,7 +112,10 @@ async def cmd_summary(
         return
     repo = GuardianRepository(session)
     cfg = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     _summary_svc.redis = redis
     existing_msg_id = await _summary_svc.acquire_cooldown(
@@ -150,14 +174,16 @@ async def _resolve_lookup_user(
             return None
         if tok.lstrip("-").isdigit():
             uid = int(tok)
-            try:
-                member = await message.bot.get_chat_member(message.chat.id, uid)
-                return member.user.id, member.user.first_name, member.user.username
-            except TelegramAPIError:
-                db_user = await repo.get_user_by_id(uid)
-                if db_user:
-                    return db_user.user_id, db_user.first_name, db_user.username
-                return uid, f"User {uid}", None
+            if message.chat.type in {"group", "supergroup"}:
+                try:
+                    member = await message.bot.get_chat_member(message.chat.id, uid)
+                    return member.user.id, member.user.first_name, member.user.username
+                except TelegramAPIError:
+                    pass
+            db_user = await repo.get_user_by_id(uid)
+            if db_user:
+                return db_user.user_id, db_user.first_name, db_user.username
+            return uid, f"User {uid}", None
     if message.from_user:
         return message.from_user.id, message.from_user.first_name, message.from_user.username
     return None
@@ -168,11 +194,17 @@ async def cmd_id(
     message: Message, session: AsyncSession, is_admin: bool = False
 ) -> None:
     resolved = await _resolve_lookup_user(message, session)
-    user_id = resolved[0] if resolved else 0
+    if not resolved:
+        await _reply_cmd(
+            message,
+            f"<b>Chat ID:</b> <code>{message.chat.id}</code>\nCould not resolve that user.",
+            is_admin=is_admin,
+        )
+        return
     await _reply_cmd(
         message,
         f"<b>Chat ID:</b> <code>{message.chat.id}</code>\n"
-        f"<b>User ID:</b> <code>{user_id}</code>",
+        f"<b>User ID:</b> <code>{resolved[0]}</code>",
         is_admin=is_admin,
     )
 
@@ -214,7 +246,11 @@ async def cmd_admins(message: Message, is_admin: bool = False) -> None:
     if message.chat.type == "private":
         await message.reply("Use /admins inside a Telegram group.")
         return
-    admins = await message.bot.get_chat_administrators(message.chat.id)
+    try:
+        admins = await message.bot.get_chat_administrators(message.chat.id)
+    except TelegramAPIError as exc:
+        await _reply_cmd(message, f"Could not fetch administrators: {html.escape(str(exc))}", is_admin=is_admin)
+        return
     lines = ["<b>Group Administrators</b>"]
     for member in admins:
         user = member.user
@@ -237,7 +273,10 @@ async def cmd_rules(
         return
     repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     await _reply_cmd(
         message,

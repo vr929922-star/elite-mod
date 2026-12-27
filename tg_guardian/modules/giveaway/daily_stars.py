@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +16,7 @@ logger = logging.getLogger("elitemoderationbot.daily_stars")
 
 MAX_GIFT_STARS = 100
 MAX_DAILY_WINNERS = 20
+MAX_GIFT_COMMENT_LEN = 128
 
 GIFT_PRESETS: dict[str, tuple[str, int]] = {
     "heart": ("❤️ Heart (15⭐)", 15),
@@ -30,10 +32,33 @@ GIFT_PRESETS: dict[str, tuple[str, int]] = {
     "diamond": ("💎 Diamond (100⭐)", 100),
 }
 
+GIFT_EMOJIS: dict[str, str] = {
+    "heart": "❤️",
+    "teddy": "🧸",
+    "giftbox": "🎁",
+    "rose": "🌹",
+    "cake": "🎂",
+    "bouquet": "💐",
+    "rocket": "🚀",
+    "champagne": "🍾",
+    "trophy": "🏆",
+    "ring": "💍",
+    "diamond": "💎",
+}
+
 
 def utc_day_key(dt: datetime | None = None) -> str:
     cur = dt if dt is not None else datetime.now(timezone.utc)
     return cur.strftime("%Y-%m-%d")
+
+
+def preferred_emoji_from_label(label: str | None) -> str | None:
+    if not label:
+        return None
+    for emoji in GIFT_EMOJIS.values():
+        if label.startswith(emoji):
+            return emoji
+    return None
 
 
 def resolve_gift_spec(raw: str) -> tuple[str | None, int, str | None, str | None]:
@@ -44,26 +69,38 @@ def resolve_gift_spec(raw: str) -> tuple[str | None, int, str | None, str | None
         return label, cost, None, None
     if token.isdigit():
         val = int(token)
-        if val <= 5000:
-            if val < 1 or val > MAX_GIFT_STARS:
-                return None, val, None, f"Gifts must cost between 1 and {MAX_GIFT_STARS} Stars."
-            return f"{val}⭐ Star Gift", val, None, None
-        return f"Gift #{token}", 15, token, None
-    return f"{raw.strip() or 'Teddy'} (15⭐)", 15, None, None
+        if val < 1 or val > MAX_GIFT_STARS:
+            return None, val, None, f"Gifts must cost between 1 and {MAX_GIFT_STARS} Stars."
+        return f"🎁 {val}⭐ Star Gift", val, None, None
+    return None, 0, None, f"Choose a gift preset or enter a Star amount (1–{MAX_GIFT_STARS})."
 
 
 async def pick_available_gift_id(
-    bot: Bot, target_cost: int, explicit_gift_id: str | None = None
+    bot: Bot,
+    target_cost: int,
+    explicit_gift_id: str | None = None,
+    preferred_emoji: str | None = None,
 ) -> str | None:
     if explicit_gift_id:
         return explicit_gift_id
-    capped = min(target_cost, MAX_GIFT_STARS)
+    capped = max(1, min(target_cost, MAX_GIFT_STARS))
     try:
         catalog = await bot.get_available_gifts()
         gifts = [
-            g for g in (getattr(catalog, "gifts", []) or [])
+            g
+            for g in (getattr(catalog, "gifts", []) or [])
             if getattr(g, "star_count", 0) <= MAX_GIFT_STARS
+            and getattr(g, "remaining_count", None) != 0
         ]
+        if preferred_emoji:
+            emoji_exact = [
+                g
+                for g in gifts
+                if getattr(g, "star_count", 0) == capped
+                and getattr(getattr(g, "sticker", None), "emoji", None) == preferred_emoji
+            ]
+            if emoji_exact:
+                return str(emoji_exact[0].id)
         exact = [g for g in gifts if getattr(g, "star_count", 0) == capped]
         if exact:
             return str(exact[0].id)
@@ -79,16 +116,35 @@ async def pick_available_gift_id(
     return None
 
 
+async def send_gift_with_retry(
+    bot: Bot,
+    user_id: int,
+    gift_id: str,
+    comment: str = "",
+) -> None:
+    kwargs: dict[str, object] = {"user_id": user_id, "gift_id": gift_id}
+    clean_comment = comment.strip()[:MAX_GIFT_COMMENT_LEN]
+    if clean_comment:
+        kwargs["text"] = clean_comment
+    try:
+        await bot.send_gift(**kwargs)
+    except TelegramRetryAfter as exc:
+        await asyncio.sleep(min(float(exc.retry_after) + 0.25, 10.0))
+        await bot.send_gift(**kwargs)
+
+
 async def deliver_daily_payout(
     bot: Bot,
     session: AsyncSession,
     cfg: GroupSettings,
     day_key: str,
+    group_display: str | None = None,
 ) -> str:
     repo = GuardianRepository(session)
     limit = max(1, min(int(cfg.daily_top_n), MAX_DAILY_WINNERS))
     raw_ranked = await repo.get_top_chatters(cfg.group_id, day_key, limit=limit * 2)
     from utils.permissions import is_user_admin
+
     ranked = []
     for entry in raw_ranked:
         if await is_user_admin(bot, cfg.group_id, entry.user_id):
@@ -97,25 +153,33 @@ async def deliver_daily_payout(
         if len(ranked) >= limit:
             break
 
-    # Always stop after this 1-day run until the owner starts another via /startdaily
+    # Stop the 1-day giveaway cleanly
     cfg.daily_giveaway_enabled = False
     cfg.daily_last_payout_day = day_key
     await session.flush()
 
+    header_target = f" ({group_display})" if group_display else ""
+
     if not ranked:
         return (
-            "No eligible chatters recorded for this day.\n"
-            "🏁 <i>This 1-day giveaway has ended. Run /startdaily to host another.</i>"
+            f"🏁 <b>Giveaway Ended</b>{header_target}\n"
+            "No eligible chatters were recorded today. Vault balance was not spent.\n"
+            "<i>Run /startdaily anytime to host a new giveaway.</i>"
         )
 
     cost = max(1, min(int(cfg.daily_gift_cost), MAX_GIFT_STARS))
-    comment = (cfg.daily_gift_comment or "").strip()
-    gift_id = await pick_available_gift_id(bot, cost, cfg.daily_gift_id)
+    comment = (cfg.daily_gift_comment or "").strip()[:MAX_GIFT_COMMENT_LEN]
+    gift_id = await pick_available_gift_id(
+        bot,
+        cost,
+        cfg.daily_gift_id,
+        preferred_emoji=preferred_emoji_from_label(cfg.daily_gift_label),
+    )
     if gift_id is None:
         return (
-            f"Could not deliver gifts: no matching Telegram Star gift found in catalog for <b>{cost}⭐</b>.\n"
-            f"💰 Vault balance untouched: <b>{cfg.star_balance} Stars</b>.\n"
-            "🏁 <i>This 1-day giveaway has ended. Run /startdaily to host another.</i>"
+            f"🏁 <b>Giveaway Ended</b>{header_target}\n"
+            f"Could not find a matching Telegram Star gift for <b>{cost}⭐</b> in catalog.\n"
+            f"💰 Vault balance untouched: <b>{cfg.star_balance} Stars</b>."
         )
 
     delivered: list[str] = []
@@ -123,20 +187,22 @@ async def deliver_daily_payout(
     failed = 0
 
     for entry in ranked:
-        if cfg.star_balance < cost:
+        if not await repo.deduct_stars(cfg.group_id, cost):
             skipped += 1
             continue
         try:
-            kwargs = {"user_id": entry.user_id, "gift_id": gift_id}
-            if comment:
-                kwargs["text"] = comment
-            await bot.send_gift(**kwargs)
+            await send_gift_with_retry(
+                bot,
+                user_id=entry.user_id,
+                gift_id=gift_id,
+                comment=comment,
+            )
         except TelegramAPIError as exc:
+            await repo.add_stars(cfg.group_id, cost)
             failed += 1
             logger.warning("send_gift failed for user %s: %s", entry.user_id, exc)
             continue
 
-        await repo.deduct_stars(cfg.group_id, cost)
         handle = f"@{html.escape(entry.username)}" if entry.username else html.escape(entry.first_name)
         delivered.append(
             f"{len(delivered) + 1}. {handle} ({entry.message_count} msgs) → <b>{html.escape(cfg.daily_gift_label)}</b>"
@@ -144,9 +210,9 @@ async def deliver_daily_payout(
 
     if not delivered:
         return (
-            f"Could not deliver gifts (Balance: <b>{cfg.star_balance}⭐</b>, "
-            f"needed <b>{cost}⭐</b> each, failed: {failed}).\n"
-            "🏁 <i>This 1-day giveaway has ended. Run /startdaily to host another.</i>"
+            f"🏁 <b>Giveaway Ended</b>{header_target}\n"
+            f"No gifts were delivered (Vault: <b>{cfg.star_balance}⭐</b>, "
+            f"needed <b>{cost}⭐</b> each, failed: {failed})."
         )
 
     comment_block = f"\n\n💬 <i>&quot;{html.escape(comment)}&quot;</i>" if comment else ""
@@ -155,12 +221,12 @@ async def deliver_daily_payout(
         extra = f"\n\n<i>Skipped (low balance): {skipped} · Failed deliveries: {failed}</i>"
 
     return (
-        "🎁 <b>Daily Giveaway Delivered!</b>\n"
+        f"🎁 <b>Giveaway Ended &amp; Gifts Delivered!</b>{header_target}\n"
         f"Top <b>{len(delivered)}</b> chatter(s) received <b>{html.escape(cfg.daily_gift_label)}</b>\n\n"
         + "\n".join(delivered)
         + comment_block
         + f"\n💰 Remaining vault: <b>{cfg.star_balance} Stars</b>{extra}\n"
-        + "🏁 <i>This 1-day giveaway has ended automatically. Run /startdaily to host another.</i>"
+        + "🏁 <i>This giveaway has ended. Run /startdaily to host another.</i>"
     )
 
 
@@ -169,22 +235,29 @@ async def process_due_daily_payouts(bot: Bot, session: AsyncSession) -> int:
     today_key = utc_day_key(datetime.now(timezone.utc))
     stmt = select(GroupSettings).where(GroupSettings.daily_giveaway_enabled.is_(True))
     configs = list((await session.execute(stmt)).scalars().all())
+    repo = GuardianRepository(session)
     processed = 0
 
     for cfg in configs:
         marker = cfg.daily_last_payout_day or ""
         if marker.startswith("r:"):
             target_day = marker[2:]
-            # Wait until the scheduled UTC day has ended
             if today_key <= target_day:
                 continue
         else:
-            # Legacy rows without r: marker: treat as finished rather than auto-rehosting
             cfg.daily_giveaway_enabled = False
             await session.flush()
             continue
 
-        summary = await deliver_daily_payout(bot, session, cfg, target_day)
+        pair = await repo.get_group_with_settings(cfg.group_id)
+        group_display = None
+        if pair:
+            grp, _ = pair
+            group_display = f"@{html.escape(grp.username)}" if grp.username else html.escape(grp.title)
+
+        summary = await deliver_daily_payout(
+            bot, session, cfg, target_day, group_display=group_display
+        )
         try:
             await bot.send_message(chat_id=cfg.group_id, text=summary)
         except TelegramAPIError as exc:

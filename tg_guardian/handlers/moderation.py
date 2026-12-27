@@ -321,7 +321,10 @@ async def _execute_warn(
 
     repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     reason = tail or "No reason provided"
     outcome = await warning_svc.issue_warning(
@@ -496,7 +499,10 @@ async def _execute_mute(
 
     repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     effective_sec = max(35, parsed_dur or settings.default_mute_minutes * 60)
     applied = await PunishmentExecutor(message.bot, redis).apply(
@@ -599,7 +605,10 @@ async def cmd_ban(
     reason = tail or "No reason provided"
     repo = GuardianRepository(session)
     settings = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     applied = await PunishmentExecutor(message.bot, redis).apply(
         message.chat.id, target.user_id, "ban", bypass_lock=True
@@ -742,7 +751,20 @@ async def _challenge_new_member(
 
     if await is_user_admin(bot, chat_id, user_id):
         return
-    settings = await repo.get_or_create_group_settings(chat_id, chat_title, chat_username)
+
+    now = time.time()
+    join_key = (chat_id, user_id)
+    if len(_recent_captcha_joins) > 2000:
+        cutoff_ts = now - 60.0
+        for k in [k for k, v in _recent_captcha_joins.items() if v < cutoff_ts]:
+            _recent_captcha_joins.pop(k, None)
+    if now - _recent_captcha_joins.get(join_key, 0.0) < 15.0:
+        return
+    _recent_captcha_joins[join_key] = now
+
+    settings = await repo.get_or_create_group_settings(
+        chat_id, chat_title, chat_username, sync_username=True
+    )
 
     if settings.antiraid_enabled:
         raid_verdict = await AntiRaidService(redis).register_join(session, settings)
@@ -758,16 +780,6 @@ async def _challenge_new_member(
 
     if not settings.captcha_enabled:
         return
-
-    now = time.time()
-    join_key = (chat_id, user_id)
-    if len(_recent_captcha_joins) > 2000:
-        cutoff_ts = now - 60.0
-        for k in [k for k, v in _recent_captcha_joins.items() if v < cutoff_ts]:
-            _recent_captcha_joins.pop(k, None)
-    if now - _recent_captcha_joins.get(join_key, 0.0) < 15.0:
-        return
-    _recent_captcha_joins[join_key] = now
 
     svc = CaptchaService(redis=redis)
     challenge = await svc.create_challenge(
@@ -843,7 +855,10 @@ async def on_my_chat_member(
     new_status = event.new_chat_member.status
     if new_status in {"member", "administrator"}:
         await repo.get_or_create_group_settings(
-            event.chat.id, event.chat.title or "Group", event.chat.username
+            event.chat.id,
+            event.chat.title or "Group",
+            event.chat.username,
+            sync_username=True,
         )
         from config import get_settings
         cfg = get_settings()
@@ -977,7 +992,10 @@ async def inspect_group_message(
             is_bot=False,
         )
     settings = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     from modules.giveaway.daily_stars import utc_day_key
 
@@ -1095,7 +1113,7 @@ async def inspect_group_message(
                 )
             return
 
-    if text:
+    if text and not text.startswith("/"):
         await repo.increment_daily_chat(
             message.chat.id, utc_day_key(), message.from_user.id, message.from_user.username, message.from_user.first_name
         )

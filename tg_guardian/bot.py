@@ -77,20 +77,14 @@ GROUP_ADMIN_COMMANDS = [
 
 PRIVATE_COMMANDS = [
     BotCommand(command="start", description="Show @elitemoderationbot welcome menu"),
-    BotCommand(command="help", description="Open full command reference"),
-    BotCommand(command="pickgc", description="Select group you own for giveaways"),
-    BotCommand(command="startdaily", description="Guided 1-day Star giveaway wizard"),
-    BotCommand(command="dailygiveaway", description="Quick 1-day top-chatter giveaway"),
+    BotCommand(command="help", description="Open command reference"),
+    BotCommand(command="pickgc", description="Select connected group/channel"),
     BotCommand(command="starvault", description="View Star balance and daily leaders"),
-    BotCommand(command="fundstars", description="Deposit Telegram Stars into vault"),
-    BotCommand(command="setgiftmsg", description="Set or clear gift comment"),
-    BotCommand(command="enddaily", description="Deliver daily gifts now and stop"),
-    BotCommand(command="canceldaily", description="Cancel active 1-day giveaway"),
-    BotCommand(command="giveaway", description="Start live hold-the-lead event"),
-    BotCommand(command="endgiveaway", description="Stop active giveaway event"),
-    BotCommand(command="sendgifts", description="Send Telegram Star gifts to users"),
+    BotCommand(command="startdaily", description="Guided 1-day Star giveaway wizard"),
+    BotCommand(command="giveaway", description="Start live hold-the-lead or race event"),
+    BotCommand(command="endgiveaway", description="Stop active live event"),
+    BotCommand(command="sendgifts", description="Send Telegram Star gifts (up to 100⭐)"),
     BotCommand(command="dashboard", description="Bot owner connected groups dashboard"),
-    BotCommand(command="groups", description="List all connected groups"),
     BotCommand(command="id", description="Get your Telegram user ID"),
 ]
 

@@ -474,24 +474,47 @@ class GuardianRepository:
         rows = (await self.session.execute(stmt)).all()
         return [(group, settings) for group, settings in rows]
 
+    async def get_group_with_settings(
+        self, group_id: int
+    ) -> tuple[Group, GroupSettings] | None:
+        stmt = (
+            select(Group, GroupSettings)
+            .join(GroupSettings, Group.group_id == GroupSettings.group_id)
+            .where(Group.group_id == group_id)
+        )
+        row = (await self.session.execute(stmt)).first()
+        return (row[0], row[1]) if row else None
+
     async def get_or_create_group_settings(
-        self, group_id: int, title: str, username: str | None = None
+        self,
+        group_id: int,
+        title: str,
+        username: str | None = None,
+        *,
+        sync_username: bool = False,
     ) -> GroupSettings:
         now = datetime.now(timezone.utc)
+        clean_username = username[:64] if username else None
         grp_stmt = self._upsert_stmt(Group).values(
             group_id=group_id,
             title=title[:255],
-            username=username[:64] if username else None,
+            username=clean_username,
             is_active=True,
             joined_at=now,
         )
+        update_fields: dict[str, object] = {
+            "title": grp_stmt.excluded.title,
+            "is_active": True,
+        }
+        if sync_username:
+            update_fields["username"] = grp_stmt.excluded.username
+        else:
+            update_fields["username"] = func.coalesce(
+                grp_stmt.excluded.username, Group.username
+            )
         grp_stmt = grp_stmt.on_conflict_do_update(
             index_elements=[Group.group_id],
-            set_={
-                "title": grp_stmt.excluded.title,
-                "username": grp_stmt.excluded.username,
-                "is_active": True,
-            },
+            set_=update_fields,
         )
         await self.session.execute(grp_stmt)
 
@@ -746,19 +769,35 @@ class GuardianRepository:
         return session
 
     async def add_stars(self, group_id: int, amount: int) -> int:
-        settings = await self.session.get(GroupSettings, group_id)
-        if settings is None:
+        delta = max(0, int(amount))
+        res = await self.session.execute(
+            update(GroupSettings)
+            .where(GroupSettings.group_id == group_id)
+            .values(star_balance=GroupSettings.star_balance + delta)
+        )
+        if (res.rowcount or 0) == 0:
             raise ValueError(f"Group {group_id} is not registered")
-        settings.star_balance = int(settings.star_balance or 0) + max(0, int(amount))
-        await self.session.flush()
-        return settings.star_balance
+        settings = await self.session.get(
+            GroupSettings, group_id, populate_existing=True
+        )
+        assert settings is not None
+        return int(settings.star_balance or 0)
 
     async def deduct_stars(self, group_id: int, amount: int) -> bool:
-        settings = await self.session.get(GroupSettings, group_id)
-        if settings is None or int(settings.star_balance or 0) < amount:
+        cost = int(amount)
+        if cost <= 0:
             return False
-        settings.star_balance -= amount
-        await self.session.flush()
+        res = await self.session.execute(
+            update(GroupSettings)
+            .where(
+                GroupSettings.group_id == group_id,
+                GroupSettings.star_balance >= cost,
+            )
+            .values(star_balance=GroupSettings.star_balance - cost)
+        )
+        if (res.rowcount or 0) == 0:
+            return False
+        await self.session.get(GroupSettings, group_id, populate_existing=True)
         return True
 
     async def increment_daily_chat(

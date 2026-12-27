@@ -145,21 +145,11 @@ interface RichMessage extends ChatMessage {
 
 const GIVEAWAY_DM_COMMANDS = new Set([
   '/pickgc',
-  '/selectgc',
-  '/mygroups',
   '/giveaway',
-  '/event',
   '/endgiveaway',
-  '/fundstars',
   '/starvault',
-  '/balance',
   '/startdaily',
-  '/dailygiveaway',
-  '/setgiftmsg',
-  '/enddaily',
-  '/canceldaily',
   '/sendgifts',
-  '/gift',
 ]);
 
 interface DailyWizardState {
@@ -588,13 +578,23 @@ export default function TelegramBotPreview() {
     });
   };
 
+  const formatGroupDisplay = (g?: GroupSettings | null) => {
+    if (!g) return '**Group**';
+    return g.groupUsername ? `@${g.groupUsername} (**${g.groupTitle}**)` : `**${g.groupTitle}** (\`${g.groupId}\`)`;
+  };
+
   const buildGroupPickerButtons = (): InlineBtn[][] =>
-    groups.map((g) => [{ label: `📢 ${g.groupTitle}`, callbackData: `gvpick:${g.groupId}` }]);
+    groups.map((g) => [
+      {
+        label: g.groupUsername ? `📢 @${g.groupUsername} · ${g.groupTitle}` : `📢 ${g.groupTitle}`,
+        callbackData: `gvpick:${g.groupId}`,
+      },
+    ]);
 
   const promptDmGroupPicker = (replyTo?: number) => {
     botReply(
       BOT_DM_ID,
-      '**Select a group first** to manage giveaways & Stars privately:',
+      '**Choose a connected group/channel** to manage giveaways & Stars:',
       replyTo,
       buildGroupPickerButtons()
     );
@@ -875,7 +875,7 @@ export default function TelegramBotPreview() {
           m.id === msgId
             ? {
                 ...m,
-                text: `Selected **${grp?.groupTitle ?? 'Group'}** for giveaways.\n\n${panel.text}`,
+                text: `Selected ${formatGroupDisplay(grp)} for giveaways.\n\n${panel.text}`,
                 inlineButtons: panel.buttons,
               }
             : m
@@ -896,7 +896,7 @@ export default function TelegramBotPreview() {
         index:
           `**@${BOT_USERNAME} Command Modules**\nSelect a category below to inspect commands:` +
           (isBotDm
-            ? '\n\n**Giveaways (DM Only, Group Owner)**\n`/pickgc` `/starvault` `/fundstars` `/dailygiveaway` `/setgiftmsg` `/enddaily` `/canceldaily` `/giveaway` `/endgiveaway`'
+            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/starvault` `/startdaily` `/giveaway` `/endgiveaway`'
             : ''),
         mod:
           '**Moderation (Admins)**\n' +
@@ -1306,7 +1306,7 @@ export default function TelegramBotPreview() {
       if (action === 'step_rec') {
         setSendGiftsWizard({ ...wiz, step: 'recipients' });
         editSgMsg(
-          '🎁 **Send Telegram Star Gifts**\n\n**Step 1/4 — Recipients Count**\nHow many recipients should receive gifts? (1 to 100)\n_Tap a quick button below or type any number from 1 to 100:_',
+          '🎁 **Send Telegram Star Gifts** (Up to 100⭐ per gift)\n\n**Step 1/6 — How Many Recipients?** (1 to 100)\n_Tap a number below or type any number from 1 to 100:_',
           buildSgRecipientsButtons()
         );
         return;
@@ -1316,7 +1316,7 @@ export default function TelegramBotPreview() {
         const count = Math.max(1, Math.min(100, Number(arg || 1)));
         setSendGiftsWizard({ ...wiz, recipientsCount: count, step: 'count' });
         editSgMsg(
-          `🎁 **Send Telegram Star Gifts**\n\n**Step 2/4 — Gifts per Recipient**\nRecipients: **${count}**\nHow many gifts should each recipient get? (Tap or type 1–20)`,
+          `🎁 **Step 2/6 — Gifts per Recipient**\n\n• **Recipients:** ${count}\nHow many gifts should each recipient get? (Tap or type 1–20)`,
           buildSgCountButtons()
         );
         return;
@@ -1325,7 +1325,7 @@ export default function TelegramBotPreview() {
       if (action === 'step_cnt') {
         setSendGiftsWizard({ ...wiz, step: 'count' });
         editSgMsg(
-          `🎁 **Send Telegram Star Gifts**\n\n**Step 2/4 — Gifts per Recipient**\nRecipients: **${wiz.recipientsCount}**\nHow many gifts should each recipient get? (Tap or type 1–20)`,
+          `🎁 **Step 2/6 — Gifts per Recipient**\n\n• **Recipients:** ${wiz.recipientsCount}\nHow many gifts should each recipient get? (Tap or type 1–20)`,
           buildSgCountButtons()
         );
         return;
@@ -1335,7 +1335,7 @@ export default function TelegramBotPreview() {
         const cnt = action === 'cnt' ? Math.max(1, Math.min(20, Number(arg || 1))) : wiz.giftsEach;
         setSendGiftsWizard({ ...wiz, giftsEach: cnt, step: 'gift' });
         editSgMsg(
-          `🎁 **Send Telegram Star Gifts**\n\n**Step 3/4 — Select Gift**\nRecipients: **${wiz.recipientsCount}** · Gifts each: **${cnt}**\n\nChoose a Star gift (up to 100⭐) or type a custom Star amount (1–100):`,
+          `🎁 **Step 3/6 — Choose Star Gift**\n\n• **Recipients:** ${wiz.recipientsCount} · **Gifts Each:** ${cnt}\n\nSelect a gift below (up to **100⭐**) or type a custom Star amount (1–100):`,
           buildSgGiftButtons()
         );
         return;
@@ -1347,20 +1347,26 @@ export default function TelegramBotPreview() {
           botReply(BOT_DM_ID, gift.error);
           return;
         }
-        setSendGiftsWizard({ ...wiz, giftLabel: gift.label, giftCost: gift.cost, step: 'comment' });
-        editSgMsg(
-          `💬 **Step 3/4 — Gift Comment**\n\n**Recipients:** ${wiz.recipientsCount} user(s) · **Gift:** ${gift.label} (${gift.cost}⭐ each)\n\nWould you like to include a custom message with each delivered gift?`,
-          buildSgCommentButtons()
-        );
+        const next: SendGiftsWizardState = { ...wiz, giftLabel: gift.label, giftCost: gift.cost, step: 'targets' };
+        setSendGiftsWizard(next);
+        const prompt = buildSgTargetsPrompt(next);
+        editSgMsg(prompt.text, prompt.buttons);
+        return;
+      }
+
+      if (action === 'step_targets') {
+        const next: SendGiftsWizardState = { ...wiz, step: 'targets' };
+        setSendGiftsWizard(next);
+        const prompt = buildSgTargetsPrompt(next);
+        editSgMsg(prompt.text, prompt.buttons);
         return;
       }
 
       if (action === 'step_cmt') {
-        setSendGiftsWizard({ ...wiz, step: 'comment' });
-        editSgMsg(
-          `💬 **Step 3/4 — Gift Comment**\n\n**Recipients:** ${wiz.recipientsCount} user(s) · **Gift:** ${wiz.giftLabel} (${wiz.giftCost}⭐ each)\n\nWould you like to include a custom message with each delivered gift?`,
-          buildSgCommentButtons()
-        );
+        const next: SendGiftsWizardState = { ...wiz, step: 'comment' };
+        setSendGiftsWizard(next);
+        const prompt = buildSgCommentPrompt(next);
+        editSgMsg(prompt.text, prompt.buttons);
         return;
       }
 
@@ -1368,21 +1374,15 @@ export default function TelegramBotPreview() {
         if (arg === 'yes') {
           setSendGiftsWizard({ ...wiz, step: 'comment_text' });
           editSgMsg(
-            '✍️ Send your **custom gift comment** message now (it will be attached to every delivered gift):',
+            '✍️ Send your **gift comment** now (max 128 chars, attached to each gift):',
             [[{ label: 'Not Required', callbackData: 'sg:cmt:no' }], [{ label: 'Cancel', callbackData: 'sg:cancel' }]]
           );
           return;
         }
-        const next: SendGiftsWizardState = { ...wiz, comment: '', step: 'targets' };
+        const next: SendGiftsWizardState = { ...wiz, comment: '', step: 'ready' };
         setSendGiftsWizard(next);
-        editSgMsg(buildSgTargetsPrompt(next).text, buildSgTargetsPrompt(next).buttons);
-        return;
-      }
-
-      if (action === 'step_targets') {
-        const next: SendGiftsWizardState = { ...wiz, step: 'targets' };
-        setSendGiftsWizard(next);
-        editSgMsg(buildSgTargetsPrompt(next).text, buildSgTargetsPrompt(next).buttons);
+        const prompt = buildSgPaymentPrompt(next);
+        editSgMsg(prompt.text, prompt.buttons);
         return;
       }
 
@@ -1435,7 +1435,7 @@ export default function TelegramBotPreview() {
   ];
 
   const buildSgGiftButtons = (): InlineBtn[][] => {
-    const entries = Object.entries(STAR_GIFT_PRESETS).slice(0, 8);
+    const entries = Object.entries(STAR_GIFT_PRESETS);
     const rows: InlineBtn[][] = [];
     for (let i = 0; i < entries.length; i += 2) {
       rows.push(
@@ -1452,28 +1452,57 @@ export default function TelegramBotPreview() {
     return rows;
   };
 
-  const buildSgCommentButtons = (): InlineBtn[][] => [
-    [
-      { label: '💬 Comment', callbackData: 'sg:cmt:yes' },
-      { label: 'Not Required', callbackData: 'sg:cmt:no' },
-    ],
-    [
-      { label: '« Back', callbackData: 'sg:step_gift' },
-      { label: 'Cancel', callbackData: 'sg:cancel' },
-    ],
-  ];
-
   const buildSgTargetsPrompt = (wiz: SendGiftsWizardState) => ({
     text:
-      `✍️ **Step 4/4 — Recipient @usernames or IDs**\n\n` +
-      `**Gift:** ${wiz.giftLabel}\n` +
-      `**Expected Recipients:** ${wiz.recipientsCount} user(s)\n\n` +
-      `Send the **@usernames** or **user IDs** separated by spaces or newlines (e.g. \`@alice @bob 123456789\`):`,
+      `👤 **Step 4/6 — Recipients (@username or User ID)**\n\n` +
+      `• **Gift:** ${wiz.giftLabel}\n` +
+      `• **Recipients Planned:** ${wiz.recipientsCount} · **Gifts Each:** ${wiz.giftsEach}\n\n` +
+      `Send the **@usernames** or numeric **user IDs** separated by spaces or newlines (e.g. \`@alice @bob 123456789\`):`,
     buttons: [
-      [{ label: '« Back', callbackData: 'sg:step_cmt' }],
+      [{ label: '« Back', callbackData: 'sg:step_gift' }],
       [{ label: 'Cancel', callbackData: 'sg:cancel' }],
     ] as InlineBtn[][],
   });
+
+  const buildSgCommentPrompt = (wiz: SendGiftsWizardState) => ({
+    text:
+      `💬 **Step 5/6 — Gift Comment**\n\n` +
+      `• **Recipients (${wiz.targets.length}):** ${wiz.targets.slice(0, 6).join(', ')}\n` +
+      `• **Gift:** ${wiz.giftLabel} × ${wiz.giftsEach} each\n\n` +
+      `Would you like to include a comment with each gift?`,
+    buttons: [
+      [
+        { label: '💬 Add Comment', callbackData: 'sg:cmt:yes' },
+        { label: 'Not Required', callbackData: 'sg:cmt:no' },
+      ],
+      [
+        { label: '« Edit Recipients', callbackData: 'sg:step_targets' },
+        { label: 'Cancel', callbackData: 'sg:cancel' },
+      ],
+    ] as InlineBtn[][],
+  });
+
+  const buildSgPaymentPrompt = (wiz: SendGiftsWizardState) => {
+    const totalStars = wiz.targets.length * wiz.giftsEach * wiz.giftCost;
+    const cmtLine = wiz.comment ? `\`${wiz.comment}\`` : '_Not required (no comment)_';
+    return {
+      text:
+        `⭐ **Step 6/6 — Stars Required & Payment**\n\n` +
+        `• **Gift:** ${wiz.giftLabel} (${wiz.giftCost}⭐ each)\n` +
+        `• **Recipients (${wiz.targets.length}):** ${wiz.targets.join(', ')}\n` +
+        `• **Gifts Each:** ${wiz.giftsEach} (Total gifts: ${wiz.targets.length * wiz.giftsEach})\n` +
+        `• **Comment:** ${cmtLine}\n` +
+        `• **Stars Required:** **${totalStars} Telegram Stars**\n\n` +
+        `_Tap below to pay ${totalStars}⭐ via Telegram Stars and deliver your gifts automatically._`,
+      buttons: [
+        [{ label: `💳 Pay ${totalStars} ⭐ & Send Gifts`, callbackData: 'sg:dispatch' }],
+        [
+          { label: '« Edit Comment', callbackData: 'sg:step_cmt' },
+          { label: 'Cancel', callbackData: 'sg:cancel' },
+        ],
+      ] as InlineBtn[][],
+    };
+  };
 
   const buildWinnersButtons = (gid: number): InlineBtn[][] => [
     [
@@ -1556,7 +1585,8 @@ export default function TelegramBotPreview() {
   };
 
   const renderStarVaultPanel = (gid: number, overrideCfg?: DailyGiveawayConfig | null) => {
-    const grpTitle = groups.find((g) => g.groupId === gid)?.groupTitle ?? 'Group';
+    const grp = groups.find((g) => g.groupId === gid) ?? null;
+    const grpDisplay = formatGroupDisplay(grp);
     const balance = starVaults[gid] ?? 0;
     const cfg = overrideCfg !== undefined ? overrideCfg : (dailyGiveaways[gid] ?? null);
     const map = dailyCountsRef.current.get(gid);
@@ -1575,7 +1605,8 @@ export default function TelegramBotPreview() {
       : '**Status:** Inactive _(run `/startdaily` to launch a 1-day giveaway)_';
     return {
       text:
-        `⭐ **Star Vault & Daily Gifts** — **${grpTitle}**\n` +
+        `⭐ **Star Vault & Daily Gifts**\n` +
+        `**Connected:** ${grpDisplay}\n` +
         `💰 **Stored Balance:** **${balance} Stars**\n` +
         `${dailyLine}\n\n` +
         `**Today's Top Chatters:**\n${leaderLines}`,
@@ -1583,7 +1614,7 @@ export default function TelegramBotPreview() {
         [{ label: '🚀 Start 1-Day Giveaway', callbackData: `sd:begin:${gid}` }],
         [
           { label: '+100 ⭐ Deposit', callbackData: `vault:fund:${gid}:100` },
-          { label: 'Run Payout Now', callbackData: `vault:payout:${gid}` },
+          { label: '🏁 End This Giveaway', callbackData: `vault:payout:${gid}` },
         ],
         [{ label: '🔄 Switch Group', callbackData: 'gvswitch' }],
       ] as InlineBtn[][],
@@ -1608,7 +1639,7 @@ export default function TelegramBotPreview() {
     const replyChat = isBotDm ? BOT_DM_ID : gid;
     const cfg = dailyGiveaways[gid];
     if (!cfg || !cfg.enabled) {
-      botReply(replyChat, 'No daily giveaway configured. Run `/dailygiveaway <1-20> <gift_or_stars>` first.');
+      botReply(replyChat, 'No active 1-day giveaway. Run `/startdaily` first.');
       return;
     }
     const gMap = dailyCountsRef.current.get(gid);
@@ -1701,7 +1732,7 @@ export default function TelegramBotPreview() {
       return;
     }
 
-    if (cmd === '/dashboard' || cmd === '/groups') {
+    if (cmd === '/dashboard') {
       if (activeSender.id !== BOT_OWNER_ID) {
         botReply(activeChatId, 'Access denied. Only the bot owner can view the admin dashboard.', userMsgId);
         return;
@@ -1715,7 +1746,7 @@ export default function TelegramBotPreview() {
         activeChatId,
         `**@${BOT_USERNAME} Command Modules**\nSelect a category below to inspect commands:` +
           (isBotDm
-            ? '\n\n**Giveaways (DM Only, Group Owner)**\n`/pickgc` `/startdaily` `/dailygiveaway` `/starvault` `/fundstars` `/setgiftmsg` `/enddaily` `/canceldaily` `/giveaway` `/endgiveaway` `/sendgifts`'
+            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/starvault` `/startdaily` `/giveaway` `/endgiveaway`'
             : ''),
         userMsgId,
         HelpButtons()
@@ -1723,7 +1754,7 @@ export default function TelegramBotPreview() {
       return;
     }
 
-    if (cmd === '/sendgifts' || cmd === '/gift') {
+    if (cmd === '/sendgifts') {
       if (!isBotDm) {
         setMessages((prev) =>
           prev.map((m) =>
@@ -1732,7 +1763,7 @@ export default function TelegramBotPreview() {
         );
         botReply(
           activeChatId,
-          '🔒 `/sendgifts` works strictly in **my DM** to keep transactions secure and private.\nOpen our private chat below.',
+          '🔒 `/sendgifts` works in **my DM** so your payment stays private.\nTap below to continue.',
           undefined,
           [[{ label: 'Open Bot DM to Send Gifts', callbackData: 'nav:dm' }]],
           undefined,
@@ -1752,7 +1783,7 @@ export default function TelegramBotPreview() {
       });
       botReply(
         BOT_DM_ID,
-        '🎁 **Send Telegram Star Gifts** (Up to 100⭐ per gift)\n\n**Step 1/4 — Recipients Count**\nHow many recipients should receive gifts? (1 to 100)\n_Tap a quick button below or type any number from 1 to 100:_',
+        '🎁 **Send Telegram Star Gifts** (Up to 100⭐ per gift)\n\n**Step 1/6 — How Many Recipients?** (1 to 100)\n_Tap a number below or type any number from 1 to 100:_',
         userMsgId,
         buildSgRecipientsButtons()
       );
@@ -1763,10 +1794,8 @@ export default function TelegramBotPreview() {
     if (GIVEAWAY_DM_COMMANDS.has(cmd)) {
       if (!isBotDm) {
         if (activeSender.role !== 'owner') {
-          // Silently hide from non-owners in group chats
           return;
         }
-        // Delete owner's command and show an ephemeral redirect only to the owner
         setMessages((prev) =>
           prev.map((m) =>
             m.id === userMsgId ? { ...m, deleted: true, deletedReason: 'Moved to private DM' } : m
@@ -1788,7 +1817,7 @@ export default function TelegramBotPreview() {
         return;
       }
 
-      if (cmd === '/pickgc' || cmd === '/selectgc' || cmd === '/mygroups') {
+      if (cmd === '/pickgc') {
         promptDmGroupPicker(userMsgId);
         return;
       }
@@ -1801,7 +1830,7 @@ export default function TelegramBotPreview() {
         return;
       }
 
-      if (cmd === '/giveaway' || cmd === '/event') {
+      if (cmd === '/giveaway') {
         const existing = giveaways.find((e) => e.groupId === targetGroup.groupId && e.active);
         if (existing) {
           botReply(BOT_DM_ID, `A giveaway event (**${existing.prize}**) is already live in **${targetGroup.groupTitle}**. Use \`/endgiveaway\` first.`, userMsgId);
@@ -1873,24 +1902,7 @@ export default function TelegramBotPreview() {
         return;
       }
 
-      if (cmd === '/fundstars') {
-        const amt = restParts[0] && /^\d+$/.test(restParts[0]) ? Number(restParts[0]) : 100;
-        if (!Number.isInteger(amt) || amt < 1) {
-          botReply(BOT_DM_ID, 'Usage: `/fundstars <amount>` (minimum 1 Star)', userMsgId);
-          return;
-        }
-        botReply(
-          BOT_DM_ID,
-          `⭐ **Telegram Stars Invoice (XTR)**\n` +
-            `Deposit **${amt} Stars** into **@${BOT_USERNAME}** vault for **${targetGroup.groupTitle}**.\n` +
-            `Only the group owner can spend stored Stars on daily gifts.`,
-          userMsgId,
-          [[{ label: `Pay ${amt} ⭐`, callbackData: `starspay:${targetGroup.groupId}:${amt}` }]]
-        );
-        return;
-      }
-
-      if (cmd === '/starvault' || cmd === '/balance') {
+      if (cmd === '/starvault') {
         const panel = renderStarVaultPanel(targetGroup.groupId);
         botReply(BOT_DM_ID, panel.text, userMsgId, panel.buttons);
         return;
@@ -1910,109 +1922,10 @@ export default function TelegramBotPreview() {
         setDailyWizard(init);
         botReply(
           BOT_DM_ID,
-          `🎁 **Step 1/4 — Winners** (${targetGroup.groupTitle})\nHow many **top chatters** should win today's 1-day giveaway?\n_Tap a button below or type any number from 1 to 20._`,
+          `🎁 **Step 1/4 — Winners** (${formatGroupDisplay(targetGroup)})\nHow many **top chatters** should win today's 1-day giveaway?\n_Tap a button below or type any number from 1 to 20._`,
           userMsgId,
           buildWinnersButtons(targetGroup.groupId)
         );
-        return;
-      }
-
-      if (cmd === '/dailygiveaway') {
-        const rawTop = restParts[0];
-        const topN = rawTop && /^\d+$/.test(rawTop) ? Number(rawTop) : NaN;
-        if (!Number.isInteger(topN) || topN < 1 || topN > 20) {
-          setSendGiftsWizard(null);
-          const init: DailyWizardState = {
-            groupId: targetGroup.groupId,
-            groupTitle: targetGroup.groupTitle,
-            step: 'winners',
-            topN: 5,
-            giftLabel: '🧸 Teddy (15⭐)',
-            giftCost: 15,
-            comment: '',
-          };
-          setDailyWizard(init);
-          botReply(
-            BOT_DM_ID,
-            `🎁 **Step 1/4 — Winners** (${targetGroup.groupTitle})\nHow many **top chatters** should win today's 1-day giveaway?\n_Tap a button below or type any number from 1 to 20._`,
-            userMsgId,
-            buildWinnersButtons(targetGroup.groupId)
-          );
-          return;
-        }
-        const gift = resolveGiftSpec(restParts[1] ?? 'teddy');
-        if (gift.error) {
-          botReply(BOT_DM_ID, gift.error, userMsgId);
-          return;
-        }
-        const rawComment = restParts.slice(2).join(' ').trim();
-        const comment = ['none', 'no', '-'].includes(rawComment.toLowerCase()) ? '' : rawComment;
-        const required = topN * gift.cost;
-        const bal = starVaults[targetGroup.groupId] ?? 0;
-        if (bal < required) {
-          const next: DailyWizardState = {
-            groupId: targetGroup.groupId,
-            groupTitle: targetGroup.groupTitle,
-            step: 'deposit',
-            topN,
-            giftLabel: gift.label,
-            giftCost: gift.cost,
-            comment,
-          };
-          setDailyWizard(next);
-          const dep = buildDepositStep(next, bal);
-          botReply(BOT_DM_ID, dep.text, userMsgId, dep.buttons);
-          return;
-        }
-        const todayKey = new Date().toISOString().slice(0, 10);
-        const cfg: DailyGiveawayConfig = {
-          groupId: targetGroup.groupId,
-          enabled: true,
-          topN,
-          giftLabel: gift.label,
-          giftCostStars: gift.cost,
-          comment,
-          configuredBy: activeSender.id,
-          lastPayoutDay: `r:${todayKey}`,
-        };
-        setDailyGiveaways((prev) => ({ ...prev, [targetGroup.groupId]: cfg }));
-        emitLog(targetGroup.groupId, 'daily_giveaway_set', targetGroup.groupId, targetGroup.groupUsername, activeSender.id, `@${activeSender.username}`, `1-day GW: Top ${topN} · ${gift.label} · ${comment ? `"${comment}"` : 'no comment'}`);
-        const panel = renderStarVaultPanel(targetGroup.groupId, cfg);
-        botReply(BOT_DM_ID, `🚀 **1-Day Giveaway Active!** _(stops automatically after payout)_\n\n${panel.text}`, userMsgId, panel.buttons);
-        return;
-      }
-
-      if (cmd === '/setgiftmsg') {
-        const existingCfg = dailyGiveaways[targetGroup.groupId];
-        if (!existingCfg) {
-          botReply(BOT_DM_ID, `Configure a daily giveaway for **${targetGroup.groupTitle}** first with \`/dailygiveaway <1-20> <gift>\`.`, userMsgId);
-          return;
-        }
-        const rawComment = argText.trim();
-        const nextComment = !rawComment || ['none', 'no', '-'].includes(rawComment.toLowerCase()) ? '' : rawComment;
-        const updated: DailyGiveawayConfig = { ...existingCfg, comment: nextComment };
-        setDailyGiveaways((prev) => ({ ...prev, [targetGroup.groupId]: updated }));
-        botReply(
-          BOT_DM_ID,
-          nextComment
-            ? `Gift message for **${targetGroup.groupTitle}** set to: \`${nextComment}\``
-            : `Gift message cleared for **${targetGroup.groupTitle}** (gifts will be sent with no comment).`,
-          userMsgId
-        );
-        return;
-      }
-
-      if (cmd === '/enddaily') {
-        runDailyPayout(targetGroup.groupId);
-        return;
-      }
-
-      if (cmd === '/canceldaily') {
-        const existingCfg = dailyGiveaways[targetGroup.groupId];
-        if (existingCfg) {
-          setDailyGiveaways((prev) => ({ ...prev, [targetGroup.groupId]: { ...existingCfg, enabled: false } }));
-        }
-        botReply(BOT_DM_ID, `Daily top-chatter giveaway disabled for **${targetGroup.groupTitle}**.`, userMsgId);
         return;
       }
     }
@@ -2560,7 +2473,7 @@ export default function TelegramBotPreview() {
         setSendGiftsWizard({ ...sendGiftsWizard, recipientsCount: n, step: 'count' });
         botReply(
           BOT_DM_ID,
-          `🎁 **Send Telegram Star Gifts**\n\n**Step 2/4 — Gifts per Recipient**\nRecipients: **${n}**\nHow many gifts should each recipient get? (Tap or type 1–20)`,
+          `🎁 **Step 2/6 — Gifts per Recipient**\n\n• **Recipients:** ${n}\nHow many gifts should each recipient get? (Tap or type 1–20)`,
           msgId,
           buildSgCountButtons()
         );
@@ -2575,7 +2488,7 @@ export default function TelegramBotPreview() {
         setSendGiftsWizard({ ...sendGiftsWizard, giftsEach: cnt, step: 'gift' });
         botReply(
           BOT_DM_ID,
-          `🎁 **Send Telegram Star Gifts**\n\n**Step 3/4 — Select Gift**\nRecipients: **${sendGiftsWizard.recipientsCount}** · Gifts each: **${cnt}**\n\nChoose a Star gift (up to 100⭐) or type a custom Star amount (1–100):`,
+          `🎁 **Step 3/6 — Choose Star Gift**\n\n• **Recipients:** ${sendGiftsWizard.recipientsCount} · **Gifts Each:** ${cnt}\n\nSelect a gift below (up to **100⭐**) or type a custom Star amount (1–100):`,
           msgId,
           buildSgGiftButtons()
         );
@@ -2587,18 +2500,12 @@ export default function TelegramBotPreview() {
           botReply(BOT_DM_ID, gift.error, msgId);
           return;
         }
-        setSendGiftsWizard({ ...sendGiftsWizard, giftLabel: gift.label, giftCost: gift.cost, step: 'comment' });
-        botReply(
-          BOT_DM_ID,
-          `💬 **Step 3/4 — Gift Comment**\n\n**Recipients:** ${sendGiftsWizard.recipientsCount} user(s) · **Gift:** ${gift.label} (${gift.cost}⭐ each)\n\nWould you like to include a custom message with each delivered gift?`,
-          msgId,
-          buildSgCommentButtons()
-        );
-        return;
-      }
-      if (sendGiftsWizard.step === 'comment_text') {
-        const comment = ['none', 'no', '-'].includes(trimmed.toLowerCase()) ? '' : trimmed;
-        const next: SendGiftsWizardState = { ...sendGiftsWizard, comment, step: 'targets' };
+        const next: SendGiftsWizardState = {
+          ...sendGiftsWizard,
+          giftLabel: gift.label,
+          giftCost: gift.cost,
+          step: 'targets',
+        };
         setSendGiftsWizard(next);
         const prompt = buildSgTargetsPrompt(next);
         botReply(BOT_DM_ID, prompt.text, msgId, prompt.buttons);
@@ -2616,32 +2523,23 @@ export default function TelegramBotPreview() {
           );
           return;
         }
-        const totalStars = valid.length * sendGiftsWizard.giftsEach * sendGiftsWizard.giftCost;
-        setSendGiftsWizard({
+        const next: SendGiftsWizardState = {
           ...sendGiftsWizard,
           targets: valid,
           recipientsCount: valid.length,
-          step: 'ready',
-        });
-        const cmtLine = sendGiftsWizard.comment ? `• **Comment:** \`${sendGiftsWizard.comment}\`\n` : '';
-        botReply(
-          BOT_DM_ID,
-          `⭐ **Confirm Gift Order — Send Gifts**\n\n` +
-            `• **Gift:** ${sendGiftsWizard.giftLabel} (${sendGiftsWizard.giftCost}⭐ each)\n` +
-            `• **Recipients (${valid.length}):** ${valid.join(', ')}\n` +
-            `• **Gifts Each:** ${sendGiftsWizard.giftsEach}\n` +
-            `${cmtLine}` +
-            `• **Total Required:** **${totalStars} Telegram Stars**\n\n` +
-            `_Tap below to generate the Stars invoice and dispatch the gifts after payment._`,
-          msgId,
-          [
-            [{ label: `💳 Pay ${totalStars} ⭐ & Send Gifts`, callbackData: 'sg:dispatch' }],
-            [
-              { label: '« Edit Recipients', callbackData: 'sg:step_targets' },
-              { label: 'Cancel', callbackData: 'sg:cancel' },
-            ],
-          ]
-        );
+          step: 'comment',
+        };
+        setSendGiftsWizard(next);
+        const prompt = buildSgCommentPrompt(next);
+        botReply(BOT_DM_ID, prompt.text, msgId, prompt.buttons);
+        return;
+      }
+      if (sendGiftsWizard.step === 'comment_text') {
+        const comment = ['none', 'no', '-'].includes(trimmed.toLowerCase()) ? '' : trimmed.slice(0, 128);
+        const next: SendGiftsWizardState = { ...sendGiftsWizard, comment, step: 'ready' };
+        setSendGiftsWizard(next);
+        const prompt = buildSgPaymentPrompt(next);
+        botReply(BOT_DM_ID, prompt.text, msgId, prompt.buttons);
         return;
       }
     }
@@ -2879,7 +2777,6 @@ export default function TelegramBotPreview() {
       | 'raid'
       | 'summary'
       | 'giveaway'
-      | 'fundstars'
       | 'starvault'
   ) => {
     setShowMoreMenu(false);
@@ -2889,7 +2786,6 @@ export default function TelegramBotPreview() {
     if (kind === 'word') sendMessage('Claim FREE CRYPTO airdrop right now', SIM_USERS[4].id);
     if (kind === 'summary') sendMessage('/summary', activeSender.id);
     if (kind === 'giveaway') sendMessage('/giveaway 2m 300 stars', BOT_OWNER_ID);
-    if (kind === 'fundstars') sendMessage('/fundstars 100', BOT_OWNER_ID);
     if (kind === 'starvault') sendMessage('/starvault', BOT_OWNER_ID);
     if (kind === 'flood') {
       for (let i = 1; i <= activeGroup.antiFloodLimit + 1; i++) {
@@ -3083,12 +2979,6 @@ export default function TelegramBotPreview() {
                     className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
                   >
                     Start giveaway event (2m · 300 stars)
-                  </button>
-                  <button
-                    onClick={() => triggerEvent('fundstars')}
-                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
-                  >
-                    Fund Star Vault (+100 ⭐)
                   </button>
                   <button
                     onClick={() => triggerEvent('starvault')}

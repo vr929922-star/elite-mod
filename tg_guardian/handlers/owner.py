@@ -47,7 +47,7 @@ def _render_dashboard(rows) -> tuple[str, None]:
     return "\n".join(lines), None
 
 
-@router.message(Command("dashboard", "groups"))
+@router.message(Command("dashboard"))
 async def cmd_owner_dashboard(message: Message, session: AsyncSession) -> None:
     if not message.from_user or not _is_bot_owner(message.from_user.id):
         await message.reply("Access denied. Bot owner only.")

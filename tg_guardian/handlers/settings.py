@@ -53,7 +53,10 @@ async def cmd_settings(message: Message, session: AsyncSession, is_admin: bool) 
         return
     repo = GuardianRepository(session)
     cfg = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     await _reply_auto_delete(
         message,
@@ -78,6 +81,7 @@ async def cb_toggle_setting(
         callback.message.chat.id,
         callback.message.chat.title or "Group",
         callback.message.chat.username,
+        sync_username=True,
     )
     next_val = not bool(getattr(cfg, field))
     cfg = await repo.update_setting(
@@ -101,7 +105,10 @@ async def _toggle_module(
         return
     repo = GuardianRepository(session)
     cfg = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     cmd_name = label.lower().replace("-", "")
     parts = (message.text or "").split()
@@ -145,7 +152,10 @@ async def cmd_setflood(message: Message, session: AsyncSession, is_admin: bool) 
         return
     repo = GuardianRepository(session)
     cfg = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     parts = (message.text or "").split()
     if len(parts) < 2:
@@ -214,7 +224,10 @@ async def cmd_setwarns(
         return
     repo = GuardianRepository(session)
     await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     await repo.update_setting(message.chat.id, message.from_user.id, "warn_limit", limit)
     await repo.update_setting(
@@ -236,7 +249,10 @@ async def cmd_lock(message: Message, session: AsyncSession, is_admin: bool) -> N
         return
     repo = GuardianRepository(session)
     await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     await repo.update_setting(message.chat.id, message.from_user.id, "chat_locked", True)
     await _reply_auto_delete(
@@ -254,7 +270,10 @@ async def cmd_unlock(message: Message, session: AsyncSession, is_admin: bool) ->
         return
     repo = GuardianRepository(session)
     cfg = await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     await repo.update_setting(message.chat.id, message.from_user.id, "chat_locked", False)
     if cfg.lockdown_until is not None:
@@ -269,7 +288,10 @@ async def cmd_filters(message: Message, session: AsyncSession, is_admin: bool) -
         return
     repo = GuardianRepository(session)
     await repo.get_or_create_group_settings(
-        message.chat.id, message.chat.title or "Group", message.chat.username
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
     )
     parts = (message.text or "").split(maxsplit=3)
     if len(parts) == 1 or parts[1].lower() == "list":
