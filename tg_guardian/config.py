@@ -55,15 +55,22 @@ class Settings(BaseSettings):
             return [int(item.strip()) for item in cleaned.split(",") if item.strip()]
         return value
 
-    @field_validator("database_url")
+    @field_validator("database_url", mode="before")
     @classmethod
     def ensure_async_driver(cls, value: str) -> str:
+        raw = str(value).strip()
+        if raw.startswith("postgres://"):
+            raw = "postgresql+asyncpg://" + raw[len("postgres://") :]
+        elif raw.startswith("postgresql://"):
+            raw = "postgresql+asyncpg://" + raw[len("postgresql://") :]
+        elif raw.startswith("sqlite:///") and not raw.startswith("sqlite+aiosqlite:///"):
+            raw = "sqlite+aiosqlite:///" + raw[len("sqlite:///") :]
         allowed = ("postgresql+asyncpg://", "sqlite+aiosqlite://")
-        if not value.startswith(allowed):
+        if not raw.startswith(allowed):
             raise ValueError(
                 "DATABASE_URL must start with postgresql+asyncpg:// or sqlite+aiosqlite://"
             )
-        return value
+        return raw
 
 
 @lru_cache(maxsize=1)

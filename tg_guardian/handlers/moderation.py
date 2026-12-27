@@ -966,7 +966,6 @@ async def inspect_group_message(
         return
 
     text = message.text or message.caption or ""
-    username = message.from_user.username or message.from_user.first_name
 
     repo = GuardianRepository(session)
     if not message.from_user.is_bot:
@@ -1104,5 +1103,9 @@ async def inspect_group_message(
             message.chat.id, message.from_user.id, message.from_user.first_name, text
         )
         await giveaway_service.handle_message_event(
-            message.bot, message.chat.id, message.from_user.id, username, message.from_user.first_name
+            message.bot,
+            message.chat.id,
+            message.from_user.id,
+            message.from_user.username,
+            message.from_user.first_name,
         )

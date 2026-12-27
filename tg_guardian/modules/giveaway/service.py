@@ -41,10 +41,17 @@ class GiveawayEvent:
     # Mode "still" fields:
     leader_id: int | None = None
     leader_username: str | None = None
+    leader_first_name: str | None = None
 
     # Mode "race" fields:
     race_counts: dict[int, dict[str, object]] | None = None
     last_banner_update: float = 0.0
+
+
+def _format_leader(username: str | None, first_name: str | None) -> str:
+    if username:
+        return f"@{html.escape(username)}"
+    return html.escape(first_name or "Member")
 
 
 def render_banner(ev: GiveawayEvent, now: float | None = None) -> str:
@@ -84,9 +91,10 @@ def render_banner(ev: GiveawayEvent, now: float | None = None) -> str:
         )
 
     # Mode "still" (Staying Still / Hold the Lead)
-    if ev.leader_username:
+    if ev.leader_id is not None:
+        leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
         leader_line = (
-            f"👑 <b>Current Leader:</b> @{html.escape(ev.leader_username)} · "
+            f"👑 <b>Current Leader:</b> {leader_label} · "
             f"<b>{format_short(remaining)}</b> left"
         )
     else:
@@ -203,10 +211,13 @@ class GiveawayService:
         if ev.leader_id == user_id:
             return
 
-        prev_leader = ev.leader_username
+        prev_had_leader = ev.leader_id is not None
+        prev_leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
         ev.leader_id = user_id
-        ev.leader_username = username or first_name or f"User{user_id}"
+        ev.leader_username = username
+        ev.leader_first_name = first_name or f"User{user_id}"
         ev.ends_at = time.time() + ev.duration_sec
+        cur_leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
 
         if ev.banner_message_id:
             try:
@@ -219,15 +230,15 @@ class GiveawayService:
             except TelegramAPIError:
                 pass
 
-        if prev_leader:
+        if prev_had_leader:
             alert = (
-                f"⏱ @{html.escape(prev_leader)} <b>lost the lead!</b>\n\n"
-                f"@{html.escape(ev.leader_username)} has taken the top spot!\n\n"
+                f"⏱ {prev_leader_label} <b>lost the lead!</b>\n\n"
+                f"{cur_leader_label} has taken the top spot!\n\n"
                 f"🏴 Event ends in: <b>{format_long(ev.duration_sec)}</b>"
             )
         else:
             alert = (
-                f"⏱ @{html.escape(ev.leader_username)} <b>took the first lead!</b>\n\n"
+                f"⏱ {cur_leader_label} <b>took the first lead!</b>\n\n"
                 f"🏴 Event ends in: <b>{format_long(ev.duration_sec)}</b>"
             )
         try:
@@ -294,16 +305,17 @@ class GiveawayService:
                         f"<b>{html.escape(ev.prize)}</b>."
                     )
             else:
-                if ev.leader_username:
+                if ev.leader_id is not None:
+                    winner_label = _format_leader(ev.leader_username, ev.leader_first_name)
                     banner_done = (
                         "🏁 <b>Staying Still ENDED!</b>\n"
                         "──────────────────\n"
                         f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
-                        f"🏆 <b>Winner:</b> @{html.escape(ev.leader_username)}"
+                        f"🏆 <b>Winner:</b> {winner_label}"
                     )
                     announce = (
                         "🏆 <b>Staying Still Ended!</b>\n\n"
-                        f"@{html.escape(ev.leader_username)} held the lead for "
+                        f"{winner_label} held the lead for "
                         f"<b>{format_short(ev.duration_sec)}</b> without interruption and won "
                         f"<b>{html.escape(ev.prize)}</b>!"
                     )

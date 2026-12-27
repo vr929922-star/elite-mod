@@ -904,11 +904,15 @@ logger = logging.getLogger("elitemoderationbot.giveaway")
 
 def format_short(total_sec: float) -> str:
     s = max(0, int(total_sec))
+    if s >= 3600:
+        return f"{s // 3600}h {(s % 3600) // 60}m"
     return f"{s // 60}m {s % 60}s"
 
 
 def format_long(total_sec: float) -> str:
     s = max(0, int(total_sec))
+    if s >= 3600:
+        return f"{s // 3600} hr {(s % 3600) // 60} min"
     return f"{s // 60} min {s % 60} sec"
 
 
@@ -928,10 +932,17 @@ class GiveawayEvent:
     # Mode "still" fields:
     leader_id: int | None = None
     leader_username: str | None = None
+    leader_first_name: str | None = None
 
     # Mode "race" fields:
     race_counts: dict[int, dict[str, object]] | None = None
     last_banner_update: float = 0.0
+
+
+def _format_leader(username: str | None, first_name: str | None) -> str:
+    if username:
+        return f"@{html.escape(username)}"
+    return html.escape(first_name or "Member")
 
 
 def render_banner(ev: GiveawayEvent, now: float | None = None) -> str:
@@ -971,9 +982,10 @@ def render_banner(ev: GiveawayEvent, now: float | None = None) -> str:
         )
 
     # Mode "still" (Staying Still / Hold the Lead)
-    if ev.leader_username:
+    if ev.leader_id is not None:
+        leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
         leader_line = (
-            f"👑 <b>Current Leader:</b> @{html.escape(ev.leader_username)} · "
+            f"👑 <b>Current Leader:</b> {leader_label} · "
             f"<b>{format_short(remaining)}</b> left"
         )
     else:
@@ -1070,6 +1082,7 @@ class GiveawayService:
 
             now = time.time()
             total_msgs = sum(int(r.get("count", 0)) for r in ev.race_counts.values())
+            # Rate-limit banner edits to avoid Telegram rate limits
             if ev.banner_message_id and (
                 now - ev.last_banner_update >= 10 or total_msgs % 5 == 0
             ):
@@ -1089,10 +1102,13 @@ class GiveawayService:
         if ev.leader_id == user_id:
             return
 
-        prev_leader = ev.leader_username
+        prev_had_leader = ev.leader_id is not None
+        prev_leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
         ev.leader_id = user_id
-        ev.leader_username = username or first_name or f"User{user_id}"
+        ev.leader_username = username
+        ev.leader_first_name = first_name or f"User{user_id}"
         ev.ends_at = time.time() + ev.duration_sec
+        cur_leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
 
         if ev.banner_message_id:
             try:
@@ -1105,15 +1121,15 @@ class GiveawayService:
             except TelegramAPIError:
                 pass
 
-        if prev_leader:
+        if prev_had_leader:
             alert = (
-                f"⏱ @{html.escape(prev_leader)} <b>lost the lead!</b>\\n\\n"
-                f"@{html.escape(ev.leader_username)} has taken the top spot!\\n\\n"
+                f"⏱ {prev_leader_label} <b>lost the lead!</b>\\n\\n"
+                f"{cur_leader_label} has taken the top spot!\\n\\n"
                 f"🏴 Event ends in: <b>{format_long(ev.duration_sec)}</b>"
             )
         else:
             alert = (
-                f"⏱ @{html.escape(ev.leader_username)} <b>took the first lead!</b>\\n\\n"
+                f"⏱ {cur_leader_label} <b>took the first lead!</b>\\n\\n"
                 f"🏴 Event ends in: <b>{format_long(ev.duration_sec)}</b>"
             )
         try:
@@ -1180,16 +1196,17 @@ class GiveawayService:
                         f"<b>{html.escape(ev.prize)}</b>."
                     )
             else:
-                if ev.leader_username:
+                if ev.leader_id is not None:
+                    winner_label = _format_leader(ev.leader_username, ev.leader_first_name)
                     banner_done = (
                         "🏁 <b>Staying Still ENDED!</b>\\n"
                         "──────────────────\\n"
                         f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\\n"
-                        f"🏆 <b>Winner:</b> @{html.escape(ev.leader_username)}"
+                        f"🏆 <b>Winner:</b> {winner_label}"
                     )
                     announce = (
                         "🏆 <b>Staying Still Ended!</b>\\n\\n"
-                        f"@{html.escape(ev.leader_username)} held the lead for "
+                        f"{winner_label} held the lead for "
                         f"<b>{format_short(ev.duration_sec)}</b> without interruption and won "
                         f"<b>{html.escape(ev.prize)}</b>!"
                     )
@@ -1318,7 +1335,15 @@ async def deliver_daily_payout(
 ) -> str:
     repo = GuardianRepository(session)
     limit = max(1, min(int(cfg.daily_top_n), MAX_DAILY_WINNERS))
-    ranked = await repo.get_top_chatters(cfg.group_id, day_key, limit=limit)
+    raw_ranked = await repo.get_top_chatters(cfg.group_id, day_key, limit=limit * 2)
+    from utils.permissions import is_user_admin
+    ranked = []
+    for entry in raw_ranked:
+        if await is_user_admin(bot, cfg.group_id, entry.user_id):
+            continue
+        ranked.append(entry)
+        if len(ranked) >= limit:
+            break
 
     # Always stop after this 1-day run until the owner starts another via /startdaily
     cfg.daily_giveaway_enabled = False

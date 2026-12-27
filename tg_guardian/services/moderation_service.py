@@ -26,6 +26,7 @@ class PunishmentExecutor:
         action: str,
         duration_sec: int | None = None,
         bypass_lock: bool = False,
+        _retries: int = 0,
     ) -> bool:
         if action in {"warn", "delete"}:
             return True
@@ -77,9 +78,12 @@ class PunishmentExecutor:
             return True
         except TelegramRetryAfter as exc:
             await _release_lock()
+            if _retries >= 2:
+                logger.warning("RetryAfter cap reached for %s on %s in %s", action, user_id, chat_id)
+                return False
             await asyncio.sleep(exc.retry_after)
             return await self.apply(
-                chat_id, user_id, action, duration_sec, bypass_lock=bypass_lock
+                chat_id, user_id, action, duration_sec, bypass_lock=bypass_lock, _retries=_retries + 1
             )
         except TelegramAPIError as exc:
             await _release_lock()

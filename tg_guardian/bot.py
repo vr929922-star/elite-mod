@@ -88,6 +88,7 @@ PRIVATE_COMMANDS = [
     BotCommand(command="canceldaily", description="Cancel active 1-day giveaway"),
     BotCommand(command="giveaway", description="Start live hold-the-lead event"),
     BotCommand(command="endgiveaway", description="Stop active giveaway event"),
+    BotCommand(command="sendgifts", description="Send Telegram Star gifts to users"),
     BotCommand(command="dashboard", description="Bot owner connected groups dashboard"),
     BotCommand(command="groups", description="List all connected groups"),
     BotCommand(command="id", description="Get your Telegram user ID"),
@@ -194,6 +195,7 @@ async def main() -> None:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             ]
+            migrated_tables: list[tuple[str, list[str]]] = []
             for name in tables:
                 if name in legacy_tables:
                     cols = sync_conn.exec_driver_sql(
@@ -206,7 +208,57 @@ async def main() -> None:
                         ).scalar()
                         if count == 0:
                             sync_conn.exec_driver_sql(f'DROP TABLE "{name}"')
+                        else:
+                            sync_conn.exec_driver_sql(
+                                f'DROP TABLE IF EXISTS "{name}__old"'
+                            )
+                            sync_conn.exec_driver_sql(
+                                f'ALTER TABLE "{name}" RENAME TO "{name}__old"'
+                            )
+                            migrated_tables.append((name, [str(c[1]) for c in cols]))
+
             Base.metadata.create_all(sync_conn)
+
+            for name, old_cols in migrated_tables:
+                new_cols = [
+                    str(c[1])
+                    for c in sync_conn.exec_driver_sql(
+                        f'PRAGMA table_info("{name}")'
+                    ).fetchall()
+                ]
+                copy_cols = [c for c in new_cols if c != "id" and c in old_cols]
+                if copy_cols:
+                    col_list = ", ".join(f'"{c}"' for c in copy_cols)
+                    sync_conn.exec_driver_sql(
+                        f'INSERT INTO "{name}" ({col_list}) SELECT {col_list} FROM "{name}__old"'
+                    )
+                sync_conn.exec_driver_sql(f'DROP TABLE "{name}__old"')
+
+            existing_gs_cols = {
+                str(c[1])
+                for c in sync_conn.exec_driver_sql(
+                    'PRAGMA table_info("group_settings")'
+                ).fetchall()
+            }
+            gs_migrations = {
+                "chat_locked": "BOOLEAN NOT NULL DEFAULT 0",
+                "english_only_enabled": "BOOLEAN NOT NULL DEFAULT 0",
+                "summary_cooldown_sec": "INTEGER NOT NULL DEFAULT 60",
+                "star_balance": "INTEGER NOT NULL DEFAULT 0",
+                "daily_giveaway_enabled": "BOOLEAN NOT NULL DEFAULT 0",
+                "daily_top_n": "INTEGER NOT NULL DEFAULT 5",
+                "daily_gift_label": "VARCHAR(64) NOT NULL DEFAULT 'Teddy Bear (15⭐)'",
+                "daily_gift_id": "VARCHAR(64)",
+                "daily_gift_cost": "INTEGER NOT NULL DEFAULT 15",
+                "daily_gift_comment": "VARCHAR(256) NOT NULL DEFAULT ''",
+                "daily_last_payout_day": "VARCHAR(16)",
+            }
+            for col_name, col_ddl in gs_migrations.items():
+                if col_name not in existing_gs_cols:
+                    sync_conn.exec_driver_sql(
+                        f'ALTER TABLE group_settings ADD COLUMN "{col_name}" {col_ddl}'
+                    )
+
             # Reset old aggressive all-ON defaults on unconfigured groups that have zero admin logs
             sync_conn.exec_driver_sql(
                 """

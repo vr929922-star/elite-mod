@@ -172,6 +172,16 @@ interface DailyWizardState {
   comment: string;
 }
 
+interface SendGiftsWizardState {
+  step: 'recipients' | 'count' | 'gift' | 'comment' | 'comment_text' | 'targets' | 'ready';
+  recipientsCount: number;
+  giftsEach: number;
+  giftLabel: string;
+  giftCost: number;
+  comment: string;
+  targets: string[];
+}
+
 function formatClock(ts: number): string {
   const d = new Date(ts);
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
@@ -312,6 +322,7 @@ export default function TelegramBotPreview() {
   const [dailyGiveaways, setDailyGiveaways] = useState<Record<number, DailyGiveawayConfig | null>>({});
   const [selectedGiveawayGroupId, setSelectedGiveawayGroupId] = useState<number | null>(null);
   const [dailyWizard, setDailyWizard] = useState<DailyWizardState | null>(null);
+  const [sendGiftsWizard, setSendGiftsWizard] = useState<SendGiftsWizardState | null>(null);
 
   const dailyCountsRef = useRef<Map<number, Map<number, { username: string; firstName: string; count: number }>>>(
     new Map([
@@ -1123,6 +1134,7 @@ export default function TelegramBotPreview() {
         setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, text, inlineButtons: buttons } : m)));
 
       if (action === 'begin') {
+        setSendGiftsWizard(null);
         const next: DailyWizardState = { ...wiz, step: 'winners' };
         setDailyWizard(next);
         editMsg(
@@ -1264,8 +1276,204 @@ export default function TelegramBotPreview() {
       if (action === 'payout') {
         runDailyPayout(gid);
       }
+      return;
+    }
+
+    if (callbackData.startsWith('sg:')) {
+      if (!isBotDm) return;
+      const parts = callbackData.split(':');
+      const action = parts[1];
+      const arg = parts[2];
+      const editSgMsg = (text: string, buttons?: InlineBtn[][]) =>
+        setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, text, inlineButtons: buttons } : m)));
+
+      if (action === 'cancel') {
+        setSendGiftsWizard(null);
+        editSgMsg('Gift sending cancelled.');
+        return;
+      }
+
+      const wiz: SendGiftsWizardState = sendGiftsWizard ?? {
+        step: 'recipients',
+        recipientsCount: 1,
+        giftsEach: 1,
+        giftLabel: '🧸 Teddy (15⭐)',
+        giftCost: 15,
+        comment: '',
+        targets: [],
+      };
+
+      if (action === 'step_rec') {
+        setSendGiftsWizard({ ...wiz, step: 'recipients' });
+        editSgMsg(
+          '🎁 **Send Telegram Star Gifts**\n\n**Step 1/4 — Recipients Count**\nHow many recipients should receive gifts? (1 to 100)\n_Tap a quick button below or type any number from 1 to 100:_',
+          buildSgRecipientsButtons()
+        );
+        return;
+      }
+
+      if (action === 'rec') {
+        const count = Math.max(1, Math.min(100, Number(arg || 1)));
+        setSendGiftsWizard({ ...wiz, recipientsCount: count, step: 'count' });
+        editSgMsg(
+          `🎁 **Send Telegram Star Gifts**\n\n**Step 2/4 — Gifts per Recipient**\nRecipients: **${count}**\nHow many gifts should each recipient get? (Tap or type 1–20)`,
+          buildSgCountButtons()
+        );
+        return;
+      }
+
+      if (action === 'step_cnt') {
+        setSendGiftsWizard({ ...wiz, step: 'count' });
+        editSgMsg(
+          `🎁 **Send Telegram Star Gifts**\n\n**Step 2/4 — Gifts per Recipient**\nRecipients: **${wiz.recipientsCount}**\nHow many gifts should each recipient get? (Tap or type 1–20)`,
+          buildSgCountButtons()
+        );
+        return;
+      }
+
+      if (action === 'cnt' || action === 'step_gift') {
+        const cnt = action === 'cnt' ? Math.max(1, Math.min(20, Number(arg || 1))) : wiz.giftsEach;
+        setSendGiftsWizard({ ...wiz, giftsEach: cnt, step: 'gift' });
+        editSgMsg(
+          `🎁 **Send Telegram Star Gifts**\n\n**Step 3/4 — Select Gift**\nRecipients: **${wiz.recipientsCount}** · Gifts each: **${cnt}**\n\nChoose a Star gift (up to 100⭐) or type a custom Star amount (1–100):`,
+          buildSgGiftButtons()
+        );
+        return;
+      }
+
+      if (action === 'gift') {
+        const gift = resolveGiftSpec(arg ?? 'teddy');
+        if (gift.error) {
+          botReply(BOT_DM_ID, gift.error);
+          return;
+        }
+        setSendGiftsWizard({ ...wiz, giftLabel: gift.label, giftCost: gift.cost, step: 'comment' });
+        editSgMsg(
+          `💬 **Step 3/4 — Gift Comment**\n\n**Recipients:** ${wiz.recipientsCount} user(s) · **Gift:** ${gift.label} (${gift.cost}⭐ each)\n\nWould you like to include a custom message with each delivered gift?`,
+          buildSgCommentButtons()
+        );
+        return;
+      }
+
+      if (action === 'step_cmt') {
+        setSendGiftsWizard({ ...wiz, step: 'comment' });
+        editSgMsg(
+          `💬 **Step 3/4 — Gift Comment**\n\n**Recipients:** ${wiz.recipientsCount} user(s) · **Gift:** ${wiz.giftLabel} (${wiz.giftCost}⭐ each)\n\nWould you like to include a custom message with each delivered gift?`,
+          buildSgCommentButtons()
+        );
+        return;
+      }
+
+      if (action === 'cmt') {
+        if (arg === 'yes') {
+          setSendGiftsWizard({ ...wiz, step: 'comment_text' });
+          editSgMsg(
+            '✍️ Send your **custom gift comment** message now (it will be attached to every delivered gift):',
+            [[{ label: 'Not Required', callbackData: 'sg:cmt:no' }], [{ label: 'Cancel', callbackData: 'sg:cancel' }]]
+          );
+          return;
+        }
+        const next: SendGiftsWizardState = { ...wiz, comment: '', step: 'targets' };
+        setSendGiftsWizard(next);
+        editSgMsg(buildSgTargetsPrompt(next).text, buildSgTargetsPrompt(next).buttons);
+        return;
+      }
+
+      if (action === 'step_targets') {
+        const next: SendGiftsWizardState = { ...wiz, step: 'targets' };
+        setSendGiftsWizard(next);
+        editSgMsg(buildSgTargetsPrompt(next).text, buildSgTargetsPrompt(next).buttons);
+        return;
+      }
+
+      if (action === 'dispatch') {
+        if (wiz.targets.length === 0) {
+          botReply(BOT_DM_ID, 'Please enter recipient `@usernames` or user IDs first.');
+          return;
+        }
+        const totalDelivered = wiz.targets.length * wiz.giftsEach;
+        const totalStars = totalDelivered * wiz.giftCost;
+        setSendGiftsWizard(null);
+        editSgMsg(
+          `🎉 **Star Gift Delivery Complete** (${totalStars}⭐)\n\n` +
+            `**Gift:** ${wiz.giftLabel} · **Delivered:** ${totalDelivered}/${totalDelivered}\n` +
+            `**Delivered to:**\n` +
+            wiz.targets.map((t) => `• ${t} × ${wiz.giftsEach}`).join('\n')
+        );
+        return;
+      }
     }
   };
+
+  const buildSgRecipientsButtons = (): InlineBtn[][] => [
+    [
+      { label: '1', callbackData: 'sg:rec:1' },
+      { label: '2', callbackData: 'sg:rec:2' },
+      { label: '3', callbackData: 'sg:rec:3' },
+      { label: '5', callbackData: 'sg:rec:5' },
+      { label: '10', callbackData: 'sg:rec:10' },
+    ],
+    [
+      { label: '25', callbackData: 'sg:rec:25' },
+      { label: '50', callbackData: 'sg:rec:50' },
+      { label: '100', callbackData: 'sg:rec:100' },
+    ],
+    [{ label: 'Cancel', callbackData: 'sg:cancel' }],
+  ];
+
+  const buildSgCountButtons = (): InlineBtn[][] => [
+    [
+      { label: '1 Gift', callbackData: 'sg:cnt:1' },
+      { label: '2 Gifts', callbackData: 'sg:cnt:2' },
+      { label: '3 Gifts', callbackData: 'sg:cnt:3' },
+      { label: '5 Gifts', callbackData: 'sg:cnt:5' },
+    ],
+    [
+      { label: '« Back', callbackData: 'sg:step_rec' },
+      { label: 'Cancel', callbackData: 'sg:cancel' },
+    ],
+  ];
+
+  const buildSgGiftButtons = (): InlineBtn[][] => {
+    const entries = Object.entries(STAR_GIFT_PRESETS).slice(0, 8);
+    const rows: InlineBtn[][] = [];
+    for (let i = 0; i < entries.length; i += 2) {
+      rows.push(
+        entries.slice(i, i + 2).map(([key, val]) => ({
+          label: val.label,
+          callbackData: `sg:gift:${key}`,
+        }))
+      );
+    }
+    rows.push([
+      { label: '« Back', callbackData: 'sg:step_cnt' },
+      { label: 'Cancel', callbackData: 'sg:cancel' },
+    ]);
+    return rows;
+  };
+
+  const buildSgCommentButtons = (): InlineBtn[][] => [
+    [
+      { label: '💬 Comment', callbackData: 'sg:cmt:yes' },
+      { label: 'Not Required', callbackData: 'sg:cmt:no' },
+    ],
+    [
+      { label: '« Back', callbackData: 'sg:step_gift' },
+      { label: 'Cancel', callbackData: 'sg:cancel' },
+    ],
+  ];
+
+  const buildSgTargetsPrompt = (wiz: SendGiftsWizardState) => ({
+    text:
+      `✍️ **Step 4/4 — Recipient @usernames or IDs**\n\n` +
+      `**Gift:** ${wiz.giftLabel}\n` +
+      `**Expected Recipients:** ${wiz.recipientsCount} user(s)\n\n` +
+      `Send the **@usernames** or **user IDs** separated by spaces or newlines (e.g. \`@alice @bob 123456789\`):`,
+    buttons: [
+      [{ label: '« Back', callbackData: 'sg:step_cmt' }],
+      [{ label: 'Cancel', callbackData: 'sg:cancel' }],
+    ] as InlineBtn[][],
+  });
 
   const buildWinnersButtons = (gid: number): InlineBtn[][] => [
     [
@@ -1507,10 +1715,46 @@ export default function TelegramBotPreview() {
         activeChatId,
         `**@${BOT_USERNAME} Command Modules**\nSelect a category below to inspect commands:` +
           (isBotDm
-            ? '\n\n**Giveaways (DM Only, Group Owner)**\n`/pickgc` `/startdaily` `/dailygiveaway` `/starvault` `/fundstars` `/setgiftmsg` `/enddaily` `/canceldaily` `/giveaway` `/endgiveaway`'
+            ? '\n\n**Giveaways (DM Only, Group Owner)**\n`/pickgc` `/startdaily` `/dailygiveaway` `/starvault` `/fundstars` `/setgiftmsg` `/enddaily` `/canceldaily` `/giveaway` `/endgiveaway` `/sendgifts`'
             : ''),
         userMsgId,
         HelpButtons()
+      );
+      return;
+    }
+
+    if (cmd === '/sendgifts' || cmd === '/gift') {
+      if (!isBotDm) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === userMsgId ? { ...m, deleted: true, deletedReason: 'Moved to private DM' } : m
+          )
+        );
+        botReply(
+          activeChatId,
+          '🔒 `/sendgifts` works strictly in **my DM** to keep transactions secure and private.\nOpen our private chat below.',
+          undefined,
+          [[{ label: 'Open Bot DM to Send Gifts', callbackData: 'nav:dm' }]],
+          undefined,
+          { ephemeral: true, visibleToUserId: activeSender.id }
+        );
+        return;
+      }
+      setDailyWizard(null);
+      setSendGiftsWizard({
+        step: 'recipients',
+        recipientsCount: 1,
+        giftsEach: 1,
+        giftLabel: '🧸 Teddy (15⭐)',
+        giftCost: 15,
+        comment: '',
+        targets: [],
+      });
+      botReply(
+        BOT_DM_ID,
+        '🎁 **Send Telegram Star Gifts** (Up to 100⭐ per gift)\n\n**Step 1/4 — Recipients Count**\nHow many recipients should receive gifts? (1 to 100)\n_Tap a quick button below or type any number from 1 to 100:_',
+        userMsgId,
+        buildSgRecipientsButtons()
       );
       return;
     }
@@ -1653,6 +1897,7 @@ export default function TelegramBotPreview() {
       }
 
       if (cmd === '/startdaily') {
+        setSendGiftsWizard(null);
         const init: DailyWizardState = {
           groupId: targetGroup.groupId,
           groupTitle: targetGroup.groupTitle,
@@ -1676,6 +1921,7 @@ export default function TelegramBotPreview() {
         const rawTop = restParts[0];
         const topN = rawTop && /^\d+$/.test(rawTop) ? Number(rawTop) : NaN;
         if (!Number.isInteger(topN) || topN < 1 || topN > 20) {
+          setSendGiftsWizard(null);
           const init: DailyWizardState = {
             groupId: targetGroup.groupId,
             groupTitle: targetGroup.groupTitle,
@@ -2302,6 +2548,102 @@ export default function TelegramBotPreview() {
       executeCommand(trimmed, msgId);
       setReplyToId(null);
       return;
+    }
+
+    if (isBotDm && sendGiftsWizard) {
+      if (sendGiftsWizard.step === 'recipients') {
+        const n = Number(trimmed);
+        if (!/^\d+$/.test(trimmed) || n < 1 || n > 100) {
+          botReply(BOT_DM_ID, 'Enter a valid number of recipients between 1 and 100.', msgId);
+          return;
+        }
+        setSendGiftsWizard({ ...sendGiftsWizard, recipientsCount: n, step: 'count' });
+        botReply(
+          BOT_DM_ID,
+          `🎁 **Send Telegram Star Gifts**\n\n**Step 2/4 — Gifts per Recipient**\nRecipients: **${n}**\nHow many gifts should each recipient get? (Tap or type 1–20)`,
+          msgId,
+          buildSgCountButtons()
+        );
+        return;
+      }
+      if (sendGiftsWizard.step === 'count') {
+        const cnt = Number(trimmed);
+        if (!/^\d+$/.test(trimmed) || cnt < 1 || cnt > 20) {
+          botReply(BOT_DM_ID, 'Enter a valid number of gifts per recipient between 1 and 20.', msgId);
+          return;
+        }
+        setSendGiftsWizard({ ...sendGiftsWizard, giftsEach: cnt, step: 'gift' });
+        botReply(
+          BOT_DM_ID,
+          `🎁 **Send Telegram Star Gifts**\n\n**Step 3/4 — Select Gift**\nRecipients: **${sendGiftsWizard.recipientsCount}** · Gifts each: **${cnt}**\n\nChoose a Star gift (up to 100⭐) or type a custom Star amount (1–100):`,
+          msgId,
+          buildSgGiftButtons()
+        );
+        return;
+      }
+      if (sendGiftsWizard.step === 'gift') {
+        const gift = resolveGiftSpec(trimmed);
+        if (gift.error) {
+          botReply(BOT_DM_ID, gift.error, msgId);
+          return;
+        }
+        setSendGiftsWizard({ ...sendGiftsWizard, giftLabel: gift.label, giftCost: gift.cost, step: 'comment' });
+        botReply(
+          BOT_DM_ID,
+          `💬 **Step 3/4 — Gift Comment**\n\n**Recipients:** ${sendGiftsWizard.recipientsCount} user(s) · **Gift:** ${gift.label} (${gift.cost}⭐ each)\n\nWould you like to include a custom message with each delivered gift?`,
+          msgId,
+          buildSgCommentButtons()
+        );
+        return;
+      }
+      if (sendGiftsWizard.step === 'comment_text') {
+        const comment = ['none', 'no', '-'].includes(trimmed.toLowerCase()) ? '' : trimmed;
+        const next: SendGiftsWizardState = { ...sendGiftsWizard, comment, step: 'targets' };
+        setSendGiftsWizard(next);
+        const prompt = buildSgTargetsPrompt(next);
+        botReply(BOT_DM_ID, prompt.text, msgId, prompt.buttons);
+        return;
+      }
+      if (sendGiftsWizard.step === 'targets') {
+        const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+        const valid = tokens.filter((t) => /^@[a-zA-Z0-9_]{3,64}$/.test(t) || /^\d+$/.test(t));
+        const bad = tokens.filter((t) => !valid.includes(t));
+        if (bad.length > 0 || valid.length === 0) {
+          botReply(
+            BOT_DM_ID,
+            `⚠️ Could not resolve: ${bad.join(', ') || trimmed}\n\nSend valid \`@usernames\` or numeric user IDs.`,
+            msgId
+          );
+          return;
+        }
+        const totalStars = valid.length * sendGiftsWizard.giftsEach * sendGiftsWizard.giftCost;
+        setSendGiftsWizard({
+          ...sendGiftsWizard,
+          targets: valid,
+          recipientsCount: valid.length,
+          step: 'ready',
+        });
+        const cmtLine = sendGiftsWizard.comment ? `• **Comment:** \`${sendGiftsWizard.comment}\`\n` : '';
+        botReply(
+          BOT_DM_ID,
+          `⭐ **Confirm Gift Order — Send Gifts**\n\n` +
+            `• **Gift:** ${sendGiftsWizard.giftLabel} (${sendGiftsWizard.giftCost}⭐ each)\n` +
+            `• **Recipients (${valid.length}):** ${valid.join(', ')}\n` +
+            `• **Gifts Each:** ${sendGiftsWizard.giftsEach}\n` +
+            `${cmtLine}` +
+            `• **Total Required:** **${totalStars} Telegram Stars**\n\n` +
+            `_Tap below to generate the Stars invoice and dispatch the gifts after payment._`,
+          msgId,
+          [
+            [{ label: `💳 Pay ${totalStars} ⭐ & Send Gifts`, callbackData: 'sg:dispatch' }],
+            [
+              { label: '« Edit Recipients', callbackData: 'sg:step_targets' },
+              { label: 'Cancel', callbackData: 'sg:cancel' },
+            ],
+          ]
+        );
+        return;
+      }
     }
 
     if (isBotDm && dailyWizard) {
