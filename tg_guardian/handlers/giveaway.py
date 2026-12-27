@@ -1493,12 +1493,50 @@ async def cb_sendgifts_wizard(callback: CallbackQuery, session: AsyncSession) ->
         wiz["gift_label"] = label
         wiz["gift_cost"] = cost
         wiz["gift_id"] = gift_id
-        wiz["step"] = "targets"
+        wiz["step"] = "comment"
 
         rec_count = int(wiz.get("recipients_count", 1))
         await callback.message.edit_text(
+            f"💬 <b>Step 3/4 — Gift Comment</b>\n\n"
+            f"<b>Recipients:</b> {rec_count} user(s) · <b>Gift:</b> {html.escape(label)} ({cost}⭐ each)\n\n"
+            f"Would you like to include a custom message with each delivered gift?",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="💬 Comment", callback_data="sg:cmt:yes"),
+                        InlineKeyboardButton(text="Not Required", callback_data="sg:cmt:no"),
+                    ],
+                    [
+                        InlineKeyboardButton(text="« Back", callback_data="sg:step_cnt"),
+                        InlineKeyboardButton(text="Cancel", callback_data="sg:cancel"),
+                    ],
+                ]
+            ),
+        )
+        await callback.answer()
+        return
+
+    if action == "cmt":
+        mode = parts[2]
+        if mode == "yes":
+            wiz["step"] = "comment_text"
+            await callback.message.edit_text(
+                "✍️ Send your <b>custom gift comment</b> message now (it will be attached to every delivered gift):",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="Not Required", callback_data="sg:cmt:no")],
+                        [InlineKeyboardButton(text="Cancel", callback_data="sg:cancel")],
+                    ]
+                ),
+            )
+            await callback.answer()
+            return
+        wiz["comment"] = ""
+        wiz["step"] = "targets"
+        rec_count = int(wiz.get("recipients_count", 1))
+        await callback.message.edit_text(
             f"✍️ <b>Step 4/4 — Recipient @usernames or IDs</b>\n\n"
-            f"<b>Gift:</b> {html.escape(label)} ({cost}⭐ each)\n"
+            f"<b>Gift:</b> {html.escape(str(wiz.get('gift_label')))}\n"
             f"<b>Recipients:</b> {rec_count} user(s)\n\n"
             f"Send the <b>@usernames</b> or <b>user IDs</b> separated by spaces or newlines "
             f"(e.g. <code>@alice @bob 123456789</code>):",
@@ -1593,11 +1631,34 @@ async def handle_sendgifts_wizard_text(message: Message, session: AsyncSession) 
         wiz["gift_label"] = label
         wiz["gift_cost"] = cost
         wiz["gift_id"] = gift_id
+        wiz["step"] = "comment"
+        rec_count = int(wiz.get("recipients_count", 1))
+        await message.reply(
+            f"💬 <b>Step 3/4 — Gift Comment</b>\n\n"
+            f"<b>Recipients:</b> {rec_count} user(s) · <b>Gift:</b> {html.escape(label)} ({cost}⭐ each)\n\n"
+            f"Would you like to include a custom message with each delivered gift?",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="💬 Comment", callback_data="sg:cmt:yes"),
+                        InlineKeyboardButton(text="Not Required", callback_data="sg:cmt:no"),
+                    ],
+                    [
+                        InlineKeyboardButton(text="« Back", callback_data="sg:step_cnt"),
+                        InlineKeyboardButton(text="Cancel", callback_data="sg:cancel"),
+                    ],
+                ]
+            ),
+        )
+        return
+
+    if step == "comment_text":
+        wiz["comment"] = "" if raw.lower() in {"none", "no", "-"} else raw[:256]
         wiz["step"] = "targets"
         rec_count = int(wiz.get("recipients_count", 1))
         await message.reply(
             f"✍️ <b>Step 4/4 — Recipient @usernames or IDs</b>\n\n"
-            f"<b>Gift:</b> {html.escape(label)} ({cost}⭐ each)\n"
+            f"<b>Gift:</b> {html.escape(str(wiz.get('gift_label')))}\n"
             f"<b>Recipients:</b> {rec_count} user(s)\n\n"
             f"Send the <b>@usernames</b> or <b>user IDs</b> separated by spaces or newlines "
             f"(e.g. <code>@alice @bob 123456789</code>):",

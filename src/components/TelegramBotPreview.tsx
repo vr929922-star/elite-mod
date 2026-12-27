@@ -158,6 +158,8 @@ const GIVEAWAY_DM_COMMANDS = new Set([
   '/setgiftmsg',
   '/enddaily',
   '/canceldaily',
+  '/sendgifts',
+  '/gift',
 ]);
 
 interface DailyWizardState {

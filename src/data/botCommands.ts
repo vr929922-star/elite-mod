@@ -8,6 +8,8 @@ export interface BotCommandSpec {
 export const BOT_COMMANDS: BotCommandSpec[] = [
   { command: '/start', usage: '/start', description: 'Show @elitemoderationbot welcome menu' },
   { command: '/help', usage: '/help', description: 'Open interactive command reference' },
+  { command: '/sendgifts', usage: '/sendgifts', description: 'Interactive wizard to send Telegram Star gifts (up to 100⭐)' },
+  { command: '/gift', usage: '/gift', description: 'Alias for /sendgifts' },
   { command: '/dashboard', usage: '/dashboard', description: 'Bot-owner dashboard listing all connected groups', adminOnly: true },
   { command: '/pickgc', usage: '/pickgc', description: 'Select which group you own for giveaways (DM only)', adminOnly: true },
   { command: '/giveaway', usage: '/giveaway 2m 300 stars', description: 'Start a live hold-the-lead event (DM only, owner)', adminOnly: true },
