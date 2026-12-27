@@ -1,0 +1,895 @@
+import { RepoFile } from '../types/guardian';
+
+export const repoDatabaseFiles: RepoFile[] = [
+  {
+    path: 'tg_guardian/database/models.py',
+    language: 'python',
+    category: 'Database',
+    summary: 'Async SQLAlchemy 2 ORM models with indexes covering all 10 required TG Guardian tables.',
+    content: `from __future__ import annotations
+
+from datetime import datetime, timezone
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    username: Mapped[str | None] = mapped_column(String(64), index=True)
+    first_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    last_name: Mapped[str | None] = mapped_column(String(128))
+    is_bot: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=utcnow, nullable=False
+    )
+
+
+class Group(Base):
+    __tablename__ = "groups"
+
+    group_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64), index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    joined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    settings: Mapped[GroupSettings] = relationship(
+        back_populates="group", uselist=False, cascade="all, delete-orphan"
+    )
+
+
+class GroupSettings(Base):
+    __tablename__ = "group_settings"
+
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), primary_key=True
+    )
+    log_channel_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
+
+    # Anti-Link
+    antilink_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    antilink_action: Mapped[str] = mapped_column(String(16), default="delete", nullable=False)
+
+    # Anti-Spam
+    antispam_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    antispam_repeat_threshold: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    antispam_max_mentions: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    antispam_action: Mapped[str] = mapped_column(String(16), default="mute", nullable=False)
+
+    # Anti-Flood
+    antiflood_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    antiflood_limit: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    antiflood_window_sec: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    antiflood_action: Mapped[str] = mapped_column(String(16), default="mute", nullable=False)
+
+    # Anti-Raid & Lock
+    antiraid_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    antiraid_join_threshold: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
+    antiraid_window_sec: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
+    antiraid_lockdown_minutes: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    antiraid_enable_captcha: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    lockdown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    chat_locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    # CAPTCHA
+    captcha_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    captcha_timeout_sec: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
+
+    # English-Only & Summary
+    english_only_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    summary_cooldown_sec: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+
+    # Warnings & Punishments
+    warn_limit: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    warn_expiry_hours: Mapped[int] = mapped_column(Integer, default=168, nullable=False)
+    warn_overflow_action: Mapped[str] = mapped_column(String(16), default="ban", nullable=False)
+    default_mute_minutes: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+
+    # Community
+    welcome_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    welcome_message: Mapped[str] = mapped_column(
+        Text,
+        default="Welcome {username} to {group_name}. Read /rules before posting.",
+        nullable=False,
+    )
+    goodbye_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    goodbye_message: Mapped[str] = mapped_column(
+        Text, default="{username} has left {group_name}.", nullable=False
+    )
+    rules_text: Mapped[str] = mapped_column(
+        Text,
+        default="1. No spam or unsolicited promotions.\\n2. No suspicious links.\\n3. Respect all members.",
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=utcnow, nullable=False
+    )
+
+    group: Mapped[Group] = relationship(back_populates="settings")
+
+
+class Warning(Base):
+    __tablename__ = "warnings"
+    __table_args__ = (
+        Index("ix_warnings_group_user_active", "group_id", "user_id", "is_active"),
+        Index("ix_warnings_expires_active", "is_active", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    issued_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reason: Mapped[str] = mapped_column(String(512), default="No reason provided", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ModerationAction(Base):
+    __tablename__ = "moderation_actions"
+    __table_args__ = (
+        Index("ix_mod_actions_group_created", "group_id", "created_at"),
+        Index("ix_mod_actions_group_user", "group_id", "target_user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
+    )
+    target_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    admin_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    duration_sec: Mapped[int | None] = mapped_column(Integer)
+    module: Mapped[str] = mapped_column(String(32), default="manual", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class WordFilter(Base):
+    __tablename__ = "word_filters"
+    __table_args__ = (
+        UniqueConstraint("group_id", "pattern", name="uq_word_filters_group_pattern"),
+        Index("ix_word_filters_group", "group_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
+    )
+    pattern: Mapped[str] = mapped_column(String(128), nullable=False)
+    action: Mapped[str] = mapped_column(String(16), default="delete", nullable=False)
+    added_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class AllowedDomain(Base):
+    __tablename__ = "allowed_domains"
+    __table_args__ = (
+        UniqueConstraint("group_id", "domain", name="uq_allowed_domains_group_domain"),
+        Index("ix_allowed_domains_group", "group_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
+    )
+    domain: Mapped[str] = mapped_column(String(253), nullable=False)
+    added_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class CaptchaSession(Base):
+    __tablename__ = "captcha_sessions"
+    __table_args__ = (
+        Index("ix_captcha_status_expires", "status", "expires_at"),
+        Index("ix_captcha_group_user", "group_id", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    token: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
+    prompt_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class RaidEvent(Base):
+    __tablename__ = "raid_events"
+    __table_args__ = (Index("ix_raid_events_group_started", "group_id", "started_at"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
+    )
+    join_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    window_sec: Mapped[int] = mapped_column(Integer, nullable=False)
+    lockdown_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    triggered_captcha: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class AdminLog(Base):
+    __tablename__ = "admin_logs"
+    __table_args__ = (Index("ix_admin_logs_group_created", "group_id", "created_at"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False
+    )
+    admin_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    setting_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    old_value: Mapped[str | None] = mapped_column(Text)
+    new_value: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+`,
+  },
+  {
+    path: 'tg_guardian/database/engine.py',
+    language: 'python',
+    category: 'Database',
+    summary: 'Async SQLAlchemy engine factory with connection pooling and health-safe disposal.',
+    content: `from __future__ import annotations
+
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+_engine: AsyncEngine | None = None
+_session_factory: async_sessionmaker[AsyncSession] | None = None
+
+
+def init_engine(
+    database_url: str,
+    pool_size: int = 10,
+    max_overflow: int = 20,
+    echo: bool = False,
+) -> AsyncEngine:
+    global _engine, _session_factory
+    if database_url.startswith("sqlite+"):
+        _engine = create_async_engine(database_url, echo=echo)
+    else:
+        _engine = create_async_engine(
+            database_url,
+            echo=echo,
+            pool_pre_ping=True,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            pool_recycle=1800,
+        )
+    _session_factory = async_sessionmaker(
+        bind=_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    return _engine
+
+
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    if _session_factory is None:
+        raise RuntimeError("Database engine not initialized. Call init_engine() first.")
+    return _session_factory
+
+
+async def close_engine() -> None:
+    global _engine, _session_factory
+    if _engine is not None:
+        await _engine.dispose()
+    _engine = None
+    _session_factory = None
+`,
+  },
+  {
+    path: 'tg_guardian/database/repositories.py',
+    language: 'python',
+    category: 'Database',
+    summary: 'Strictly group-isolated async data access layer for settings, users, warnings, filters, and logs.',
+    content: `from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database.models import (
+    AdminLog,
+    AllowedDomain,
+    CaptchaSession,
+    Group,
+    GroupSettings,
+    ModerationAction,
+    RaidEvent,
+    User,
+    Warning,
+    WordFilter,
+)
+
+
+class GuardianRepository:
+    """All queries are parameterized via SQLAlchemy and scoped by group_id."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def upsert_user(
+        self,
+        user_id: int,
+        first_name: str,
+        username: str | None = None,
+        last_name: str | None = None,
+        is_bot: bool = False,
+    ) -> None:
+        user = await self.session.get(User, user_id)
+        now = datetime.now(timezone.utc)
+        if user is None:
+            self.session.add(
+                User(
+                    user_id=user_id,
+                    username=username,
+                    first_name=first_name,
+                    last_name=last_name,
+                    is_bot=is_bot,
+                    last_seen_at=now,
+                )
+            )
+        else:
+            user.username = username
+            user.first_name = first_name
+            user.last_name = last_name
+            user.last_seen_at = now
+        await self.session.flush()
+
+    async def list_groups_with_settings(self) -> list[tuple[Group, GroupSettings]]:
+        stmt = (
+            select(Group, GroupSettings)
+            .join(GroupSettings, Group.group_id == GroupSettings.group_id)
+            .where(Group.is_active.is_(True))
+            .order_by(Group.joined_at.desc())
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [(group, settings) for group, settings in rows]
+
+    async def get_or_create_group_settings(
+        self, group_id: int, title: str, username: str | None = None
+    ) -> GroupSettings:
+        group = await self.session.get(Group, group_id)
+        if group is None:
+            group = Group(group_id=group_id, title=title, username=username, is_active=True)
+            self.session.add(group)
+            await self.session.flush()
+        elif group.title != title or group.username != username:
+            group.title = title
+            group.username = username
+
+        settings = await self.session.get(GroupSettings, group_id)
+        if settings is None:
+            settings = GroupSettings(group_id=group_id)
+            self.session.add(settings)
+            await self.session.flush()
+        return settings
+
+    async def update_setting(
+        self, group_id: int, admin_id: int, key: str, value: object
+    ) -> GroupSettings:
+        settings = await self.session.get(GroupSettings, group_id)
+        if settings is None:
+            raise ValueError(f"Group {group_id} is not registered")
+        if not hasattr(settings, key):
+            raise ValueError(f"Unknown setting key: {key}")
+
+        old_value = getattr(settings, key)
+        setattr(settings, key, value)
+        self.session.add(
+            AdminLog(
+                group_id=group_id,
+                admin_user_id=admin_id,
+                setting_key=key,
+                old_value=str(old_value) if old_value is not None else None,
+                new_value=str(value) if value is not None else None,
+            )
+        )
+        await self.session.flush()
+        return settings
+
+    async def add_warning(
+        self,
+        group_id: int,
+        user_id: int,
+        issued_by: int,
+        reason: str,
+        expiry_hours: int,
+    ) -> tuple[Warning, int]:
+        expires_at = datetime.now(timezone.utc) + timedelta(hours=expiry_hours)
+        warn = Warning(
+            group_id=group_id,
+            user_id=user_id,
+            issued_by=issued_by,
+            reason=reason[:512],
+            is_active=True,
+            expires_at=expires_at,
+        )
+        self.session.add(warn)
+        await self.session.flush()
+        count = await self.count_active_warnings(group_id, user_id)
+        return warn, count
+
+    async def count_active_warnings(self, group_id: int, user_id: int) -> int:
+        now = datetime.now(timezone.utc)
+        stmt = select(func.count(Warning.id)).where(
+            Warning.group_id == group_id,
+            Warning.user_id == user_id,
+            Warning.is_active.is_(True),
+            Warning.expires_at > now,
+        )
+        result = await self.session.execute(stmt)
+        return int(result.scalar_one() or 0)
+
+    async def list_active_warnings(self, group_id: int, user_id: int) -> list[Warning]:
+        now = datetime.now(timezone.utc)
+        stmt = (
+            select(Warning)
+            .where(
+                Warning.group_id == group_id,
+                Warning.user_id == user_id,
+                Warning.is_active.is_(True),
+                Warning.expires_at > now,
+            )
+            .order_by(Warning.created_at.asc())
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def reset_warnings(self, group_id: int, user_id: int) -> int:
+        stmt = (
+            update(Warning)
+            .where(
+                Warning.group_id == group_id,
+                Warning.user_id == user_id,
+                Warning.is_active.is_(True),
+            )
+            .values(is_active=False)
+        )
+        result = await self.session.execute(stmt)
+        return int(result.rowcount or 0)
+
+    async def list_word_filters(self, group_id: int) -> list[WordFilter]:
+        stmt = (
+            select(WordFilter)
+            .where(WordFilter.group_id == group_id)
+            .order_by(WordFilter.pattern.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def add_word_filter(
+        self, group_id: int, pattern: str, action: str, added_by: int
+    ) -> WordFilter:
+        normalized = pattern.strip().lower()
+        existing = await self.session.execute(
+            select(WordFilter).where(
+                WordFilter.group_id == group_id, WordFilter.pattern == normalized
+            )
+        )
+        row = existing.scalar_one_or_none()
+        if row:
+            row.action = action
+            return row
+        row = WordFilter(
+            group_id=group_id, pattern=normalized, action=action, added_by=added_by
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return row
+
+    async def remove_word_filter(self, group_id: int, pattern: str) -> bool:
+        result = await self.session.execute(
+            delete(WordFilter).where(
+                WordFilter.group_id == group_id,
+                WordFilter.pattern == pattern.strip().lower(),
+            )
+        )
+        return (result.rowcount or 0) > 0
+
+    async def list_allowed_domains(self, group_id: int) -> list[str]:
+        stmt = (
+            select(AllowedDomain.domain)
+            .where(AllowedDomain.group_id == group_id)
+            .order_by(AllowedDomain.domain.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def add_allowed_domain(self, group_id: int, domain: str, added_by: int) -> None:
+        normalized = domain.strip().lower().lstrip(".")
+        existing = await self.session.execute(
+            select(AllowedDomain).where(
+                AllowedDomain.group_id == group_id, AllowedDomain.domain == normalized
+            )
+        )
+        if existing.scalar_one_or_none() is None:
+            self.session.add(
+                AllowedDomain(group_id=group_id, domain=normalized, added_by=added_by)
+            )
+            await self.session.flush()
+
+    async def remove_allowed_domain(self, group_id: int, domain: str) -> bool:
+        normalized = domain.strip().lower().lstrip(".")
+        result = await self.session.execute(
+            delete(AllowedDomain).where(
+                AllowedDomain.group_id == group_id,
+                AllowedDomain.domain == normalized,
+            )
+        )
+        return (result.rowcount or 0) > 0
+
+    async def record_moderation_action(
+        self,
+        group_id: int,
+        target_user_id: int,
+        admin_user_id: int,
+        action: str,
+        reason: str,
+        module: str = "manual",
+        duration_sec: int | None = None,
+    ) -> ModerationAction:
+        entry = ModerationAction(
+            group_id=group_id,
+            target_user_id=target_user_id,
+            admin_user_id=admin_user_id,
+            action=action,
+            reason=reason[:512],
+            module=module,
+            duration_sec=duration_sec,
+        )
+        self.session.add(entry)
+        await self.session.flush()
+        return entry
+
+    async def record_raid_event(
+        self,
+        group_id: int,
+        join_count: int,
+        window_sec: int,
+        lockdown_until: datetime,
+        triggered_captcha: bool,
+    ) -> RaidEvent:
+        event = RaidEvent(
+            group_id=group_id,
+            join_count=join_count,
+            window_sec=window_sec,
+            lockdown_until=lockdown_until,
+            triggered_captcha=triggered_captcha,
+        )
+        self.session.add(event)
+        await self.session.flush()
+        return event
+
+    async def create_captcha_session(
+        self,
+        group_id: int,
+        user_id: int,
+        token: str,
+        timeout_sec: int,
+        prompt_message_id: int | None = None,
+    ) -> CaptchaSession:
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=timeout_sec)
+        session = CaptchaSession(
+            group_id=group_id,
+            user_id=user_id,
+            token=token,
+            prompt_message_id=prompt_message_id,
+            status="pending",
+            expires_at=expires_at,
+        )
+        self.session.add(session)
+        await self.session.flush()
+        return session
+`,
+  },
+  {
+    path: 'tg_guardian/database/migrations/env.py',
+    language: 'python',
+    category: 'Database',
+    summary: 'Async Alembic environment wired to config.py DATABASE_URL and SQLAlchemy Base metadata.',
+    content: `from __future__ import annotations
+
+import asyncio
+from logging.config import fileConfig
+from sqlalchemy import pool
+from sqlalchemy.ext.asyncio import async_engine_from_config
+from alembic import context
+
+from config import get_settings
+from database.models import Base
+
+config = context.config
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name)
+
+target_metadata = Base.metadata
+
+
+def get_url() -> str:
+    return get_settings().database_url
+
+
+def run_migrations_offline() -> None:
+    context.configure(
+        url=get_url(),
+        target_metadata=target_metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def do_run_migrations(connection) -> None:
+    context.configure(connection=connection, target_metadata=target_metadata)
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+async def run_async_migrations() -> None:
+    configuration = config.get_section(config.config_ini_section) or {}
+    configuration["sqlalchemy.url"] = get_url()
+    connectable = async_engine_from_config(
+        configuration,
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+    async with connectable.connect() as connection:
+        await connection.run_sync(do_run_migrations)
+    await connectable.dispose()
+
+
+def run_migrations_online() -> None:
+    asyncio.run(run_async_migrations())
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()
+`,
+  },
+  {
+    path: 'tg_guardian/database/migrations/versions/0001_initial_schema.py',
+    language: 'python',
+    category: 'Database',
+    summary: 'Initial Alembic revision creating all 10 tables and composite indexes.',
+    content: `"""initial TG Guardian schema
+
+Revision ID: 0001_initial
+Revises:
+Create Date: 2026-12-27
+"""
+from __future__ import annotations
+
+from alembic import op
+import sqlalchemy as sa
+
+revision = "0001_initial"
+down_revision = None
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.create_table(
+        "users",
+        sa.Column("user_id", sa.BigInteger(), primary_key=True),
+        sa.Column("username", sa.String(64), nullable=True),
+        sa.Column("first_name", sa.String(128), nullable=False),
+        sa.Column("last_name", sa.String(128), nullable=True),
+        sa.Column("is_bot", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("first_seen_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("last_seen_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("ix_users_username", "users", ["username"])
+
+    op.create_table(
+        "groups",
+        sa.Column("group_id", sa.BigInteger(), primary_key=True),
+        sa.Column("title", sa.String(255), nullable=False),
+        sa.Column("username", sa.String(64), nullable=True),
+        sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("joined_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("ix_groups_username", "groups", ["username"])
+
+    op.create_table(
+        "group_settings",
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), primary_key=True),
+        sa.Column("log_channel_id", sa.BigInteger(), nullable=True),
+        sa.Column("antilink_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("antilink_action", sa.String(16), nullable=False, server_default="delete"),
+        sa.Column("antispam_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("antispam_repeat_threshold", sa.Integer(), nullable=False, server_default="3"),
+        sa.Column("antispam_max_mentions", sa.Integer(), nullable=False, server_default="5"),
+        sa.Column("antispam_action", sa.String(16), nullable=False, server_default="mute"),
+        sa.Column("antiflood_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("antiflood_limit", sa.Integer(), nullable=False, server_default="5"),
+        sa.Column("antiflood_window_sec", sa.Integer(), nullable=False, server_default="5"),
+        sa.Column("antiflood_action", sa.String(16), nullable=False, server_default="mute"),
+        sa.Column("antiraid_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("antiraid_join_threshold", sa.Integer(), nullable=False, server_default="8"),
+        sa.Column("antiraid_window_sec", sa.Integer(), nullable=False, server_default="10"),
+        sa.Column("antiraid_lockdown_minutes", sa.Integer(), nullable=False, server_default="15"),
+        sa.Column("antiraid_enable_captcha", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("lockdown_until", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("chat_locked", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("captcha_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("captcha_timeout_sec", sa.Integer(), nullable=False, server_default="120"),
+        sa.Column("english_only_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("summary_cooldown_sec", sa.Integer(), nullable=False, server_default="60"),
+        sa.Column("warn_limit", sa.Integer(), nullable=False, server_default="3"),
+        sa.Column("warn_expiry_hours", sa.Integer(), nullable=False, server_default="168"),
+        sa.Column("warn_overflow_action", sa.String(16), nullable=False, server_default="ban"),
+        sa.Column("default_mute_minutes", sa.Integer(), nullable=False, server_default="60"),
+        sa.Column("welcome_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("welcome_message", sa.Text(), nullable=False),
+        sa.Column("goodbye_enabled", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("goodbye_message", sa.Text(), nullable=False),
+        sa.Column("rules_text", sa.Text(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("ix_group_settings_log_channel_id", "group_settings", ["log_channel_id"])
+    op.create_index("ix_group_settings_lockdown_until", "group_settings", ["lockdown_until"])
+
+    op.create_table(
+        "warnings",
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("user_id", sa.BigInteger(), nullable=False),
+        sa.Column("issued_by", sa.BigInteger(), nullable=False),
+        sa.Column("reason", sa.String(512), nullable=False),
+        sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    op.create_index("ix_warnings_group_user_active", "warnings", ["group_id", "user_id", "is_active"])
+    op.create_index("ix_warnings_expires_active", "warnings", ["is_active", "expires_at"])
+
+    op.create_table(
+        "moderation_actions",
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("target_user_id", sa.BigInteger(), nullable=False),
+        sa.Column("admin_user_id", sa.BigInteger(), nullable=False),
+        sa.Column("action", sa.String(32), nullable=False),
+        sa.Column("reason", sa.String(512), nullable=False),
+        sa.Column("duration_sec", sa.Integer(), nullable=True),
+        sa.Column("module", sa.String(32), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("ix_mod_actions_group_created", "moderation_actions", ["group_id", "created_at"])
+    op.create_index("ix_mod_actions_group_user", "moderation_actions", ["group_id", "target_user_id"])
+
+    op.create_table(
+        "word_filters",
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("pattern", sa.String(128), nullable=False),
+        sa.Column("action", sa.String(16), nullable=False),
+        sa.Column("added_by", sa.BigInteger(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.UniqueConstraint("group_id", "pattern", name="uq_word_filters_group_pattern"),
+    )
+    op.create_index("ix_word_filters_group", "word_filters", ["group_id"])
+
+    op.create_table(
+        "allowed_domains",
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("domain", sa.String(253), nullable=False),
+        sa.Column("added_by", sa.BigInteger(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.UniqueConstraint("group_id", "domain", name="uq_allowed_domains_group_domain"),
+    )
+    op.create_index("ix_allowed_domains_group", "allowed_domains", ["group_id"])
+
+    op.create_table(
+        "captcha_sessions",
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("user_id", sa.BigInteger(), nullable=False),
+        sa.Column("token", sa.String(32), unique=True, nullable=False),
+        sa.Column("prompt_message_id", sa.BigInteger(), nullable=True),
+        sa.Column("status", sa.String(16), nullable=False, server_default="pending"),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    op.create_index("ix_captcha_status_expires", "captcha_sessions", ["status", "expires_at"])
+    op.create_index("ix_captcha_group_user", "captcha_sessions", ["group_id", "user_id"])
+
+    op.create_table(
+        "raid_events",
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("join_count", sa.Integer(), nullable=False),
+        sa.Column("window_sec", sa.Integer(), nullable=False),
+        sa.Column("lockdown_until", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("triggered_captcha", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("resolved", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("started_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("ix_raid_events_group_started", "raid_events", ["group_id", "started_at"])
+
+    op.create_table(
+        "admin_logs",
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("group_id", sa.BigInteger(), sa.ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False),
+        sa.Column("admin_user_id", sa.BigInteger(), nullable=False),
+        sa.Column("setting_key", sa.String(64), nullable=False),
+        sa.Column("old_value", sa.Text(), nullable=True),
+        sa.Column("new_value", sa.Text(), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("ix_admin_logs_group_created", "admin_logs", ["group_id", "created_at"])
+
+
+def downgrade() -> None:
+    for table in [
+        "admin_logs",
+        "raid_events",
+        "captcha_sessions",
+        "allowed_domains",
+        "word_filters",
+        "moderation_actions",
+        "warnings",
+        "group_settings",
+        "groups",
+        "users",
+    ]:
+        op.drop_table(table)
+`,
+  },
+];

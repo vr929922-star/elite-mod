@@ -1,0 +1,431 @@
+import { RepoFile } from '../types/guardian';
+
+export const repoCoreFiles: RepoFile[] = [
+  {
+    path: 'tg_guardian/config.py',
+    language: 'python',
+    category: 'Root',
+    summary: 'Pydantic v2 environment configuration with strict validation and no hardcoded secrets.',
+    content: `from __future__ import annotations
+
+from functools import lru_cache
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # Telegram
+    bot_token: SecretStr = Field(..., description="BotFather API token")
+    bot_parse_mode: str = Field(default="HTML")
+    super_admin_ids: list[int] = Field(default_factory=list)
+
+    # Database: SQLite default for Fadehost single-container hosting, or PostgreSQL (asyncpg)
+    database_url: str = Field(default="sqlite+aiosqlite:///./tg_guardian.db")
+    db_pool_size: int = Field(default=10, ge=2, le=50)
+    db_max_overflow: int = Field(default=20, ge=0, le=100)
+    db_echo: bool = Field(default=False)
+
+    # Redis (optional — leave empty on Fadehost single-container plans to use in-memory fallback)
+    redis_url: str = Field(default="")
+    redis_prefix: str = Field(default="tgg")
+
+    # Moderation Defaults
+    default_warn_limit: int = Field(default=3, ge=1, le=20)
+    default_warn_expiry_hours: int = Field(default=168, ge=1, le=720)
+    default_mute_minutes: int = Field(default=60, ge=1, le=43200)
+    default_captcha_timeout_sec: int = Field(default=120, ge=30, le=600)
+    default_flood_limit: int = Field(default=5, ge=2, le=30)
+    default_flood_window_sec: int = Field(default=5, ge=1, le=60)
+    default_raid_threshold: int = Field(default=8, ge=3, le=100)
+    default_raid_window_sec: int = Field(default=10, ge=2, le=120)
+
+    # Operational
+    log_level: str = Field(default="INFO")
+    health_host: str = Field(default="127.0.0.1")
+    health_port: int = Field(default=8081)
+    scheduler_interval_sec: int = Field(default=15, ge=5, le=120)
+
+    @field_validator("super_admin_ids", mode="before")
+    @classmethod
+    def parse_admin_ids(cls, value: str | list[int]) -> list[int]:
+        if isinstance(value, str):
+            return [int(item.strip()) for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator("database_url")
+    @classmethod
+    def ensure_async_driver(cls, value: str) -> str:
+        allowed = ("postgresql+asyncpg://", "sqlite+aiosqlite://")
+        if not value.startswith(allowed):
+            raise ValueError(
+                "DATABASE_URL must start with postgresql+asyncpg:// or sqlite+aiosqlite://"
+            )
+        return value
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+`,
+  },
+  {
+    path: 'tg_guardian/bot.py',
+    language: 'python',
+    category: 'Root',
+    summary: 'Main Aiogram 3 entry point with PostgreSQL/Redis lifecycles, background sweeper, health server, and graceful shutdown.',
+    content: `from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+import sys
+from contextlib import suppress
+
+from aiohttp import web
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.redis import RedisStorage
+from redis.asyncio import Redis
+
+from config import get_settings
+from database.engine import close_engine, get_session_factory, init_engine
+from database.models import Base
+from handlers import commands, giveaway, moderation, owner, reports, settings as settings_handler
+from middlewares.db import DatabaseSessionMiddleware
+from middlewares.error_handler import StructuredErrorMiddleware
+from middlewares.permissions import PermissionContextMiddleware
+from modules.antiraid.service import AntiRaidService
+from modules.captcha.service import CaptchaService
+from modules.giveaway.service import giveaway_service
+from modules.warnings.service import WarningService
+from utils.logging_setup import configure_logging
+
+logger = logging.getLogger("elitemoderationbot.bot")
+
+
+async def run_sweeper(
+    bot: Bot,
+    redis: Redis | None,
+    interval_sec: int,
+    stop_event: asyncio.Event,
+) -> None:
+    """Persistent DB-backed sweep loop so expirations survive restarts."""
+    session_factory = get_session_factory()
+    captcha_service = CaptchaService(redis)
+    antiraid_service = AntiRaidService(redis)
+    warning_service = WarningService()
+
+    while not stop_event.is_set():
+        try:
+            async with session_factory() as session:
+                await captcha_service.expire_pending_sessions(bot, session)
+                if redis is not None:
+                    await antiraid_service.expire_lockdowns(session)
+                await warning_service.purge_expired_warnings(session)
+                await session.commit()
+        except Exception:
+            logger.exception("Sweeper iteration failed")
+
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+
+
+async def run_giveaway_ticker(bot: Bot, stop_event: asyncio.Event) -> None:
+    """Resolves active King-of-the-Hill giveaway winners every second."""
+    while not stop_event.is_set():
+        try:
+            await giveaway_service.process_finished(bot)
+        except Exception:
+            logger.exception("Giveaway ticker error")
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+
+
+async def start_health_server(
+    redis: Redis, host: str, port: int
+) -> web.AppRunner:
+    async def healthz(_: web.Request) -> web.Response:
+        try:
+            await redis.ping()
+            return web.json_response({"status": "ok", "service": "tg_guardian"})
+        except Exception:
+            return web.json_response(
+                {"status": "degraded", "service": "tg_guardian"}, status=503
+            )
+
+    app = web.Application()
+    app.router.add_get("/healthz", healthz)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host=host, port=port)
+    await site.start()
+    logger.info("Health endpoint bound to http://%s:%d/healthz", host, port)
+    return runner
+
+
+async def main() -> None:
+    cfg = get_settings()
+    configure_logging(cfg.log_level)
+
+    engine = init_engine(
+        cfg.database_url,
+        pool_size=cfg.db_pool_size,
+        max_overflow=cfg.db_max_overflow,
+        echo=cfg.db_echo,
+    )
+
+    if cfg.database_url.startswith("sqlite+aiosqlite://"):
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        logger.info("SQLite schema ready (Fadehost single-container mode)")
+
+    redis: Redis | None = None
+    if cfg.redis_url.strip():
+        redis = Redis.from_url(cfg.redis_url, encoding="utf-8", decode_responses=True)
+        await redis.ping()
+        storage = RedisStorage(redis=redis)
+        logger.info("Connected to Redis")
+    else:
+        storage = MemoryStorage()
+        logger.info("REDIS_URL empty — using MemoryStorage")
+
+    bot = Bot(
+        token=cfg.bot_token.get_secret_value(),
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher(storage=storage)
+
+    # Outer & inner middlewares
+    dp.update.outer_middleware(StructuredErrorMiddleware())
+    dp.update.outer_middleware(DatabaseSessionMiddleware(get_session_factory(), redis))
+    dp.message.middleware(PermissionContextMiddleware())
+    dp.callback_query.middleware(PermissionContextMiddleware())
+
+    # Routers (ordered: owner -> giveaway -> commands -> reports -> settings -> moderation)
+    dp.include_router(owner.router)
+    dp.include_router(giveaway.router)
+    dp.include_router(commands.router)
+    dp.include_router(reports.router)
+    dp.include_router(settings_handler.router)
+    dp.include_router(moderation.router)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_event.set)
+
+    health_runner = None
+    if redis is not None:
+        health_runner = await start_health_server(redis, cfg.health_host, cfg.health_port)
+    sweeper_task = asyncio.create_task(
+        run_sweeper(bot, redis, cfg.scheduler_interval_sec, stop_event)
+    )
+    giveaway_task = asyncio.create_task(run_giveaway_ticker(bot, stop_event))
+
+    logger.info("Elite Moderation (@elitemoderationbot) starting long polling...")
+    try:
+        polling_task = asyncio.create_task(
+            dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        )
+        stop_wait = asyncio.create_task(stop_event.wait())
+        done, pending = await asyncio.wait(
+            {polling_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        if polling_task in done and not polling_task.cancelled():
+            polling_task.result()
+    finally:
+        stop_event.set()
+        sweeper_task.cancel()
+        giveaway_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await sweeper_task
+        with suppress(asyncio.CancelledError):
+            await giveaway_task
+        if health_runner is not None:
+            await health_runner.cleanup()
+        await bot.session.close()
+        if redis is not None:
+            await redis.aclose()
+        await close_engine()
+        logger.info("Elite Moderation shut down cleanly")
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        sys.exit(0)
+`,
+  },
+  {
+    path: 'tg_guardian/requirements.txt',
+    language: 'txt',
+    category: 'Root',
+    summary: 'Pinned runtime and testing dependencies for Python 3.12+ ARM64.',
+    content: `aiogram==3.15.0
+aiohttp==3.11.10
+SQLAlchemy==2.0.36
+asyncpg==0.30.0
+alembic==1.14.0
+redis==5.2.1
+pydantic==2.10.3
+pydantic-settings==2.6.1
+python-dotenv==1.0.1
+structlog==24.4.0
+pytest==8.3.4
+pytest-asyncio==0.24.0
+aiosqlite==0.20.0
+`,
+  },
+  {
+    path: 'tg_guardian/.env.example',
+    language: 'env',
+    category: 'Root',
+    summary: 'Template environment configuration — never commit real secrets or .env files.',
+    content: `# Telegram Bot Token from @BotFather (REQUIRED)
+BOT_TOKEN=123456789:REPLACE_WITH_YOUR_REAL_BOT_TOKEN
+
+# Comma-separated numeric Telegram user IDs of the bot owner(s) for /dashboard
+SUPER_ADMIN_IDS=
+
+# Fadehost default (zero extra setup): SQLite async file
+DATABASE_URL=sqlite+aiosqlite:///./tg_guardian.db
+# Optional external PostgreSQL override:
+# DATABASE_URL=postgresql+asyncpg://guardian:CHANGE_STRONG_PASSWORD@HOST:5432/tg_guardian
+DB_POOL_SIZE=10
+DB_MAX_OVERFLOW=20
+DB_ECHO=false
+
+# Redis (leave empty on Fadehost single-container hosting to use MemoryStorage)
+REDIS_URL=
+# Optional external Redis override:
+# REDIS_URL=redis://127.0.0.1:6379/0
+REDIS_PREFIX=tgg
+
+# Default moderation thresholds (overridable per group)
+DEFAULT_WARN_LIMIT=3
+DEFAULT_WARN_EXPIRY_HOURS=168
+DEFAULT_MUTE_MINUTES=60
+DEFAULT_CAPTCHA_TIMEOUT_SEC=120
+DEFAULT_FLOOD_LIMIT=5
+DEFAULT_FLOOD_WINDOW_SEC=5
+DEFAULT_RAID_THRESHOLD=8
+DEFAULT_RAID_WINDOW_SEC=10
+
+# Logging & optional loopback health endpoint (only bound when REDIS_URL is set)
+LOG_LEVEL=INFO
+HEALTH_HOST=127.0.0.1
+HEALTH_PORT=8081
+SCHEDULER_INTERVAL_SEC=15
+`,
+  },
+  {
+    path: 'tg_guardian/alembic.ini',
+    language: 'ini',
+    category: 'Root',
+    summary: 'Alembic configuration pointing to async database/migrations environment.',
+    content: `[alembic]
+script_location = database/migrations
+prepend_sys_path = .
+sqlalchemy.url =
+
+[loggers]
+keys = root,sqlalchemy,alembic
+
+[handlers]
+keys = console
+
+[formatters]
+keys = generic
+
+[logger_root]
+level = WARN
+handlers = console
+
+[logger_sqlalchemy]
+level = WARN
+handlers =
+qualname = sqlalchemy.engine
+
+[logger_alembic]
+level = INFO
+handlers =
+qualname = alembic
+
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+level = NOTSET
+formatter = generic
+
+[formatter_generic]
+format = %(levelname)-5.5s [%(name)s] %(message)s
+`,
+  },
+  {
+    path: 'tg_guardian/README.md',
+    language: 'markdown',
+    category: 'Root',
+    summary: 'Architecture overview, command index, and Oracle Cloud Always Free ARM64 setup guide.',
+    content: `# Elite Moderation (@elitemoderationbot)
+
+Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiogram 3, SQLite/PostgreSQL, SQLAlchemy 2, Alembic, and optional Redis.
+
+**Zero AI Moderation.** Every enforcement rule is transparent, deterministic, fast, and isolated per group. Admins and owners are exempt from all moderation restrictions.
+
+## Core Modules
+- **Owner Dashboard (\`/dashboard\`)**: Bot-owner-only list of all connected groups, protections, lock status, and inline Lock/Unlock controls.
+- **Giveaway Events (\`/giveaway\`, \`/endgiveaway\`)**: Group-owner-only King-of-the-Hill hold-the-lead events with live banner updates, lead-steal alerts, and automatic winner announcements.
+- **English-Only (\`/englishonly on|off\`)**: Deletes non-English and mixed-language messages silently without mentioning or warning the user.
+- **Chat Summary (\`/summary\`)**: Compact topic-grouped recap from offline to online with shared cooldown flood protection.
+- **Anti-Spam / Anti-Flood / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (\`/captcha on|off\`)**.
+- **Warnings & Punishments**: Flexible escalation (\`warn\` -> \`warn\` -> \`mute\` -> configurable overflow), duration parsing (\`10m\`, \`2h\`, \`3d\`).
+- **Logging**: Dedicated moderation log channel recording user ID, username, group ID, action, reason, admin, and UTC timestamp.
+
+## Quick Start (Fadehost — Python Container)
+1. Upload \`tg_guardian.zip\` in the Fadehost File Manager and extract into the server root (so \`bot.py\` and \`requirements.txt\` sit at top level).
+2. In **Startup**, set:
+   - **Startup File / Main Script**: \`bot.py\`
+   - **Requirements File**: \`requirements.txt\` (or install automatically on boot)
+3. Copy \`.env.example\` to \`.env\` and set \`BOT_TOKEN\`. Leave \`DATABASE_URL=sqlite+aiosqlite:///./tg_guardian.db\` and \`REDIS_URL=\` empty for instant zero-service startup on Fadehost (or plug in external PostgreSQL/Redis URLs later).
+4. Press **Start** — tables are created automatically on first run.
+
+## Optional: Local Docker
+\`\`\`bash
+cp .env.example .env
+# Edit BOT_TOKEN and DATABASE_URL password
+docker compose up -d --build
+docker compose exec bot alembic upgrade head
+\`\`\`
+
+## Optional: VPS / Oracle Cloud (Systemd)
+\`\`\`bash
+sudo apt update && sudo apt install -y python3.12 python3.12-venv postgresql redis-server
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+alembic upgrade head
+pytest -q
+sudo cp systemd/tg-guardian.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now tg-guardian
+\`\`\`
+
+## Security Posture
+- Never commit \`.env\` or hardcode bot tokens.
+- Verify native Telegram administrator permissions on every privileged command.
+- Prevent duplicate punishment races and never expose stack traces to Telegram chats.
+`,
+  },
+];

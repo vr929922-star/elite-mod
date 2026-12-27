@@ -1,0 +1,428 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, ChatMemberUpdated, ChatPermissions, Message
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession
+
+import time
+from database.repositories import GuardianRepository
+from handlers.commands import record_summary_message
+from keyboards.inline import captcha_keyboard
+from modules.antiflood.service import AntiFloodService
+from modules.antilink.service import AntiLinkService
+from modules.antiraid.service import AntiRaidService
+from modules.antispam.service import AntiSpamService
+from modules.captcha.service import CaptchaService
+from modules.englishonly.service import EnglishOnlyService
+from modules.filters.service import WordFilterService
+from modules.giveaway.service import giveaway_service
+from modules.logging.service import ModLogService
+from modules.warnings.service import WarningService
+from modules.welcome.service import WelcomeService
+from services.duration_parser import parse_duration
+from services.moderation_service import PunishmentExecutor
+from utils.permissions import is_user_admin
+
+router = Router(name="moderation")
+modlog = ModLogService()
+welcome_svc = WelcomeService()
+antilink_svc = AntiLinkService()
+english_svc = EnglishOnlyService()
+filter_svc = WordFilterService()
+warning_svc = WarningService()
+_english_notice_ts: dict[int, float] = {}
+
+
+def _parse_reason(text: str | None) -> str:
+    if not text:
+        return "No reason provided"
+    parts = text.split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else "No reason provided"
+
+
+@router.message(Command("warn"))
+async def cmd_warn(
+    message: Message, session: AsyncSession, redis: Redis, is_admin: bool
+) -> None:
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply("Reply to a member's message to issue a warning.")
+        return
+
+    target = message.reply_to_message.from_user
+    if await is_user_admin(message.bot, message.chat.id, target.id):
+        await message.reply("Cannot warn a group administrator.")
+        return
+
+    repo = GuardianRepository(session)
+    settings = await repo.get_or_create_group_settings(
+        message.chat.id, message.chat.title or "Group", message.chat.username
+    )
+    reason = _parse_reason(message.text)
+    outcome = await warning_svc.issue_warning(
+        session, settings, target.id, message.from_user.id, reason
+    )
+    executor = PunishmentExecutor(message.bot, redis)
+    await executor.apply(
+        chat_id=message.chat.id,
+        user_id=target.id,
+        action=outcome.escalation_action,
+        duration_sec=outcome.duration_sec,
+    )
+    await modlog.emit(
+        message.bot,
+        settings.log_channel_id,
+        group_id=message.chat.id,
+        action=outcome.escalation_action,
+        target_user_id=target.id,
+        target_username=target.username,
+        admin_id=message.from_user.id,
+        admin_label=message.from_user.username or message.from_user.first_name,
+        reason=f"{reason} ({outcome.active_count}/{outcome.limit})",
+    )
+    await message.reply(
+        f"Warning issued to {target.first_name} ({outcome.active_count}/{outcome.limit}). "
+        f"Action: <b>{outcome.escalation_action}</b>."
+    )
+
+
+@router.message(Command("warnings"))
+async def cmd_warnings(message: Message, session: AsyncSession) -> None:
+    target = message.reply_to_message.from_user if message.reply_to_message else message.from_user
+    if not target:
+        return
+    repo = GuardianRepository(session)
+    warns = await repo.list_active_warnings(message.chat.id, target.id)
+    if not warns:
+        await message.reply(f"{target.first_name} has 0 active warnings.")
+        return
+    lines = [f"<b>Active Warnings for {target.first_name} ({len(warns)})</b>"]
+    for idx, warn in enumerate(warns, start=1):
+        lines.append(f"{idx}. {warn.reason}")
+    await message.reply("\n".join(lines))
+
+
+@router.message(Command("resetwarns"))
+async def cmd_resetwarns(message: Message, session: AsyncSession, is_admin: bool) -> None:
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply("Reply to a member to reset warnings.")
+        return
+    target = message.reply_to_message.from_user
+    repo = GuardianRepository(session)
+    cleared = await repo.reset_warnings(message.chat.id, target.id)
+    await message.reply(f"Cleared {cleared} active warning(s) for {target.first_name}.")
+
+
+@router.message(Command("mute"))
+async def cmd_mute(
+    message: Message, session: AsyncSession, redis: Redis, is_admin: bool
+) -> None:
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply("Reply to a member to mute them.")
+        return
+    target = message.reply_to_message.from_user
+    if await is_user_admin(message.bot, message.chat.id, target.id):
+        await message.reply("Cannot mute an administrator.")
+        return
+
+    args = (message.text or "").split(maxsplit=2)
+    duration_sec = parse_duration(args[1]) if len(args) > 1 else None
+    reason = args[2] if len(args) > 2 else _parse_reason(message.text)
+
+    repo = GuardianRepository(session)
+    settings = await repo.get_or_create_group_settings(
+        message.chat.id, message.chat.title or "Group", message.chat.username
+    )
+    effective_sec = duration_sec or settings.default_mute_minutes * 60
+    await PunishmentExecutor(message.bot, redis).apply(
+        message.chat.id, target.id, "mute", effective_sec
+    )
+    await repo.record_moderation_action(
+        message.chat.id, target.id, message.from_user.id, "mute", reason, "manual", effective_sec
+    )
+    await modlog.emit(
+        message.bot,
+        settings.log_channel_id,
+        group_id=message.chat.id,
+        action="mute",
+        target_user_id=target.id,
+        target_username=target.username,
+        admin_id=message.from_user.id,
+        admin_label=message.from_user.username or message.from_user.first_name,
+        reason=reason,
+    )
+    await message.reply(f"Muted {target.first_name} for {effective_sec // 60}m.")
+
+
+@router.message(Command("unmute"))
+async def cmd_unmute(message: Message, is_admin: bool) -> None:
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply("Reply to a member to unmute them.")
+        return
+    target = message.reply_to_message.from_user
+    await message.bot.restrict_chat_member(
+        chat_id=message.chat.id,
+        user_id=target.id,
+        permissions=ChatPermissions(can_send_messages=True, can_send_other_messages=True),
+    )
+    await message.reply(f"Unmuted {target.first_name}.")
+
+
+@router.message(Command("ban"))
+async def cmd_ban(
+    message: Message, session: AsyncSession, redis: Redis, is_admin: bool
+) -> None:
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply("Reply to a member to ban them.")
+        return
+    target = message.reply_to_message.from_user
+    if await is_user_admin(message.bot, message.chat.id, target.id):
+        await message.reply("Cannot ban an administrator.")
+        return
+    reason = _parse_reason(message.text)
+    repo = GuardianRepository(session)
+    settings = await repo.get_or_create_group_settings(
+        message.chat.id, message.chat.title or "Group", message.chat.username
+    )
+    await PunishmentExecutor(message.bot, redis).apply(message.chat.id, target.id, "ban")
+    await repo.record_moderation_action(
+        message.chat.id, target.id, message.from_user.id, "ban", reason, "manual"
+    )
+    await modlog.emit(
+        message.bot,
+        settings.log_channel_id,
+        group_id=message.chat.id,
+        action="ban",
+        target_user_id=target.id,
+        target_username=target.username,
+        admin_id=message.from_user.id,
+        admin_label=message.from_user.username or message.from_user.first_name,
+        reason=reason,
+    )
+    await message.reply(f"Banned {target.first_name}.")
+
+
+@router.message(Command("unban"))
+async def cmd_unban(message: Message, is_admin: bool) -> None:
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.reply("Usage: /unban <user_id>")
+        return
+    user_id = int(parts[1])
+    await message.bot.unban_chat_member(
+        chat_id=message.chat.id, user_id=user_id, only_if_banned=True
+    )
+    await message.reply(f"Unbanned user ID <code>{user_id}</code>.")
+
+
+@router.message(Command("kick"))
+async def cmd_kick(
+    message: Message, session: AsyncSession, redis: Redis, is_admin: bool
+) -> None:
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.reply("Reply to a member to kick them.")
+        return
+    target = message.reply_to_message.from_user
+    if await is_user_admin(message.bot, message.chat.id, target.id):
+        await message.reply("Cannot kick an administrator.")
+        return
+    await PunishmentExecutor(message.bot, redis).apply(message.chat.id, target.id, "kick")
+    await message.reply(f"Kicked {target.first_name}.")
+
+
+@router.message(Command("purge"))
+async def cmd_purge(message: Message, is_admin: bool) -> None:
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    if not message.reply_to_message:
+        await message.reply("Reply to the oldest message to purge.")
+        return
+    start_id = message.reply_to_message.message_id
+    end_id = message.message_id
+    if end_id - start_id > 100:
+        await message.reply("Maximum purge batch is 100 messages.")
+        return
+    deleted = 0
+    for msg_id in range(start_id, end_id + 1):
+        try:
+            await message.bot.delete_message(message.chat.id, msg_id)
+            deleted += 1
+        except TelegramAPIError:
+            continue
+    note = await message.answer(f"Purged {deleted} message(s).")
+    await asyncio.sleep(3)
+    try:
+        await note.delete()
+    except TelegramAPIError:
+        pass
+
+
+@router.callback_query(F.data.startswith("captcha:"))
+async def cb_verify_captcha(
+    callback: CallbackQuery, session: AsyncSession
+) -> None:
+    _, token = callback.data.split(":", 1)
+    svc = CaptchaService(redis=None)  # type: ignore[arg-type]
+    ok = await svc.verify_token(
+        session, callback.message.chat.id, callback.from_user.id, token
+    )
+    if not ok:
+        await callback.answer("Invalid or expired verification challenge.", show_alert=True)
+        return
+    await callback.bot.restrict_chat_member(
+        chat_id=callback.message.chat.id,
+        user_id=callback.from_user.id,
+        permissions=ChatPermissions(can_send_messages=True, can_send_other_messages=True),
+    )
+    await callback.answer("Verification complete.")
+    await callback.message.delete()
+
+
+@router.message(F.chat.type.in_({"group", "supergroup"}))
+async def inspect_group_message(
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+) -> None:
+    if not message.from_user:
+        return
+
+    text = message.text or message.caption or ""
+    username = message.from_user.username or message.from_user.first_name
+
+    # ALL moderation restrictions are strictly bypassed for admins and owners
+    if is_admin:
+        if text:
+            record_summary_message(
+                message.chat.id, message.from_user.id, message.from_user.first_name, text
+            )
+            await giveaway_service.handle_message_lead(
+                message.bot, message.chat.id, message.from_user.id, username
+            )
+        return
+
+    repo = GuardianRepository(session)
+    settings = await repo.get_or_create_group_settings(
+        message.chat.id, message.chat.title or "Group", message.chat.username
+    )
+    if settings.chat_locked:
+        await message.delete()
+        return
+
+    # English-only enforcement: delete silently, warn without mention, ban at /setwarns limit
+    if settings.english_only_enabled and text:
+        lang = english_svc.inspect(text)
+        if lang.is_non_english:
+            try:
+                await message.delete()
+            except TelegramAPIError:
+                pass
+            outcome = await warning_svc.issue_warning(
+                session, settings, message.from_user.id, message.bot.id, "Speak english only"
+            )
+            if outcome.escalation_action != "warn":
+                await PunishmentExecutor(message.bot, redis).apply(
+                    chat_id=message.chat.id,
+                    user_id=message.from_user.id,
+                    action=outcome.escalation_action,
+                    duration_sec=outcome.duration_sec,
+                )
+            now = time.time()
+            if now - _english_notice_ts.get(message.chat.id, 0.0) > 4.0:
+                _english_notice_ts[message.chat.id] = now
+                await message.bot.send_message(message.chat.id, "⚠️ Warn: Speak english only.")
+            return
+
+    executor = PunishmentExecutor(message.bot, redis)
+
+    if settings.antiflood_enabled and redis is not None:
+        verdict = await AntiFloodService(redis).check_and_record(
+            message.chat.id,
+            message.from_user.id,
+            settings.antiflood_limit,
+            settings.antiflood_window_sec,
+        )
+        if verdict.exceeded:
+            await message.delete()
+            await executor.apply(
+                message.chat.id,
+                message.from_user.id,
+                settings.antiflood_action,
+                settings.default_mute_minutes * 60,
+            )
+            return
+
+    if settings.antilink_enabled:
+        allowed = await repo.list_allowed_domains(message.chat.id)
+        link_verdict = antilink_svc.inspect(text, allowed)
+        if link_verdict.blocked:
+            await message.delete()
+            await executor.apply(
+                message.chat.id,
+                message.from_user.id,
+                settings.antilink_action,
+                settings.default_mute_minutes * 60,
+            )
+            return
+
+    filters = await repo.list_word_filters(message.chat.id)
+    match = filter_svc.match(text, filters)
+    if match.matched:
+        await message.delete()
+        await executor.apply(
+            message.chat.id,
+            message.from_user.id,
+            match.action,
+            settings.default_mute_minutes * 60,
+        )
+        return
+
+    if settings.antispam_enabled and redis is not None:
+        spam = await AntiSpamService(redis).inspect(
+            message.chat.id,
+            message.from_user.id,
+            text,
+            settings.antispam_repeat_threshold,
+            settings.antispam_max_mentions,
+        )
+        if spam.flagged:
+            await message.delete()
+            await executor.apply(
+                message.chat.id,
+                message.from_user.id,
+                settings.antispam_action,
+                settings.default_mute_minutes * 60,
+            )
+            return
+
+    if text:
+        record_summary_message(
+            message.chat.id, message.from_user.id, message.from_user.first_name, text
+        )
+        await giveaway_service.handle_message_lead(
+            message.bot, message.chat.id, message.from_user.id, username
+        )

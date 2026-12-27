@@ -1,0 +1,47 @@
+# Elite Moderation (@elitemoderationbot)
+
+Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiogram 3, SQLite/PostgreSQL, SQLAlchemy 2, Alembic, and optional Redis.
+
+**Zero AI Moderation.** Every enforcement rule is transparent, deterministic, fast, and isolated per group. Admins and owners are exempt from all moderation restrictions.
+
+## Core Modules
+- **Owner Dashboard (`/dashboard`)**: Bot-owner-only list of all connected groups, protections, lock status, and inline Lock/Unlock controls.
+- **Giveaway Events (`/giveaway`, `/endgiveaway`)**: Group-owner-only King-of-the-Hill hold-the-lead events with live banner updates, lead-steal alerts, and automatic winner announcements.
+- **English-Only (`/englishonly on|off`)**: Deletes non-English and mixed-language messages silently without mentioning or warning the user.
+- **Chat Summary (`/summary`)**: Compact topic-grouped recap from offline to online with shared cooldown flood protection.
+- **Anti-Spam / Anti-Flood / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (`/captcha on|off`)**.
+- **Warnings & Punishments**: Flexible escalation (`warn` -> `warn` -> `mute` -> configurable overflow), duration parsing (`10m`, `2h`, `3d`).
+- **Logging**: Dedicated moderation log channel recording user ID, username, group ID, action, reason, admin, and UTC timestamp.
+
+## Quick Start (Fadehost — Python Container)
+1. Upload `tg_guardian.zip` in the Fadehost File Manager and extract into the server root (so `bot.py` and `requirements.txt` sit at top level).
+2. In **Startup**, set:
+   - **Startup File / Main Script**: `bot.py`
+   - **Requirements File**: `requirements.txt` (or install automatically on boot)
+3. Copy `.env.example` to `.env` and set `BOT_TOKEN`. Leave `DATABASE_URL=sqlite+aiosqlite:///./tg_guardian.db` and `REDIS_URL=` empty for instant zero-service startup on Fadehost (or plug in external PostgreSQL/Redis URLs later).
+4. Press **Start** — tables are created automatically on first run.
+
+## Optional: Local Docker
+```bash
+cp .env.example .env
+# Edit BOT_TOKEN and DATABASE_URL password
+docker compose up -d --build
+docker compose exec bot alembic upgrade head
+```
+
+## Optional: VPS / Oracle Cloud (Systemd)
+```bash
+sudo apt update && sudo apt install -y python3.12 python3.12-venv postgresql redis-server
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+alembic upgrade head
+pytest -q
+sudo cp systemd/tg-guardian.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now tg-guardian
+```
+
+## Security Posture
+- Never commit `.env` or hardcode bot tokens.
+- Verify native Telegram administrator permissions on every privileged command.
+- Prevent duplicate punishment races and never expose stack traces to Telegram chats.

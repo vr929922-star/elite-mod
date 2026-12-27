@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database.models import (
+    AdminLog,
+    AllowedDomain,
+    CaptchaSession,
+    Group,
+    GroupSettings,
+    ModerationAction,
+    RaidEvent,
+    User,
+    Warning,
+    WordFilter,
+)
+
+
+class GuardianRepository:
+    """All queries are parameterized via SQLAlchemy and scoped by group_id."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def upsert_user(
+        self,
+        user_id: int,
+        first_name: str,
+        username: str | None = None,
+        last_name: str | None = None,
+        is_bot: bool = False,
+    ) -> None:
+        user = await self.session.get(User, user_id)
+        now = datetime.now(timezone.utc)
+        if user is None:
+            self.session.add(
+                User(
+                    user_id=user_id,
+                    username=username,
+                    first_name=first_name,
+                    last_name=last_name,
+                    is_bot=is_bot,
+                    last_seen_at=now,
+                )
+            )
+        else:
+            user.username = username
+            user.first_name = first_name
+            user.last_name = last_name
+            user.last_seen_at = now
+        await self.session.flush()
+
+    async def list_groups_with_settings(self) -> list[tuple[Group, GroupSettings]]:
+        stmt = (
+            select(Group, GroupSettings)
+            .join(GroupSettings, Group.group_id == GroupSettings.group_id)
+            .where(Group.is_active.is_(True))
+            .order_by(Group.joined_at.desc())
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [(group, settings) for group, settings in rows]
+
+    async def get_or_create_group_settings(
+        self, group_id: int, title: str, username: str | None = None
+    ) -> GroupSettings:
+        group = await self.session.get(Group, group_id)
+        if group is None:
+            group = Group(group_id=group_id, title=title, username=username, is_active=True)
+            self.session.add(group)
+            await self.session.flush()
+        elif group.title != title or group.username != username:
+            group.title = title
+            group.username = username
+
+        settings = await self.session.get(GroupSettings, group_id)
+        if settings is None:
+            settings = GroupSettings(group_id=group_id)
+            self.session.add(settings)
+            await self.session.flush()
+        return settings
+
+    async def update_setting(
+        self, group_id: int, admin_id: int, key: str, value: object
+    ) -> GroupSettings:
+        settings = await self.session.get(GroupSettings, group_id)
+        if settings is None:
+            raise ValueError(f"Group {group_id} is not registered")
+        if not hasattr(settings, key):
+            raise ValueError(f"Unknown setting key: {key}")
+
+        old_value = getattr(settings, key)
+        setattr(settings, key, value)
+        self.session.add(
+            AdminLog(
+                group_id=group_id,
+                admin_user_id=admin_id,
+                setting_key=key,
+                old_value=str(old_value) if old_value is not None else None,
+                new_value=str(value) if value is not None else None,
+            )
+        )
+        await self.session.flush()
+        return settings
+
+    async def add_warning(
+        self,
+        group_id: int,
+        user_id: int,
+        issued_by: int,
+        reason: str,
+        expiry_hours: int,
+    ) -> tuple[Warning, int]:
+        expires_at = datetime.now(timezone.utc) + timedelta(hours=expiry_hours)
+        warn = Warning(
+            group_id=group_id,
+            user_id=user_id,
+            issued_by=issued_by,
+            reason=reason[:512],
+            is_active=True,
+            expires_at=expires_at,
+        )
+        self.session.add(warn)
+        await self.session.flush()
+        count = await self.count_active_warnings(group_id, user_id)
+        return warn, count
+
+    async def count_active_warnings(self, group_id: int, user_id: int) -> int:
+        now = datetime.now(timezone.utc)
+        stmt = select(func.count(Warning.id)).where(
+            Warning.group_id == group_id,
+            Warning.user_id == user_id,
+            Warning.is_active.is_(True),
+            Warning.expires_at > now,
+        )
+        result = await self.session.execute(stmt)
+        return int(result.scalar_one() or 0)
+
+    async def list_active_warnings(self, group_id: int, user_id: int) -> list[Warning]:
+        now = datetime.now(timezone.utc)
+        stmt = (
+            select(Warning)
+            .where(
+                Warning.group_id == group_id,
+                Warning.user_id == user_id,
+                Warning.is_active.is_(True),
+                Warning.expires_at > now,
+            )
+            .order_by(Warning.created_at.asc())
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def reset_warnings(self, group_id: int, user_id: int) -> int:
+        stmt = (
+            update(Warning)
+            .where(
+                Warning.group_id == group_id,
+                Warning.user_id == user_id,
+                Warning.is_active.is_(True),
+            )
+            .values(is_active=False)
+        )
+        result = await self.session.execute(stmt)
+        return int(result.rowcount or 0)
+
+    async def list_word_filters(self, group_id: int) -> list[WordFilter]:
+        stmt = (
+            select(WordFilter)
+            .where(WordFilter.group_id == group_id)
+            .order_by(WordFilter.pattern.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def add_word_filter(
+        self, group_id: int, pattern: str, action: str, added_by: int
+    ) -> WordFilter:
+        normalized = pattern.strip().lower()
+        existing = await self.session.execute(
+            select(WordFilter).where(
+                WordFilter.group_id == group_id, WordFilter.pattern == normalized
+            )
+        )
+        row = existing.scalar_one_or_none()
+        if row:
+            row.action = action
+            return row
+        row = WordFilter(
+            group_id=group_id, pattern=normalized, action=action, added_by=added_by
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return row
+
+    async def remove_word_filter(self, group_id: int, pattern: str) -> bool:
+        result = await self.session.execute(
+            delete(WordFilter).where(
+                WordFilter.group_id == group_id,
+                WordFilter.pattern == pattern.strip().lower(),
+            )
+        )
+        return (result.rowcount or 0) > 0
+
+    async def list_allowed_domains(self, group_id: int) -> list[str]:
+        stmt = (
+            select(AllowedDomain.domain)
+            .where(AllowedDomain.group_id == group_id)
+            .order_by(AllowedDomain.domain.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def add_allowed_domain(self, group_id: int, domain: str, added_by: int) -> None:
+        normalized = domain.strip().lower().lstrip(".")
+        existing = await self.session.execute(
+            select(AllowedDomain).where(
+                AllowedDomain.group_id == group_id, AllowedDomain.domain == normalized
+            )
+        )
+        if existing.scalar_one_or_none() is None:
+            self.session.add(
+                AllowedDomain(group_id=group_id, domain=normalized, added_by=added_by)
+            )
+            await self.session.flush()
+
+    async def remove_allowed_domain(self, group_id: int, domain: str) -> bool:
+        normalized = domain.strip().lower().lstrip(".")
+        result = await self.session.execute(
+            delete(AllowedDomain).where(
+                AllowedDomain.group_id == group_id,
+                AllowedDomain.domain == normalized,
+            )
+        )
+        return (result.rowcount or 0) > 0
+
+    async def record_moderation_action(
+        self,
+        group_id: int,
+        target_user_id: int,
+        admin_user_id: int,
+        action: str,
+        reason: str,
+        module: str = "manual",
+        duration_sec: int | None = None,
+    ) -> ModerationAction:
+        entry = ModerationAction(
+            group_id=group_id,
+            target_user_id=target_user_id,
+            admin_user_id=admin_user_id,
+            action=action,
+            reason=reason[:512],
+            module=module,
+            duration_sec=duration_sec,
+        )
+        self.session.add(entry)
+        await self.session.flush()
+        return entry
+
+    async def record_raid_event(
+        self,
+        group_id: int,
+        join_count: int,
+        window_sec: int,
+        lockdown_until: datetime,
+        triggered_captcha: bool,
+    ) -> RaidEvent:
+        event = RaidEvent(
+            group_id=group_id,
+            join_count=join_count,
+            window_sec=window_sec,
+            lockdown_until=lockdown_until,
+            triggered_captcha=triggered_captcha,
+        )
+        self.session.add(event)
+        await self.session.flush()
+        return event
+
+    async def create_captcha_session(
+        self,
+        group_id: int,
+        user_id: int,
+        token: str,
+        timeout_sec: int,
+        prompt_message_id: int | None = None,
+    ) -> CaptchaSession:
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=timeout_sec)
+        session = CaptchaSession(
+            group_id=group_id,
+            user_id=user_id,
+            token=token,
+            prompt_message_id=prompt_message_id,
+            status="pending",
+            expires_at=expires_at,
+        )
+        self.session.add(session)
+        await self.session.flush()
+        return session

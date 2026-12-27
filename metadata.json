@@ -1,0 +1,6 @@
+{
+  "name": "TG Guardian",
+  "description": "Deterministic Telegram group moderation bot platform built with Python 3.12, Aiogram 3, PostgreSQL, SQLAlchemy 2, Alembic, and Redis — featuring live command simulation, group configuration, schema explorer, test runner, and downloadable source repository.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
