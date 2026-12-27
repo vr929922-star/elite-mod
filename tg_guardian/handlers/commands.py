@@ -10,8 +10,9 @@ from aiogram.types import Message
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from config import get_settings
 from database.repositories import GuardianRepository
-from modules.summary.service import ChatSummaryService, SummaryEntry
+from modules.summary.service import ChatSummaryService, SummaryAIError, SummaryEntry
 from utils.auto_delete import schedule_auto_delete
 
 router = Router(name="commands")
@@ -129,7 +130,23 @@ async def cmd_summary(
         return
     entries = list(SUMMARY_BUFFERS.get(message.chat.id, ()))
     since_ts = USER_LAST_SEEN.get((message.chat.id, message.from_user.id), time.time() - 3600)
-    text = _summary_svc.summarize(entries, since_ts=since_ts, until_ts=time.time())
+    app_settings = get_settings()
+    try:
+        await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    except TelegramAPIError:
+        pass
+    try:
+        text = await _summary_svc.summarize_with_ai(
+            entries,
+            since_ts=since_ts,
+            api_key=app_settings.gemini_api_key.get_secret_value(),
+            model=app_settings.gemini_model,
+            until_ts=time.time(),
+        )
+    except SummaryAIError as exc:
+        await _summary_svc.release_cooldown(message.chat.id)
+        await message.reply(str(exc))
+        return
     await message.reply(text)
     USER_LAST_SEEN[(message.chat.id, message.from_user.id)] = time.time()
 

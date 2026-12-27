@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     default_raid_threshold: int = Field(default=8, ge=3, le=100)
     default_raid_window_sec: int = Field(default=10, ge=2, le=120)
 
+    # Optional AI summary (Gemini Interactions API — used only by /summary)
+    gemini_api_key: SecretStr = Field(default=SecretStr(""))
+    gemini_model: str = Field(default="gemini-helium")
+
     # Operational
     log_level: str = Field(default="INFO")
     health_host: str = Field(default="127.0.0.1")
