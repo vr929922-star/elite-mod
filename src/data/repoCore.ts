@@ -160,6 +160,7 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="unban", description="Unban user (@user or numeric ID)"),
     BotCommand(command="kick", description="Kick member (reply, @user, or ID)"),
     BotCommand(command="promote", description="Promote member to admin (optional title)"),
+    BotCommand(command="demote", description="Demote admin back to regular member"),
     BotCommand(command="purge", description="Delete messages from replied message"),
     BotCommand(command="antilink", description="Toggle URL and invite blocking"),
     BotCommand(command="antiflood", description="Toggle flood protection"),
@@ -590,7 +591,7 @@ Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiog
 ## Core Modules
 - **Owner Dashboard (\`/dashboard\`)**: Bot-owner-only list of all connected groups, protections, lock status, and inline Lock/Unlock controls.
 - **Giveaways & Star Gifts (\`/sendgifts\`, \`/pickgc\`, \`/starvault\`, \`/startdaily\`, \`/giveaway\`)**: Anyone in Telegram can send Star gifts (up to 100⭐ per gift) via \`/sendgifts\` in DM using Telegram's global user picker, forwarded messages, contacts, user IDs, or channels; group owners manage Star vaults and 1-day/live giveaways per connected group.
-- **Moderation & Auto-Clean**: \`/warn\`, \`/dwarn\`, \`/warns\`, \`/mute\`, \`/dmute\`, \`/unmute\`, \`/ban\`, \`/unban\`, \`/kick\`, \`/promote\`, \`/info\`, and \`/id\` work by reply, \`@username\`, or numeric user ID, displaying explicit reasons alongside warnings/bans and a one-tap \`Remove warn (admin only)\` button; admin/bot command messages auto-delete after 2 minutes.
+- **Moderation & Auto-Clean**: \`/warn\`, \`/dwarn\`, \`/warns\`, \`/mute\`, \`/dmute\`, \`/unmute\`, \`/ban\`, \`/unban\`, \`/kick\`, \`/promote\`, \`/demote\`, \`/info\`, and \`/id\` work by reply, \`@username\`, or numeric user ID, displaying explicit reasons alongside warnings/bans and a one-tap \`Remove warn (admin only)\` button; admin/bot command messages auto-delete after 2 minutes.
 - **AI Chat Summary (\`/summary\`)**: Recaps missed group messages via Gemini (\`GEMINI_API_KEY\` in \`.env\`, model \`gemini-helium\`) with shared cooldown flood protection.
 - **Anti-Spam / Anti-Flood (\`/setflood\`) / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (\`/captcha on|off\`)**.
 - **Warnings & Punishments**: Escalates to automatic **ban** when warnings hit the configured limit (\`warn_limit = 3\` default), clears warnings on ban, and parses durations (\`10m\`, \`2h\`, \`3d\`).

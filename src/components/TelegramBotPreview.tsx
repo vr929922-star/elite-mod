@@ -2487,6 +2487,27 @@ export default function TelegramBotPreview() {
         return;
       }
 
+      case '/demote': {
+        if (!requireAdmin()) return;
+        if (!targetUser) {
+          adminAutoReply('Reply to an admin or specify `@user` / `user_id` (e.g. `/demote @user`).');
+          return;
+        }
+        if (targetUser.role === 'owner') {
+          adminAutoReply('Cannot demote the group owner.');
+          return;
+        }
+        if (targetUser.role !== 'admin') {
+          adminAutoReply(`${formatMention(targetUser)} is not an administrator.`);
+          return;
+        }
+        const reasonText = resolvedTail ? resolvedTail.trim() : '';
+        const reasonBlock = reasonText ? `\n**Reason:**\n${reasonText}` : '';
+        emitLog(activeGroup.groupId, 'demote', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, reasonText || 'Demoted from admin');
+        botReply(activeGroup.groupId, `👤 ${formatMention(targetUser)} has been demoted by @${activeSender.username}!${reasonBlock}`, userMsgId);
+        return;
+      }
+
       case '/purge': {
         if (!requireAdmin()) return;
         if (!replyToId) {

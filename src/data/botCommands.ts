@@ -35,6 +35,7 @@ export const BOT_COMMANDS: BotCommandSpec[] = [
   { command: '/unban', usage: '/unban <@user|user_id>', description: 'Revoke ban by @username or user ID', adminOnly: true },
   { command: '/kick', usage: '/kick [@user|id] [reason]', description: 'Kick member without permanent ban', adminOnly: true },
   { command: '/promote', usage: '/promote [@user|id] [title]', description: 'Promote member to admin (optional title)', adminOnly: true },
+  { command: '/demote', usage: '/demote [@user|id] [reason]', description: 'Demote admin back to regular member', adminOnly: true },
   { command: '/purge', usage: '/purge', description: 'Delete messages from replied message', adminOnly: true },
   { command: '/antilink', usage: '/antilink on|off', description: 'Toggle URL and invite link blocking', adminOnly: true },
   { command: '/antiflood', usage: '/antiflood on|off', description: 'Toggle flood guard and view limit', adminOnly: true },

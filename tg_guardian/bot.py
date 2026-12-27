@@ -63,6 +63,7 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="unban", description="Unban user (@user or numeric ID)"),
     BotCommand(command="kick", description="Kick member (reply, @user, or ID)"),
     BotCommand(command="promote", description="Promote member to admin (optional title)"),
+    BotCommand(command="demote", description="Demote admin back to regular member"),
     BotCommand(command="purge", description="Delete messages from replied message"),
     BotCommand(command="antilink", description="Toggle URL and invite blocking"),
     BotCommand(command="antiflood", description="Toggle flood protection"),
