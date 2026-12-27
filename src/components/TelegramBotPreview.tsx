@@ -1777,12 +1777,32 @@ export default function TelegramBotPreview() {
       return;
     }
 
+    if (cmd === '/cancel') {
+      const hadWizard = Boolean(sendGiftsWizard || dailyWizard);
+      setSendGiftsWizard(null);
+      setDailyWizard(null);
+      if (isBotDm) {
+        setMessages((prev) => prev.filter((m) => m.groupId !== BOT_DM_ID));
+        botReply(
+          BOT_DM_ID,
+          hadWizard ? '✅ Cancelled and cleared all messages.' : 'Nothing active to cancel.'
+        );
+      } else {
+        botReply(
+          activeChatId,
+          hadWizard ? '✅ Cancelled your active bot DM setup.' : 'Nothing active to cancel.',
+          userMsgId
+        );
+      }
+      return;
+    }
+
     if (cmd === '/help') {
       botReply(
         activeChatId,
         `**@${BOT_USERNAME} Command Modules**\nSelect a category below to inspect commands:` +
           (isBotDm
-            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/starvault` `/startdaily` `/giveaway` `/endgiveaway`'
+            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/starvault` `/startdaily` `/giveaway` `/endgiveaway` `/cancel`'
             : ''),
         userMsgId,
         HelpButtons()
@@ -2447,6 +2467,23 @@ export default function TelegramBotPreview() {
         const kickReasonBlock = resolvedTail ? `\n**Reason:**\n${resolvedTail}` : '';
         emitLog(activeGroup.groupId, 'kick', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, resolvedTail || 'No reason provided');
         adminAutoReply(`👢 Kicked ${formatMention(targetUser)}.${kickReasonBlock}`);
+        return;
+      }
+
+      case '/promote': {
+        if (!requireAdmin()) return;
+        if (!targetUser) {
+          adminAutoReply('Reply to a member or specify `@user` / `user_id` (e.g. `/promote @user Moderator`).');
+          return;
+        }
+        if (targetUser.role === 'owner') {
+          adminAutoReply('Cannot promote the group owner.');
+          return;
+        }
+        const title = resolvedTail ? resolvedTail.trim().slice(0, 16) : '';
+        const titleNote = title ? `\n**Title:** ${title}` : '';
+        emitLog(activeGroup.groupId, 'promote', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, title ? `Title: ${title}` : 'Promoted to admin');
+        botReply(activeGroup.groupId, `👑 ${formatMention(targetUser)} has been promoted by @${activeSender.username}!${titleNote}`, userMsgId);
         return;
       }
 

@@ -75,6 +75,82 @@ GIVEAWAY_WIZARD: dict[int, dict[str, object]] = {}
 SEND_GIFTS_WIZARD: dict[int, dict[str, object]] = {}
 # {payload: order_dict}
 PENDING_SEND_GIFTS: dict[str, dict[str, object]] = {}
+# {user_id: [message_id, ...]} — tracks active wizard/invoice messages for /cancel cleanup
+USER_FLOW_MESSAGES: dict[int, list[int]] = {}
+
+
+def _track_msg(user_id: int, *msg_ids: int | None) -> None:
+    bucket = USER_FLOW_MESSAGES.setdefault(user_id, [])
+    for mid in msg_ids:
+        if isinstance(mid, int) and mid not in bucket:
+            bucket.append(mid)
+    if len(bucket) > 100:
+        del bucket[:-100]
+
+
+async def _reply_tracked(message: Message, text: str, **kwargs) -> Message:
+    sent = await message.reply(text, **kwargs)
+    if message.from_user and message.chat.type == "private":
+        _track_msg(message.from_user.id, message.message_id, sent.message_id)
+    return sent
+
+
+async def _delete_messages_safe(bot: Bot, chat_id: int, msg_ids: list[int]) -> int:
+    deleted = 0
+    seen: set[int] = set()
+    for mid in msg_ids:
+        if mid in seen:
+            continue
+        seen.add(mid)
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+            deleted += 1
+        except TelegramAPIError:
+            pass
+    return deleted
+
+
+def _schedule_delete_after(bot: Bot, chat_id: int, msg_id: int, delay_sec: float = 4.0) -> None:
+    async def _worker() -> None:
+        await asyncio.sleep(delay_sec)
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        except TelegramAPIError:
+            pass
+
+    asyncio.create_task(_worker())
+
+
+def _cancel_user_pending_orders(user_id: int) -> int:
+    removed = 0
+    for payload, order in list(PENDING_SEND_GIFTS.items()):
+        if int(order.get("sender_id", 0)) == user_id:
+            PENDING_SEND_GIFTS.pop(payload, None)
+            removed += 1
+    return removed
+
+
+async def _cancel_all_for_user(bot: Bot, user_id: int, dm_chat_id: int | None = None, extra_msg_ids: list[int] | None = None) -> tuple[bool, int]:
+    had_wizard = False
+    to_delete: list[int] = list(USER_FLOW_MESSAGES.pop(user_id, ()))
+    if extra_msg_ids:
+        to_delete.extend(extra_msg_ids)
+
+    sg = SEND_GIFTS_WIZARD.pop(user_id, None)
+    if sg is not None:
+        had_wizard = True
+        picker_id = sg.pop("picker_msg_id", None)
+        if isinstance(picker_id, int):
+            to_delete.append(picker_id)
+    if DAILY_WIZARD.pop(user_id, None) is not None:
+        had_wizard = True
+    if GIVEAWAY_WIZARD.pop(user_id, None) is not None:
+        had_wizard = True
+    cancelled_orders = _cancel_user_pending_orders(user_id)
+    deleted = 0
+    if dm_chat_id is not None and to_delete:
+        deleted = await _delete_messages_safe(bot, dm_chat_id, to_delete)
+    return (had_wizard or cancelled_orders > 0 or deleted > 0), deleted
 
 
 def _clear_other_wizards(user_id: int, keep: str | None = None) -> None:
@@ -652,7 +728,8 @@ async def cmd_giveaway(message: Message, session: AsyncSession) -> None:
             "duration_sec": 120,
             "prize": "300 stars",
         }
-        await message.reply(
+        await _reply_tracked(
+            message,
             f"🎁 <b>Launch a Live Giveaway</b> — {group_display}\n\n"
             f"Choose the giveaway competition mode:\n\n"
             f"• ⏳ <b>Staying Still:</b> Members message to take the lead. Hold without interruption to win!\n"
@@ -709,9 +786,19 @@ async def cb_giveaway_wizard(callback: CallbackQuery, session: AsyncSession) -> 
     _clear_other_wizards(user_id, keep="giveaway")
 
     if action == "cancel":
-        GIVEAWAY_WIZARD.pop(user_id, None)
-        await callback.message.edit_text("Giveaway setup cancelled.", reply_markup=None)
-        await callback.answer()
+        await _cancel_all_for_user(
+            callback.bot,
+            user_id,
+            dm_chat_id=callback.message.chat.id,
+            extra_msg_ids=[callback.message.message_id],
+        )
+        note = await callback.bot.send_message(
+            chat_id=callback.message.chat.id,
+            text="✅ Giveaway setup cancelled.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        _schedule_delete_after(callback.bot, callback.message.chat.id, note.message_id)
+        await callback.answer("Cancelled.")
         return
 
     try:
@@ -874,6 +961,7 @@ async def cb_giveaway_wizard(callback: CallbackQuery, session: AsyncSession) -> 
             await callback.answer(re.sub(r"<[^>]+>", "", text)[:190], show_alert=True)
             return
         GIVEAWAY_WIZARD.pop(user_id, None)
+        USER_FLOW_MESSAGES.pop(user_id, None)
         markup = owner_end_keyboard(ev.event_id) if ev else None
         await callback.message.edit_text(text, reply_markup=markup)
         await callback.answer("Giveaway launched!")
@@ -990,6 +1078,8 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
 
     if payload.startswith("sendgifts:"):
         order = PENDING_SEND_GIFTS.pop(payload, None)
+        if message.from_user:
+            USER_FLOW_MESSAGES.pop(message.from_user.id, None)
         if not order:
             await message.reply(
                 "⭐ Payment received, but this /sendgifts session expired. Contact the bot owner."
@@ -1139,7 +1229,8 @@ async def cmd_start_daily(message: Message, session: AsyncSession) -> None:
         "gift_id": None,
         "comment": "",
     }
-    await message.reply(
+    await _reply_tracked(
+        message,
         f"🎁 <b>Step 1/4 — Winners</b> ({group_display})\n"
         f"How many <b>top chatters</b> should win today's 1-day giveaway?\n"
         f"<i>Tap a button below or type any number from 1 to {MAX_DAILY_WINNERS}.</i>",
@@ -1158,9 +1249,19 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
     action = parts[1]
 
     if action == "cancel":
-        DAILY_WIZARD.pop(user_id, None)
-        await callback.message.edit_text("Daily giveaway setup cancelled.", reply_markup=None)
-        await callback.answer()
+        await _cancel_all_for_user(
+            callback.bot,
+            user_id,
+            dm_chat_id=callback.message.chat.id,
+            extra_msg_ids=[callback.message.message_id],
+        )
+        note = await callback.bot.send_message(
+            chat_id=callback.message.chat.id,
+            text="✅ Daily giveaway setup cancelled.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        _schedule_delete_after(callback.bot, callback.message.chat.id, note.message_id)
+        await callback.answer("Cancelled.")
         return
 
     try:
@@ -1309,6 +1410,7 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
         cfg.daily_last_payout_day = f"r:{utc_day_key()}"
         await session.flush()
         DAILY_WIZARD.pop(user_id, None)
+        USER_FLOW_MESSAGES.pop(user_id, None)
         text = await _format_vault_text(callback.bot, session, group_id)
         await callback.message.edit_text(
             f"🚀 <b>1-Day Giveaway Launched!</b>\n"
@@ -1495,6 +1597,7 @@ async def _send_picker_helper(
             reply_markup=_sendgifts_pick_users_keyboard(rec_count),
         )
         wiz["picker_msg_id"] = helper.message_id
+        _track_msg(chat_id, helper.message_id)
     except TelegramAPIError:
         pass
 
@@ -1791,12 +1894,55 @@ async def start_sendgifts_flow(message: Message) -> None:
         "comment": "",
         "resolved_targets": [],
     }
-    await message.reply(
+    await _reply_tracked(
+        message,
         f"🎁 <b>Send Telegram Star Gifts</b> (Up to {MAX_GIFT_STARS}⭐ per gift)\n\n"
         f"<b>Step 1/6 — How Many Recipients?</b> (1 to {MAX_SENDGIFT_RECIPIENTS})\n"
         f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>",
         reply_markup=_sendgifts_recipients_keyboard(),
     )
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message) -> None:
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    if message.chat.type == "private":
+        had_active, _ = await _cancel_all_for_user(
+            message.bot,
+            user_id,
+            dm_chat_id=message.chat.id,
+            extra_msg_ids=[message.message_id],
+        )
+        text = (
+            "✅ Cancelled and cleared all messages."
+            if had_active
+            else "Nothing active to cancel."
+        )
+        note = await message.bot.send_message(
+            chat_id=message.chat.id,
+            text=text,
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        _schedule_delete_after(message.bot, message.chat.id, note.message_id, 4.0)
+        return
+
+    had_dm_wizard, _ = await _cancel_all_for_user(
+        message.bot,
+        user_id,
+        dm_chat_id=user_id,
+    )
+    try:
+        await message.delete()
+    except TelegramAPIError:
+        pass
+    note = await message.answer(
+        "✅ Cancelled your active bot DM setup."
+        if had_dm_wizard
+        else "Nothing active to cancel."
+    )
+    _schedule_delete_after(message.bot, message.chat.id, note.message_id, 4.0)
 
 
 @router.message(Command("sendgifts"))
@@ -1837,11 +1983,19 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
     action = parts[1]
 
     if action == "cancel":
-        old_wiz = SEND_GIFTS_WIZARD.pop(user_id, None)
-        if old_wiz:
-            await _clear_picker_helper(callback.bot, callback.message.chat.id, old_wiz)
-        await callback.message.edit_text("Gift sending cancelled.", reply_markup=None)
-        await callback.answer()
+        await _cancel_all_for_user(
+            callback.bot,
+            user_id,
+            dm_chat_id=callback.message.chat.id,
+            extra_msg_ids=[callback.message.message_id],
+        )
+        note = await callback.bot.send_message(
+            chat_id=callback.message.chat.id,
+            text="✅ Gift sending cancelled.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        _schedule_delete_after(callback.bot, callback.message.chat.id, note.message_id)
+        await callback.answer("Cancelled.")
         return
 
     wiz = SEND_GIFTS_WIZARD.setdefault(
@@ -2031,7 +2185,7 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
         }
         fee_desc = f" (incl. {fee_stars}⭐ fee)" if fee_stars > 0 else " (no fee)"
         try:
-            await callback.bot.send_invoice(
+            invoice_msg = await callback.bot.send_invoice(
                 chat_id=callback.message.chat.id,
                 title=f"Send {rec_count * gifts_each}× {gift_label}",
                 description=f"Send {gifts_each}× {gift_label} to {rec_count} recipient(s){fee_desc} via @elitemoderationbot.",
@@ -2045,6 +2199,7 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
                     )
                 ],
             )
+            _track_msg(user_id, invoice_msg.message_id)
         except TelegramAPIError as exc:
             PENDING_SEND_GIFTS.pop(payload, None)
             await callback.answer(f"Invoice failed: {str(exc)[:120]}", show_alert=True)
@@ -2070,7 +2225,7 @@ async def _accept_sendgifts_batch(
         _merge_gift_targets(existing, batch) if existing else batch
     )
     if len(merged) > MAX_SENDGIFT_RECIPIENTS:
-        await message.reply(f"Maximum {MAX_SENDGIFT_RECIPIENTS} recipients per batch.")
+        await _reply_tracked(message, f"Maximum {MAX_SENDGIFT_RECIPIENTS} recipients per batch.")
         return
 
     wiz_sg["resolved_targets"] = merged
@@ -2079,11 +2234,11 @@ async def _accept_sendgifts_batch(
         wiz_sg["step"] = "comment"
         await _clear_picker_helper(message.bot, message.chat.id, wiz_sg)
         text, markup = _sendgifts_comment_prompt(wiz_sg)
-        await message.reply(text, reply_markup=markup)
+        await _reply_tracked(message, text, reply_markup=markup)
         return
 
     text, markup = _sendgifts_targets_prompt(wiz_sg)
-    await message.reply(text, reply_markup=markup)
+    await _reply_tracked(message, text, reply_markup=markup)
 
 
 @router.message(F.chat.type == "private", F.users_shared)
@@ -2109,7 +2264,7 @@ async def handle_sendgifts_users_shared(message: Message, session: AsyncSession)
         label = f"@{uname}" if uname else (fname or f"ID {u.user_id}")
         batch.append((u.user_id, label))
     if not batch:
-        await message.reply("Select at least one Telegram user.")
+        await _reply_tracked(message, "Select at least one Telegram user.")
         return
     await _accept_sendgifts_batch(message, wiz_sg, batch)
 
@@ -2121,12 +2276,13 @@ async def handle_sendgifts_forwarded(message: Message, session: AsyncSession) ->
     wiz_sg = SEND_GIFTS_WIZARD.get(message.from_user.id)
     if not wiz_sg or wiz_sg.get("step") != "targets":
         return
+    _track_msg(message.from_user.id, message.message_id)
     repo = GuardianRepository(session)
     origin = message.forward_origin
     if isinstance(origin, MessageOriginUser):
         u = origin.sender_user
         if u.is_bot:
-            await message.reply("Bots cannot receive Telegram Star gifts. Pick a regular user.")
+            await _reply_tracked(message, "Bots cannot receive Telegram Star gifts. Pick a regular user.")
             return
         await repo.upsert_user(
             user_id=u.id,
@@ -2144,12 +2300,13 @@ async def handle_sendgifts_forwarded(message: Message, session: AsyncSession) ->
         await _accept_sendgifts_batch(message, wiz_sg, [(target_id, label)])
         return
     if isinstance(origin, MessageOriginHiddenUser):
-        await message.reply(
+        await _reply_tracked(
+            message,
             "That user hides forwarded profile links in Privacy Settings.\n"
             "Tap <b>👤 Pick Any Telegram User(s)</b> below or paste their numeric user ID."
         )
         return
-    await message.reply("Forward a message from a Telegram user or channel to add them as a recipient.")
+    await _reply_tracked(message, "Forward a message from a Telegram user or channel to add them as a recipient.")
 
 
 @router.message(F.chat.type == "private", F.contact)
@@ -2159,9 +2316,11 @@ async def handle_sendgifts_contact(message: Message, session: AsyncSession) -> N
     wiz_sg = SEND_GIFTS_WIZARD.get(message.from_user.id)
     if not wiz_sg or wiz_sg.get("step") != "targets":
         return
+    _track_msg(message.from_user.id, message.message_id)
     c = message.contact
     if not c.user_id:
-        await message.reply(
+        await _reply_tracked(
+            message,
             "That contact does not include a Telegram user ID.\n"
             "Tap <b>👤 Pick Any Telegram User(s)</b> below to select them."
         )
@@ -2189,14 +2348,16 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         sg_step = str(wiz_sg.get("step"))
         if sg_step == "recipients":
             if not raw.isdigit() or int(raw) < 1 or int(raw) > MAX_SENDGIFT_RECIPIENTS:
-                await message.reply(
+                await _reply_tracked(
+                    message,
                     f"Enter a valid number of recipients between 1 and {MAX_SENDGIFT_RECIPIENTS}."
                 )
                 return
             count = int(raw)
             wiz_sg["recipients_count"] = count
             wiz_sg["step"] = "count"
-            await message.reply(
+            await _reply_tracked(
+                message,
                 f"🎁 <b>Step 2/6 — Gifts per Recipient</b>\n\n"
                 f"• <b>Recipients:</b> {count}\n"
                 f"How many gifts should each recipient get? (Tap or type 1–{MAX_SENDGIFT_PER_USER})",
@@ -2206,14 +2367,16 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
 
         if sg_step == "count":
             if not raw.isdigit() or int(raw) < 1 or int(raw) > MAX_SENDGIFT_PER_USER:
-                await message.reply(
+                await _reply_tracked(
+                    message,
                     f"Enter a valid number of gifts per recipient between 1 and {MAX_SENDGIFT_PER_USER}."
                 )
                 return
             cnt = int(raw)
             wiz_sg["gifts_per_recipient"] = cnt
             wiz_sg["step"] = "gift"
-            await message.reply(
+            await _reply_tracked(
+                message,
                 f"🎁 <b>Step 3/6 — Choose Star Gift</b>\n\n"
                 f"• <b>Recipients:</b> {wiz_sg.get('recipients_count')} · <b>Gifts Each:</b> {cnt}\n\n"
                 f"Select a gift below (up to <b>{MAX_GIFT_STARS}⭐</b>) or type a custom Star amount (1–{MAX_GIFT_STARS}):",
@@ -2224,14 +2387,14 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         if sg_step == "gift":
             label, cost, gift_id, err = resolve_gift_spec(raw)
             if err or not label:
-                await message.reply(err or f"Pick a gift or enter 1–{MAX_GIFT_STARS}.")
+                await _reply_tracked(message, err or f"Pick a gift or enter 1–{MAX_GIFT_STARS}.")
                 return
             wiz_sg["gift_label"] = label
             wiz_sg["gift_cost"] = cost
             wiz_sg["gift_id"] = gift_id
             wiz_sg["step"] = "targets"
             text, markup = _sendgifts_targets_prompt(wiz_sg)
-            await message.reply(text, reply_markup=markup)
+            await _reply_tracked(message, text, reply_markup=markup)
             await _send_picker_helper(message.bot, message.chat.id, wiz_sg)
             return
 
@@ -2245,7 +2408,8 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                     wiz_sg["resolved_targets"] = _merge_gift_targets(
                         list(wiz_sg.get("resolved_targets") or []), resolved  # type: ignore[arg-type]
                     )
-                await message.reply(
+                await _reply_tracked(
+                    message,
                     f"⚠️ Telegram didn't expose user ID for: {bad}\n\n"
                     "Tap <b>👤 Pick Any Telegram User(s)</b> at the bottom to pick them directly from anywhere on Telegram, "
                     "forward any message from them, share their contact, or paste their numeric user ID.",
@@ -2253,7 +2417,8 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 await _send_picker_helper(message.bot, message.chat.id, wiz_sg)
                 return
             if not resolved:
-                await message.reply(
+                await _reply_tracked(
+                    message,
                     "Send at least one numeric user ID / @username, forward a message, "
                     "or tap <b>👤 Pick Any Telegram User(s)</b> below."
                 )
@@ -2267,7 +2432,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             )
             wiz_sg["step"] = "ready"
             text, markup = _sendgifts_payment_prompt(wiz_sg)
-            await message.reply(text, reply_markup=markup)
+            await _reply_tracked(message, text, reply_markup=markup)
             return
         return
 
@@ -2281,12 +2446,13 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         if gw_step == "dur":
             parsed = parse_duration(raw)
             if not parsed or parsed < 10:
-                await message.reply("Enter a valid duration (e.g. 45s, 90s, 2m, 1h, 3h).")
+                await _reply_tracked(message, "Enter a valid duration (e.g. 45s, 90s, 2m, 1h, 3h).")
                 return
             wiz_gw["duration_sec"] = parsed
             wiz_gw["step"] = "prize"
             mode_label = "⏳ Staying Still" if wiz_gw.get("mode") == "still" else "🏁 Chat Race"
-            await message.reply(
+            await _reply_tracked(
+                message,
                 f"🎁 <b>Step 3/3 — Choose Prize</b> ({group_display})\n"
                 f"<b>Mode:</b> {mode_label}\n"
                 f"<b>Duration:</b> {format_short(parsed)}\n\n"
@@ -2305,7 +2471,8 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 else "🏁 Chat Race (Most Messages)"
             )
             dur_label = format_short(int(wiz_gw.get("duration_sec", 120)))
-            await message.reply(
+            await _reply_tracked(
+                message,
                 f"🚀 <b>Confirm &amp; Launch Giveaway</b>\n\n"
                 f"• <b>Connected:</b> {group_display}\n"
                 f"• <b>Mode:</b> {mode_label}\n"
@@ -2328,12 +2495,13 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
 
     if step == "winners":
         if not raw.isdigit() or int(raw) < 1 or int(raw) > MAX_DAILY_WINNERS:
-            await message.reply(f"Enter a number between 1 and {MAX_DAILY_WINNERS}.")
+            await _reply_tracked(message, f"Enter a number between 1 and {MAX_DAILY_WINNERS}.")
             return
         top_n = int(raw)
         wiz["top_n"] = top_n
         wiz["step"] = "gift"
-        await message.reply(
+        await _reply_tracked(
+            message,
             f"🎁 <b>Step 2/4 — Select Gift</b> ({group_display})\n"
             f"<b>Winners:</b> Top <b>{top_n}</b> chatters\n\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS} Stars</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
@@ -2344,13 +2512,14 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
     if step == "gift":
         label, cost, gift_id, err = resolve_gift_spec(raw)
         if err or not label:
-            await message.reply(err or f"Pick a gift or enter 1–{MAX_GIFT_STARS}.")
+            await _reply_tracked(message, err or f"Pick a gift or enter 1–{MAX_GIFT_STARS}.")
             return
         wiz["gift_label"] = label
         wiz["gift_cost"] = cost
         wiz["gift_id"] = gift_id
         wiz["step"] = "comment"
-        await message.reply(
+        await _reply_tracked(
+            message,
             f"💬 <b>Step 3/4 — Gift Comment</b> ({group_display})\n"
             f"<b>Winners:</b> Top <b>{wiz['top_n']}</b> · <b>Gift:</b> {html.escape(label)}\n\n"
             f"Would you like to include a custom message with each delivered gift?",
@@ -2367,4 +2536,4 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         pair = await repo.get_group_with_settings(group_id)
         bal = pair[1].star_balance if pair else 0
         text, markup = _format_deposit_step(group_display, wiz, bal)
-        await message.reply(text, reply_markup=markup)
+        await _reply_tracked(message, text, reply_markup=markup)

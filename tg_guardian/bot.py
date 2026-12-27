@@ -62,6 +62,7 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="ban", description="Ban member (reply, @user, or ID)"),
     BotCommand(command="unban", description="Unban user (@user or numeric ID)"),
     BotCommand(command="kick", description="Kick member (reply, @user, or ID)"),
+    BotCommand(command="promote", description="Promote member to admin (optional title)"),
     BotCommand(command="purge", description="Delete messages from replied message"),
     BotCommand(command="antilink", description="Toggle URL and invite blocking"),
     BotCommand(command="antiflood", description="Toggle flood protection"),
@@ -84,6 +85,7 @@ PRIVATE_COMMANDS = [
     BotCommand(command="giveaway", description="Start live hold-the-lead or race event"),
     BotCommand(command="endgiveaway", description="Stop active live event"),
     BotCommand(command="sendgifts", description="Send Telegram Star gifts (up to 100⭐)"),
+    BotCommand(command="cancel", description="Cancel active setup and delete messages"),
     BotCommand(command="dashboard", description="Bot owner connected groups dashboard"),
     BotCommand(command="id", description="Get your Telegram user ID"),
 ]

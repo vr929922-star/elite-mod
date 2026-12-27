@@ -31,7 +31,7 @@ from services.duration_parser import parse_duration
 from services.moderation_service import PunishmentExecutor
 from utils.auto_delete import schedule_auto_delete
 from utils.ephemeral import delete_ephemeral_or_normal, send_ephemeral_message
-from utils.permissions import is_user_admin
+from utils.permissions import can_promote_members, is_user_admin
 
 logger = logging.getLogger("tg_guardian.moderation")
 router = Router(name="moderation")
@@ -785,6 +785,166 @@ async def cmd_kick(
         )
     reason_block = f"\n<b>Reason:</b>\n{html.escape(tail)}" if tail else ""
     await _reply_admin_auto_delete(message, f"👢 Kicked {mention}.{reason_block}")
+
+
+@router.message(Command("promote"))
+async def cmd_promote(
+    message: Message, session: AsyncSession, is_admin: bool
+) -> None:
+    if message.chat.type == "private" or not message.from_user:
+        await message.reply("Use /promote inside a Telegram group.")
+        return
+
+    is_anon_group_admin = (
+        message.sender_chat is not None
+        and message.sender_chat.id == message.chat.id
+        and message.from_user.id == 1087968824
+    )
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    if not is_anon_group_admin and not await can_promote_members(
+        message.bot, message.chat.id, message.from_user.id
+    ):
+        await _reply_admin_auto_delete(
+            message,
+            "You need the <b>Add New Admins</b> permission to promote members.",
+        )
+        return
+
+    target, tail, err_hint = await _resolve_target_and_args(message, session)
+    if not target:
+        await _reply_admin_auto_delete(
+            message,
+            err_hint
+            or "Reply to a member or specify @username / user ID (e.g. /promote @user Moderator).",
+        )
+        return
+    if target.user_id == message.bot.id:
+        await _reply_admin_auto_delete(message, "I am already an administrator.")
+        return
+
+    mention = format_user_mention(target.user_id, target.first_name, target.username)
+    admin_mention = (
+        "Anonymous Admin"
+        if is_anon_group_admin
+        else format_user_mention(
+            message.from_user.id, message.from_user.first_name, message.from_user.username
+        )
+    )
+    custom_title = tail.strip()[:16] if tail else ""
+
+    try:
+        bot_member = await message.bot.get_chat_member(message.chat.id, message.bot.id)
+    except TelegramAPIError as exc:
+        await _reply_admin_auto_delete(
+            message, f"⚠️ Could not verify my permissions: {html.escape(str(exc))}"
+        )
+        return
+    if bot_member.status != ChatMemberStatus.ADMINISTRATOR or not bool(
+        getattr(bot_member, "can_promote_members", False)
+    ):
+        await _reply_admin_auto_delete(
+            message,
+            "⚠️ I need the <b>Add New Admins</b> permission to promote members.",
+        )
+        return
+
+    target_status = None
+    try:
+        target_member = await message.bot.get_chat_member(message.chat.id, target.user_id)
+        target_status = target_member.status
+    except TelegramAPIError:
+        pass
+
+    if target_status == ChatMemberStatus.CREATOR:
+        await _reply_admin_auto_delete(message, "Cannot promote the group owner.")
+        return
+    if target_status == ChatMemberStatus.KICKED:
+        await _reply_admin_auto_delete(
+            message, f"{mention} is banned. Unban them first before promoting."
+        )
+        return
+    if target_status == ChatMemberStatus.ADMINISTRATOR:
+        if custom_title:
+            try:
+                await message.bot.set_chat_administrator_custom_title(
+                    chat_id=message.chat.id,
+                    user_id=target.user_id,
+                    custom_title=custom_title,
+                )
+                await message.reply(
+                    f"👑 Updated {mention}'s admin title to <b>{html.escape(custom_title)}</b>."
+                )
+            except TelegramAPIError as exc:
+                await _reply_admin_auto_delete(
+                    message,
+                    f"⚠️ {mention} is already an admin, and I couldn't update their title: {html.escape(str(exc))}",
+                )
+        else:
+            await _reply_admin_auto_delete(message, f"{mention} is already an administrator.")
+        return
+
+    promote_kwargs: dict[str, bool] = {
+        "is_anonymous": False,
+        "can_manage_chat": True,
+        "can_delete_messages": bool(getattr(bot_member, "can_delete_messages", False)),
+        "can_restrict_members": bool(getattr(bot_member, "can_restrict_members", False)),
+        "can_invite_users": bool(getattr(bot_member, "can_invite_users", False)),
+        "can_pin_messages": bool(getattr(bot_member, "can_pin_messages", False)),
+        "can_manage_video_chats": bool(getattr(bot_member, "can_manage_video_chats", False)),
+        "can_promote_members": False,
+    }
+    if bool(getattr(message.chat, "is_forum", False)):
+        promote_kwargs["can_manage_topics"] = bool(getattr(bot_member, "can_manage_topics", False))
+
+    try:
+        await message.bot.promote_chat_member(
+            chat_id=message.chat.id,
+            user_id=target.user_id,
+            **promote_kwargs,
+        )
+    except TelegramAPIError as exc:
+        await _reply_admin_auto_delete(
+            message, f"⚠️ Could not promote {mention}: {html.escape(str(exc))}"
+        )
+        return
+
+    title_note = ""
+    if custom_title:
+        try:
+            await message.bot.set_chat_administrator_custom_title(
+                chat_id=message.chat.id,
+                user_id=target.user_id,
+                custom_title=custom_title,
+            )
+            title_note = f"\n<b>Title:</b> {html.escape(custom_title)}"
+        except TelegramAPIError:
+            title_note = "\n<i>(Promoted, but Telegram didn't allow setting that custom title.)</i>"
+
+    repo = GuardianRepository(session)
+    settings = await repo.get_or_create_group_settings(
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
+    )
+    reason = f"Title: {custom_title}" if custom_title else "Promoted to admin"
+    await repo.record_moderation_action(
+        message.chat.id, target.user_id, message.from_user.id, "promote", reason, "manual"
+    )
+    await modlog.emit(
+        message.bot,
+        settings.log_channel_id,
+        group_id=message.chat.id,
+        action="promote",
+        target_user_id=target.user_id,
+        target_username=target.username,
+        admin_id=message.from_user.id,
+        admin_label="Anonymous Admin" if is_anon_group_admin else (message.from_user.username or message.from_user.first_name),
+        reason=reason,
+    )
+    await message.reply(f"👑 {mention} has been promoted by {admin_mention}!{title_note}")
 
 
 @router.message(Command("purge"))
