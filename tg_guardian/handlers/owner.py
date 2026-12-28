@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import get_settings
 from database.repositories import GuardianRepository
+from modules.giveaway.daily_stars import format_race_remaining
 from modules.giveaway.service import giveaway_service
 
 router = Router(name="owner")
@@ -237,10 +238,10 @@ async def _render_giveaways_tab(repo: GuardianRepository) -> tuple[str, InlineKe
     else:
         for idx, (grp, cfg) in enumerate(active_daily, start=1):
             gname = html.escape((grp.title or str(grp.group_id))[:28])
-            sched = html.escape((cfg.daily_last_payout_day or "Today").removeprefix("r:"))
+            sched = html.escape(format_race_remaining(cfg.daily_last_payout_day))
             lines.append(
                 f"{idx}. <b>{gname}</b> (<code>{grp.group_id}</code>)\n"
-                f"   • {html.escape(cfg.daily_gift_label)} × Top {cfg.daily_top_n} · Vault: {cfg.star_balance}⭐ · Day: {sched}"
+                f"   • {html.escape(cfg.daily_gift_label)} × Top {cfg.daily_top_n} · Vault: {cfg.star_balance}⭐ · Ends: {sched}"
             )
 
     return "\n".join(lines), _dashboard_nav_keyboard("giveaways")

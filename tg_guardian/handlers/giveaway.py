@@ -37,12 +37,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.models import GiftAirdrop, GiftAirdropClaim, Group, GroupSettings
 from database.repositories import GuardianRepository
 from modules.giveaway.daily_stars import (
+    DAILY_RACE_DURATION_SEC,
     GIFT_PRESETS,
     MAX_DAILY_WINNERS,
     MAX_GIFT_COMMENT_LEN,
     MAX_GIFT_STARS,
     deliver_daily_payout,
+    format_race_remaining,
     get_gift_menu_items,
+    make_race_marker,
     pick_available_gift_id,
     preferred_emoji_from_label,
     resolve_gift_choice,
@@ -697,14 +700,16 @@ async def _format_vault_text(
         group_display = html.escape(fallback_title)
 
     repo = GuardianRepository(session)
-    leaders = await repo.get_top_chatters(group_id, utc_day_key(), limit=5)
+    is_24h_race = cfg.daily_giveaway_enabled and (cfg.daily_last_payout_day or "").startswith("t:")
+    board_key = cfg.daily_last_payout_day if is_24h_race else utc_day_key()
+    leaders = await repo.get_top_chatters(group_id, board_key or utc_day_key(), limit=5)
     if leaders:
         board = "\n".join(
             f"{idx}. @{html.escape(r.username) if r.username else html.escape(r.first_name)} — <b>{r.message_count}</b> msgs"
             for idx, r in enumerate(leaders, start=1)
         )
     else:
-        board = "No clean chat messages recorded today yet."
+        board = "No clean chat messages recorded in this race yet." if is_24h_race else "No clean chat messages recorded today yet."
 
     if cfg.daily_giveaway_enabled:
         comment_display = (
@@ -712,8 +717,9 @@ async def _format_vault_text(
             if (cfg.daily_gift_comment or "").strip()
             else "<i>(none — normal gift)</i>"
         )
+        ends_txt = html.escape(format_race_remaining(cfg.daily_last_payout_day))
         daily = (
-            f"<b>Status:</b> Active today <i>(1-day run)</i>\n"
+            f"<b>Status:</b> Active <i>(24-hour race · {ends_txt})</i>\n"
             f"<b>Prize:</b> Top <b>{cfg.daily_top_n}</b> (1–20) · {html.escape(cfg.daily_gift_label)}\n"
             f"<b>Comment:</b> {comment_display}\n"
             f"<b>Required:</b> <b>{cfg.daily_top_n * cfg.daily_gift_cost} Stars</b>"
@@ -721,12 +727,13 @@ async def _format_vault_text(
     else:
         daily = "<b>Status:</b> Inactive <i>(tap Start 1-Day Giveaway below)</i>"
 
+    board_title = "24-Hour Race Leaderboard:" if is_24h_race else "Today's Top Chatters:"
     return (
         f"⭐ <b>Daily Top-Chatter Giveaway</b>\n"
         f"<b>Connected:</b> {group_display}\n"
         f"💰 <b>Stored Balance:</b> <b>{cfg.star_balance} Stars</b>\n"
         f"{daily}\n\n"
-        f"<b>Today's Top Chatters:</b>\n{board}"
+        f"<b>{board_title}</b>\n{board}"
     )
 
 
@@ -1854,13 +1861,15 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
             shortfall = required - cfg.star_balance
             await callback.answer(f"Deposit {shortfall} more Stars first.", show_alert=True)
             return
+        now_utc = datetime.now(timezone.utc)
+        end_dt = now_utc + timedelta(seconds=DAILY_RACE_DURATION_SEC)
         cfg.daily_giveaway_enabled = True
         cfg.daily_top_n = top_n
         cfg.daily_gift_label = str(wiz["gift_label"])
         cfg.daily_gift_cost = cost
         cfg.daily_gift_id = wiz.get("gift_id")  # type: ignore[assignment]
         cfg.daily_gift_comment = str(wiz.get("comment") or "")[:MAX_GIFT_COMMENT_LEN]
-        cfg.daily_last_payout_day = f"r:{utc_day_key()}"
+        cfg.daily_last_payout_day = make_race_marker(now_utc)
         await session.flush()
         DAILY_WIZARD.pop(user_id, None)
         USER_FLOW_MESSAGES.pop(user_id, None)
@@ -1874,9 +1883,9 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
             announce = await callback.bot.send_message(
                 chat_id=group_id,
                 text=(
-                    f"🏁 <b>Daily Race Started!</b>\n\n"
+                    f"🏁 <b>Daily Race Started! (24 Hours)</b>\n\n"
                     f"🎁 <b>Prize:</b> {prize_txt}\n"
-                    f"⏳ <b>Ends:</b> Today at 00:00 UTC\n\n"
+                    f"⏳ <b>Ends:</b> In 24 hours ({end_dt.strftime('%b %d at %H:%M UTC')})\n\n"
                     f"<i>Keep chatting to climb the leaderboard! Admins and owners are excluded.</i>"
                 ),
             )
@@ -1895,11 +1904,11 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
 
         text = await _format_vault_text(callback.bot, session, group_id)
         await callback.message.edit_text(
-            f"🚀 <b>1-Day Giveaway Launched!</b>\n"
-            f"It will deliver at the end of today and <b>stop automatically</b> until you run /daily again.{pin_note}\n\n{text}",
+            f"🚀 <b>24-Hour Daily Race Launched!</b>\n"
+            f"It will run for <b>24 hours</b> from now (ends {end_dt.strftime('%b %d at %H:%M UTC')}), pay out automatically, and <b>stop</b> until you run /daily again.{pin_note}\n\n{text}",
             reply_markup=_vault_keyboard(group_id),
         )
-        await callback.answer("1-day giveaway active!")
+        await callback.answer("24-hour daily race active!")
 
 
 @router.callback_query(F.data.startswith("vault:"))
@@ -1949,12 +1958,17 @@ async def cb_vault_action(callback: CallbackQuery, session: AsyncSession) -> Non
             )
             return
         marker = cfg.daily_last_payout_day or ""
-        payout_day = marker[2:] if marker.startswith("r:") and len(marker) > 2 else utc_day_key()
+        if marker.startswith("t:"):
+            payout_key = marker
+        elif marker.startswith("r:") and len(marker) > 2:
+            payout_key = marker[2:]
+        else:
+            payout_key = utc_day_key()
         result = await deliver_daily_payout(
             callback.bot,
             session,
             cfg,
-            payout_day,
+            payout_key,
             group_display=group_display,
         )
         updated_vault = await _format_vault_text(callback.bot, session, group_id)

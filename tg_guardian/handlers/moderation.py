@@ -1627,6 +1627,14 @@ async def inspect_group_message(
         await repo.increment_daily_chat(
             message.chat.id, utc_day_key(), message.from_user.id, message.from_user.username, message.from_user.first_name
         )
+        if settings.daily_giveaway_enabled and (settings.daily_last_payout_day or "").startswith("t:"):
+            await repo.increment_daily_chat(
+                message.chat.id,
+                settings.daily_last_payout_day,
+                message.from_user.id,
+                message.from_user.username,
+                message.from_user.first_name,
+            )
         record_summary_message(
             message.chat.id, message.from_user.id, message.from_user.first_name, text
         )

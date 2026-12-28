@@ -17,6 +17,7 @@ logger = logging.getLogger("elitemoderationbot.daily_stars")
 MAX_GIFT_STARS = 100
 MAX_DAILY_WINNERS = 20
 MAX_GIFT_COMMENT_LEN = 128
+DAILY_RACE_DURATION_SEC = 86400
 
 GIFT_PRESETS: dict[str, tuple[str, int]] = {
     "heart": ("❤️ Heart (15⭐)", 15),
@@ -58,6 +59,40 @@ _PRESET_BY_EMOJI_COST: dict[tuple[str, int], str] = {
 def utc_day_key(dt: datetime | None = None) -> str:
     cur = dt if dt is not None else datetime.now(timezone.utc)
     return cur.strftime("%Y-%m-%d")
+
+
+def make_race_marker(
+    now: datetime | None = None, duration_sec: int = DAILY_RACE_DURATION_SEC
+) -> str:
+    cur = now if now is not None else datetime.now(timezone.utc)
+    end_ts = int(cur.timestamp()) + max(60, int(duration_sec))
+    return f"t:{end_ts}"
+
+
+def parse_race_end_ts(marker: str | None) -> int | None:
+    if not marker or not marker.startswith("t:"):
+        return None
+    try:
+        return int(marker[2:])
+    except ValueError:
+        return None
+
+
+def format_race_remaining(marker: str | None, now: datetime | None = None) -> str:
+    end_ts = parse_race_end_ts(marker)
+    if end_ts is not None:
+        cur_ts = int((now if now is not None else datetime.now(timezone.utc)).timestamp())
+        rem = max(0, end_ts - cur_ts)
+        if rem == 0:
+            return "Ending now"
+        hrs, rem_m = divmod(rem, 3600)
+        mins = rem_m // 60
+        end_str = datetime.fromtimestamp(end_ts, tz=timezone.utc).strftime("%b %d %H:%M UTC")
+        left_str = f"{hrs}h {mins}m" if hrs else f"{max(1, mins)}m"
+        return f"{left_str} left ({end_str})"
+    if marker and marker.startswith("r:") and len(marker) > 2:
+        return f"{marker[2:]} 00:00 UTC"
+    return "24h window"
 
 
 def preferred_emoji_from_label(label: str | None) -> str | None:
@@ -251,9 +286,9 @@ async def deliver_daily_payout(
         if len(ranked) >= limit:
             break
 
-    # Stop the 1-day giveaway cleanly
+    # Stop the 24-hour giveaway cleanly
     cfg.daily_giveaway_enabled = False
-    cfg.daily_last_payout_day = day_key
+    cfg.daily_last_payout_day = utc_day_key()
     await session.flush()
 
     header_target = f" ({group_display})" if group_display else ""
@@ -261,7 +296,7 @@ async def deliver_daily_payout(
     if not ranked:
         return (
             f"🏁 <b>Giveaway Ended</b>{header_target}\n"
-            "No eligible chatters were recorded today. Vault balance was not spent.\n"
+            "No eligible chatters were recorded during this 24-hour race. Vault balance was not spent.\n"
             "<i>Run /daily anytime to host a new giveaway.</i>"
         )
 
@@ -341,8 +376,10 @@ async def deliver_daily_payout(
 
 
 async def process_due_daily_payouts(bot: Bot, session: AsyncSession) -> int:
-    """Pays out scheduled 1-day giveaways once their scheduled UTC day finishes, then disables them."""
-    today_key = utc_day_key(datetime.now(timezone.utc))
+    """Pays out active 24-hour daily races once their scheduled end time arrives, then disables them."""
+    now = datetime.now(timezone.utc)
+    now_ts = int(now.timestamp())
+    today_key = utc_day_key(now)
     stmt = select(GroupSettings).where(GroupSettings.daily_giveaway_enabled.is_(True))
     configs = list((await session.execute(stmt)).scalars().all())
     repo = GuardianRepository(session)
@@ -350,10 +387,16 @@ async def process_due_daily_payouts(bot: Bot, session: AsyncSession) -> int:
 
     for cfg in configs:
         marker = cfg.daily_last_payout_day or ""
-        if marker.startswith("r:"):
+        end_ts = parse_race_end_ts(marker)
+        if end_ts is not None:
+            if now_ts < end_ts:
+                continue
+            leaderboard_key = marker
+        elif marker.startswith("r:"):
             target_day = marker[2:]
             if today_key <= target_day:
                 continue
+            leaderboard_key = target_day
         else:
             cfg.daily_giveaway_enabled = False
             await session.flush()
@@ -366,7 +409,7 @@ async def process_due_daily_payouts(bot: Bot, session: AsyncSession) -> int:
             group_display = f"@{html.escape(grp.username)}" if grp.username else html.escape(grp.title)
 
         summary = await deliver_daily_payout(
-            bot, session, cfg, target_day, group_display=group_display
+            bot, session, cfg, leaderboard_key, group_display=group_display
         )
         try:
             await bot.send_message(chat_id=cfg.group_id, text=summary)
