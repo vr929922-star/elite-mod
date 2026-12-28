@@ -42,11 +42,23 @@ async def cmd_start(
 ) -> None:
     if message.chat.type == "private":
         parts = (message.text or "").split(maxsplit=1)
-        payload = parts[1].strip().lower() if len(parts) > 1 else ""
+        raw_payload = parts[1].strip() if len(parts) > 1 else ""
+        payload = raw_payload.lower()
+        if payload.startswith("drop_"):
+            from handlers.giveaway import claim_airdrop_deep_link
+
+            code = raw_payload[5:].strip()
+            await claim_airdrop_deep_link(message, session, code)
+            return
         if payload == "sendgifts":
             from handlers.giveaway import start_sendgifts_flow
 
             await start_sendgifts_flow(message)
+            return
+        if payload == "airdrop":
+            from handlers.giveaway import start_airdrop_flow
+
+            await start_airdrop_flow(message)
             return
         if payload == "giveaway":
             from handlers.giveaway import start_pickgc_flow
@@ -56,8 +68,8 @@ async def cmd_start(
         await message.reply(
             "<b>Elite Moderation (@elitemoderationbot)</b>\n"
             "Deterministic multi-group moderation &amp; Telegram Stars gift bot.\n\n"
-            "• Run /sendgifts to send Telegram Star gifts (up to 100⭐) to anyone\n"
-            "• Run /pickgc &amp; /starvault to manage giveaways for your connected group\n"
+            "• Run /sendgifts to send Telegram Star gifts (up to 100⭐)\n"
+            "• Run /giveaway, /daily &amp; /airdrop for giveaways and promo gift drops\n"
             "• Add me to a group as admin with delete, restrict, and ban permissions\n"
             "• Run /help for the command list"
         )
@@ -79,14 +91,14 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
             "<b>@elitemoderationbot Commands</b>\n\n"
             "<b>Star Gifts (Anyone — DM)</b>\n"
             "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\n\n"
-            "<b>Group Owner Giveaways (DM)</b>\n"
+            "<b>Giveaways (DM)</b>\n"
             "/pickgc — Select connected group/channel\n"
-            "/starvault — View Star balance, leaders &amp; End This Giveaway\n"
-            "/startdaily — Launch guided 1-day top-chatter giveaway\n"
-            "/giveaway — Start live Staying Still or Chat Race event\n"
+            "/giveaway — Live Staying Still or Chat Race event\n"
+            "/daily — Daily top-chatter giveaway &amp; balance\n"
+            "/airdrop — Promo gift drop link (first N claims)\n"
             "/endgiveaway — Stop active live event\n\n"
             "<b>Bot Owner</b>\n"
-            "/dashboard — View connected groups\n\n"
+            "/dashboard — Groups, People, Logs &amp; Payments\n\n"
             "<b>General</b>\n"
             "/start /help /cancel /id"
         )

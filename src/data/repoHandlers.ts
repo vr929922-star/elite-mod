@@ -50,11 +50,23 @@ async def cmd_start(
 ) -> None:
     if message.chat.type == "private":
         parts = (message.text or "").split(maxsplit=1)
-        payload = parts[1].strip().lower() if len(parts) > 1 else ""
+        raw_payload = parts[1].strip() if len(parts) > 1 else ""
+        payload = raw_payload.lower()
+        if payload.startswith("drop_"):
+            from handlers.giveaway import claim_airdrop_deep_link
+
+            code = raw_payload[5:].strip()
+            await claim_airdrop_deep_link(message, session, code)
+            return
         if payload == "sendgifts":
             from handlers.giveaway import start_sendgifts_flow
 
             await start_sendgifts_flow(message)
+            return
+        if payload == "airdrop":
+            from handlers.giveaway import start_airdrop_flow
+
+            await start_airdrop_flow(message)
             return
         if payload == "giveaway":
             from handlers.giveaway import start_pickgc_flow
@@ -64,8 +76,8 @@ async def cmd_start(
         await message.reply(
             "<b>Elite Moderation (@elitemoderationbot)</b>\\n"
             "Deterministic multi-group moderation &amp; Telegram Stars gift bot.\\n\\n"
-            "• Run /sendgifts to send Telegram Star gifts (up to 100⭐) to anyone\\n"
-            "• Run /pickgc &amp; /starvault to manage giveaways for your connected group\\n"
+            "• Run /sendgifts to send Telegram Star gifts (up to 100⭐)\\n"
+            "• Run /giveaway, /daily &amp; /airdrop for giveaways and promo gift drops\\n"
             "• Add me to a group as admin with delete, restrict, and ban permissions\\n"
             "• Run /help for the command list"
         )
@@ -87,14 +99,14 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
             "<b>@elitemoderationbot Commands</b>\\n\\n"
             "<b>Star Gifts (Anyone — DM)</b>\\n"
             "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\\n\\n"
-            "<b>Group Owner Giveaways (DM)</b>\\n"
+            "<b>Giveaways (DM)</b>\\n"
             "/pickgc — Select connected group/channel\\n"
-            "/starvault — View Star balance, leaders &amp; End This Giveaway\\n"
-            "/startdaily — Launch guided 1-day top-chatter giveaway\\n"
-            "/giveaway — Start live Staying Still or Chat Race event\\n"
+            "/giveaway — Live Staying Still or Chat Race event\\n"
+            "/daily — Daily top-chatter giveaway &amp; balance\\n"
+            "/airdrop — Promo gift drop link (first N claims)\\n"
             "/endgiveaway — Stop active live event\\n\\n"
             "<b>Bot Owner</b>\\n"
-            "/dashboard — View connected groups\\n\\n"
+            "/dashboard — Groups, People, Logs &amp; Payments\\n\\n"
             "<b>General</b>\\n"
             "/start /help /cancel /id"
         )
@@ -2728,7 +2740,9 @@ async def delete_ephemeral_or_normal(
     content: `from __future__ import annotations
 
 import html
+from datetime import datetime, timezone
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -2746,32 +2760,162 @@ def _is_bot_owner(user_id: int | None) -> bool:
     return user_id in get_settings().super_admin_ids
 
 
-def _render_dashboard(rows) -> tuple[str, None]:
+def _fmt_ts(dt: datetime | None) -> str:
+    if dt is None:
+        return "—"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%m-%d %H:%M UTC")
+
+
+def _dashboard_nav_keyboard(active_tab: str = "groups", groups_rows=None) -> InlineKeyboardMarkup:
+    def _lbl(key: str, text: str) -> str:
+        return f"• {text} •" if active_tab == key else text
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text=_lbl("groups", "🛡 Groups"), callback_data="owner:tab:groups"),
+            InlineKeyboardButton(text=_lbl("people", "👤 People"), callback_data="owner:tab:people"),
+        ],
+        [
+            InlineKeyboardButton(text=_lbl("logs", "📋 Logs"), callback_data="owner:tab:logs"),
+            InlineKeyboardButton(text=_lbl("payments", "💰 Payments"), callback_data="owner:tab:payments"),
+        ],
+    ]
+    if active_tab == "groups" and groups_rows:
+        for group, cfg in groups_rows[:6]:
+            short_title = (group.title or "Group")[:18]
+            lock_label = f"🔓 Unlock {short_title}" if cfg.chat_locked else f"🔒 Lock {short_title}"
+            rows.append(
+                [InlineKeyboardButton(text=lock_label, callback_data=f"owner:lock:{group.group_id}")]
+            )
+    rows.append([InlineKeyboardButton(text="🔄 Refresh", callback_data=f"owner:tab:{active_tab}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _render_groups_tab(rows) -> tuple[str, InlineKeyboardMarkup]:
     if not rows:
-        return (
+        text = (
             "🛡 <b>Owner Dashboard — @elitemoderationbot</b>\\n\\n"
             "No groups connected yet.\\n"
-            "Add me as admin in a group to register it.",
-            None,
+            "Add me as admin in a group to register it."
         )
+        return text, _dashboard_nav_keyboard("groups", rows)
+
     lines = [
-        "🛡 <b>Connected Groups — @elitemoderationbot</b>",
+        "🛡 <b>Owner Dashboard — Groups</b>",
         f"Total Groups: <b>{len(rows)}</b>\\n",
     ]
     for idx, (group, cfg) in enumerate(rows, start=1):
         if group.username:
-            handle_link = f"@{html.escape(group.username)} (https://t.me/{html.escape(group.username)})"
+            handle_link = f"@{html.escape(group.username)}"
         else:
             handle_link = "Private Group"
         live = giveaway_service.get_active(group.group_id) is not None
-        status_extra = " · 🎁 Event Live" if live else ""
+        status_parts = ["Locked" if cfg.chat_locked else "Open"]
+        if live:
+            status_parts.append("🎁 Live Event")
+        if cfg.daily_giveaway_enabled:
+            status_parts.append("📅 Daily Active")
         lines.append(
-            f"{idx}. <b>{html.escape(group.title)}</b>\\n"
-            f"   • <b>Handle/Link:</b> {handle_link}\\n"
-            f"   • <b>Chat ID:</b> <code>{group.group_id}</code>\\n"
-            f"   • <b>Status:</b> Connected{status_extra}"
+            f"{idx}. <b>{html.escape(group.title)}</b> ({handle_link})\\n"
+            f"   • <b>ID:</b> <code>{group.group_id}</code> · <b>Vault:</b> {cfg.star_balance}⭐\\n"
+            f"   • <b>Status:</b> {' · '.join(status_parts)}"
         )
-    return "\\n".join(lines), None
+    return "\\n".join(lines), _dashboard_nav_keyboard("groups", rows)
+
+
+async def _render_people_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
+    total = await repo.count_users()
+    users = await repo.list_recent_users(limit=15)
+    if not users:
+        text = (
+            "👤 <b>Owner Dashboard — People</b>\\n\\n"
+            f"Total Users: <b>{total}</b>\\n"
+            "No users recorded yet."
+        )
+        return text, _dashboard_nav_keyboard("people")
+
+    lines = [
+        "👤 <b>Owner Dashboard — People</b>",
+        f"Total Seen: <b>{total}</b> · Showing latest {len(users)}\\n",
+    ]
+    for idx, u in enumerate(users, start=1):
+        handle = f"@{html.escape(u.username)}" if u.username else "no username"
+        name = html.escape((u.first_name or "Member")[:28])
+        lines.append(
+            f"{idx}. <b>{name}</b> ({handle})\\n"
+            f"   • ID: <code>{u.user_id}</code> · Seen: {_fmt_ts(u.last_seen_at)}"
+        )
+    return "\\n".join(lines), _dashboard_nav_keyboard("people")
+
+
+async def _render_logs_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
+    rows = await repo.list_recent_moderation_logs(limit=12)
+    if not rows:
+        text = (
+            "📋 <b>Owner Dashboard — Logs</b>\\n\\n"
+            "No moderation actions logged yet."
+        )
+        return text, _dashboard_nav_keyboard("logs")
+
+    lines = [
+        "📋 <b>Owner Dashboard — Logs</b>",
+        f"Latest <b>{len(rows)}</b> moderation action(s)\\n",
+    ]
+    for idx, (entry, group_title) in enumerate(rows, start=1):
+        gname = html.escape((group_title or str(entry.group_id))[:24])
+        reason = html.escape((entry.reason or "—")[:64])
+        lines.append(
+            f"{idx}. <b>{html.escape(entry.action.upper())}</b> in <b>{gname}</b>\\n"
+            f"   • Target: <code>{entry.target_user_id}</code> · By: <code>{entry.admin_user_id}</code>\\n"
+            f"   • {reason} <i>({_fmt_ts(entry.created_at)})</i>"
+        )
+    return "\\n".join(lines), _dashboard_nav_keyboard("logs")
+
+
+async def _render_payments_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
+    paid_count, total_stars, total_fees, refunded_count = await repo.get_payment_totals()
+    payments = await repo.list_recent_payments(limit=10)
+    airdrops = await repo.list_recent_airdrops(limit=5)
+
+    lines = [
+        "💰 <b>Owner Dashboard — Payments</b>",
+        f"Paid: <b>{paid_count}</b> · Volume: <b>{total_stars}⭐</b> · Fees: <b>{total_fees}⭐</b> · Refunded: <b>{refunded_count}</b>",
+    ]
+
+    if airdrops:
+        lines.append("\\n<b>Recent Airdrops:</b>")
+        for d in airdrops:
+            state = "Active" if d.is_active else "Ended"
+            lines.append(
+                f"• <code>{html.escape(d.code)}</code> — {html.escape(d.gift_label)} "
+                f"({d.claimed_slots}/{d.total_slots} claimed · {state})"
+            )
+
+    if not payments:
+        lines.append("\\nNo Star payments recorded yet.")
+    else:
+        lines.append("\\n<b>Latest Transactions:</b>")
+        for idx, p in enumerate(payments, start=1):
+            who = f"@{html.escape(p.username)}" if p.username else f"<code>{p.user_id}</code>"
+            fee_txt = f" (+{p.fee_stars}⭐ fee)" if p.fee_stars > 0 else ""
+            lines.append(
+                f"{idx}. <b>{html.escape(p.payment_type)}</b> · <b>{p.total_stars}⭐</b>{fee_txt} [{html.escape(p.status)}]\\n"
+                f"   • {who} · {html.escape((p.details or '—')[:56])} <i>({_fmt_ts(p.created_at)})</i>"
+            )
+    return "\\n".join(lines), _dashboard_nav_keyboard("payments")
+
+
+async def _render_tab(repo: GuardianRepository, tab: str) -> tuple[str, InlineKeyboardMarkup]:
+    if tab == "people":
+        return await _render_people_tab(repo)
+    if tab == "logs":
+        return await _render_logs_tab(repo)
+    if tab == "payments":
+        return await _render_payments_tab(repo)
+    rows = await repo.list_groups_with_settings()
+    return _render_groups_tab(rows)
 
 
 @router.message(Command("dashboard"))
@@ -2780,9 +2924,26 @@ async def cmd_owner_dashboard(message: Message, session: AsyncSession) -> None:
         await message.reply("Access denied. Bot owner only.")
         return
     repo = GuardianRepository(session)
-    rows = await repo.list_groups_with_settings()
-    text, markup = _render_dashboard(rows)
+    text, markup = await _render_tab(repo, "groups")
     await message.reply(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("owner:tab:"))
+async def cb_owner_tab(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not _is_bot_owner(callback.from_user.id):
+        await callback.answer("Access denied. Bot owner only.", show_alert=True)
+        return
+    tab = (callback.data or "").split(":", 2)[2]
+    if tab not in {"groups", "people", "logs", "payments"}:
+        tab = "groups"
+    repo = GuardianRepository(session)
+    text, markup = await _render_tab(repo, tab)
+    if callback.message:
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except TelegramAPIError:
+            pass
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("owner:lock:"))
@@ -2799,9 +2960,12 @@ async def cb_owner_toggle_lock(callback: CallbackQuery, session: AsyncSession) -
         return
     await repo.update_setting(group_id, callback.from_user.id, "chat_locked", not target.chat_locked)
     updated_rows = await repo.list_groups_with_settings()
-    text, markup = _render_dashboard(updated_rows)
+    text, markup = _render_groups_tab(updated_rows)
     if callback.message:
-        await callback.message.edit_text(text, reply_markup=markup)
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except TelegramAPIError:
+            pass
     await callback.answer("Updated lock status.")
 `,
   },
@@ -2812,11 +2976,13 @@ async def cb_owner_toggle_lock(callback: CallbackQuery, session: AsyncSession) -
     summary: 'DM-only group-owner giveaway & Star Vault commands with group selector first (hidden from group chats).',
     content: `from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
 import secrets
 import time
+from urllib.parse import quote
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
@@ -2885,8 +3051,14 @@ DAILY_WIZARD: dict[int, dict[str, object]] = {}
 GIVEAWAY_WIZARD: dict[int, dict[str, object]] = {}
 # {user_id: state_dict}
 SEND_GIFTS_WIZARD: dict[int, dict[str, object]] = {}
+# {user_id: state_dict}
+AIRDROP_WIZARD: dict[int, dict[str, object]] = {}
 # {payload: order_dict}
 PENDING_SEND_GIFTS: dict[str, dict[str, object]] = {}
+# {payload: order_dict}
+PENDING_AIRDROPS: dict[str, dict[str, object]] = {}
+# {payload: order_dict}
+PENDING_VAULT_DEPOSITS: dict[str, dict[str, object]] = {}
 # {user_id: [message_id, ...]} — tracks active wizard/invoice messages for /cancel cleanup
 USER_FLOW_MESSAGES: dict[int, list[int]] = {}
 
@@ -2918,7 +3090,12 @@ async def _delete_messages_safe(bot: Bot, chat_id: int, msg_ids: list[int]) -> i
             await bot.delete_message(chat_id=chat_id, message_id=mid)
             deleted += 1
         except TelegramAPIError:
-            pass
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=mid, reply_markup=None
+                )
+            except TelegramAPIError:
+                pass
     return deleted
 
 
@@ -2933,16 +3110,26 @@ def _schedule_delete_after(bot: Bot, chat_id: int, msg_id: int, delay_sec: float
     asyncio.create_task(_worker())
 
 
-def _cancel_user_pending_orders(user_id: int) -> int:
+def _cancel_user_pending_orders(user_id: int) -> tuple[int, list[int]]:
     removed = 0
-    for payload, order in list(PENDING_SEND_GIFTS.items()):
-        if int(order.get("sender_id", 0)) == user_id:
-            PENDING_SEND_GIFTS.pop(payload, None)
-            removed += 1
-    return removed
+    invoice_msg_ids: list[int] = []
+    for store in (PENDING_SEND_GIFTS, PENDING_AIRDROPS, PENDING_VAULT_DEPOSITS):
+        for payload, order in list(store.items()):
+            if int(order.get("sender_id", 0)) == user_id:
+                store.pop(payload, None)
+                removed += 1
+                inv_mid = order.get("invoice_msg_id")
+                if isinstance(inv_mid, int):
+                    invoice_msg_ids.append(inv_mid)
+    return removed, invoice_msg_ids
 
 
-async def _cancel_all_for_user(bot: Bot, user_id: int, dm_chat_id: int | None = None, extra_msg_ids: list[int] | None = None) -> tuple[bool, int]:
+async def _cancel_all_for_user(
+    bot: Bot,
+    user_id: int,
+    dm_chat_id: int | None = None,
+    extra_msg_ids: list[int] | None = None,
+) -> tuple[bool, int]:
     had_wizard = False
     to_delete: list[int] = list(USER_FLOW_MESSAGES.pop(user_id, ()))
     if extra_msg_ids:
@@ -2958,7 +3145,11 @@ async def _cancel_all_for_user(bot: Bot, user_id: int, dm_chat_id: int | None = 
         had_wizard = True
     if GIVEAWAY_WIZARD.pop(user_id, None) is not None:
         had_wizard = True
-    cancelled_orders = _cancel_user_pending_orders(user_id)
+    if AIRDROP_WIZARD.pop(user_id, None) is not None:
+        had_wizard = True
+
+    cancelled_orders, inv_msg_ids = _cancel_user_pending_orders(user_id)
+    to_delete.extend(inv_msg_ids)
     deleted = 0
     if dm_chat_id is not None and to_delete:
         deleted = await _delete_messages_safe(bot, dm_chat_id, to_delete)
@@ -2972,17 +3163,20 @@ def _clear_other_wizards(user_id: int, keep: str | None = None) -> None:
         GIVEAWAY_WIZARD.pop(user_id, None)
     if keep != "sendgifts":
         SEND_GIFTS_WIZARD.pop(user_id, None)
+    if keep != "airdrop":
+        AIRDROP_WIZARD.pop(user_id, None)
 
 
 def _prune_stale_orders() -> None:
     now = time.time()
-    stale = [
-        k
-        for k, v in PENDING_SEND_GIFTS.items()
-        if now - float(v.get("created_at", 0.0)) > PENDING_ORDER_TTL_SEC
-    ]
-    for k in stale:
-        PENDING_SEND_GIFTS.pop(k, None)
+    for store in (PENDING_SEND_GIFTS, PENDING_AIRDROPS, PENDING_VAULT_DEPOSITS):
+        stale = [
+            k
+            for k, v in store.items()
+            if now - float(v.get("created_at", 0.0)) > PENDING_ORDER_TTL_SEC
+        ]
+        for k in stale:
+            store.pop(k, None)
 
 
 def _format_group_display(group: Group | None, fallback_title: str = "Group") -> str:
@@ -3247,17 +3441,36 @@ def _format_deposit_step(
 
 
 async def _send_stars_invoice(
-    bot: Bot, chat_id: int, group_display_plain: str, group_id: int, amount: int
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    group_display_plain: str,
+    group_id: int,
+    amount: int,
 ) -> None:
-    await bot.send_invoice(
-        chat_id=chat_id,
-        title=f"Giveaway Star Vault (+{amount} Stars)",
-        description=f"Deposit {amount} Telegram Stars into vault for {group_display_plain}.",
-        payload=f"starvault:{group_id}:{amount}",
-        provider_token="",
-        currency="XTR",
-        prices=[LabeledPrice(label=f"{amount} Stars Vault Deposit", amount=amount)],
-    )
+    _prune_stale_orders()
+    payload = f"starvault:{group_id}:{amount}:{secrets.token_hex(3)}"
+    PENDING_VAULT_DEPOSITS[payload] = {
+        "sender_id": user_id,
+        "group_id": group_id,
+        "amount": amount,
+        "created_at": time.time(),
+    }
+    try:
+        invoice_msg = await bot.send_invoice(
+            chat_id=chat_id,
+            title=f"Daily Giveaway Balance (+{amount} Stars)",
+            description=f"Deposit {amount} Telegram Stars for {group_display_plain}.",
+            payload=payload,
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label=f"{amount} Stars Deposit", amount=amount)],
+        )
+        PENDING_VAULT_DEPOSITS[payload]["invoice_msg_id"] = invoice_msg.message_id
+        _track_msg(user_id, invoice_msg.message_id)
+    except TelegramAPIError:
+        PENDING_VAULT_DEPOSITS.pop(payload, None)
+        raise
 
 
 async def _format_vault_text(
@@ -3295,10 +3508,10 @@ async def _format_vault_text(
             f"<b>Required:</b> <b>{cfg.daily_top_n * cfg.daily_gift_cost} Stars</b>"
         )
     else:
-        daily = "<b>Status:</b> Inactive <i>(tap Start 1-Day Giveaway or run /startdaily)</i>"
+        daily = "<b>Status:</b> Inactive <i>(tap Start 1-Day Giveaway below)</i>"
 
     return (
-        f"⭐ <b>Star Vault &amp; Daily Gifts</b>\\n"
+        f"⭐ <b>Daily Top-Chatter Giveaway</b>\\n"
         f"<b>Connected:</b> {group_display}\\n"
         f"💰 <b>Stored Balance:</b> <b>{cfg.star_balance} Stars</b>\\n"
         f"{daily}\\n\\n"
@@ -3386,6 +3599,16 @@ def _giveaway_mode_keyboard(group_id: int) -> InlineKeyboardMarkup:
                     text="🏁 Chat Race (Most Messages)",
                     callback_data=f"gw:mode:{group_id}:race",
                 )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⭐ Daily Giveaway",
+                    callback_data=f"sd:begin:{group_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🎁 Gift Airdrop",
+                    callback_data="ad:start",
+                ),
             ],
             [InlineKeyboardButton(text="Cancel", callback_data="gw:cancel")],
         ]
@@ -3855,11 +4078,17 @@ async def handle_star_pre_checkout(query: PreCheckoutQuery) -> None:
     _prune_stale_orders()
     payload = query.invoice_payload or ""
     if payload.startswith("starvault:"):
-        parts = payload.split(":", 2)
-        if len(parts) < 3 or not parts[1].lstrip("-").isdigit():
-            await query.answer(ok=False, error_message="Invalid deposit payload.")
+        order = PENDING_VAULT_DEPOSITS.get(payload)
+        if not order or int(order.get("sender_id", 0)) != query.from_user.id:
+            await query.answer(
+                ok=False,
+                error_message="This deposit was cancelled or expired. Run /daily again.",
+            )
             return
-        group_id = int(parts[1])
+        group_id = int(order["group_id"])  # type: ignore[arg-type]
+        if query.total_amount != int(order["amount"]):  # type: ignore[arg-type]
+            await query.answer(ok=False, error_message="Invoice amount mismatch.")
+            return
         if not await is_group_owner(query.bot, group_id, query.from_user.id):
             await query.answer(ok=False, error_message="Only the group owner can fund this vault.")
             return
@@ -3869,11 +4098,29 @@ async def handle_star_pre_checkout(query: PreCheckoutQuery) -> None:
     if payload.startswith("sendgifts:"):
         order = PENDING_SEND_GIFTS.get(payload)
         if not order or int(order.get("sender_id", 0)) != query.from_user.id:
-            await query.answer(ok=False, error_message="Gift order expired. Run /sendgifts again.")
+            await query.answer(
+                ok=False,
+                error_message="Gift order cancelled or expired. Run /sendgifts again.",
+            )
             return
         expected_total = order.get("total_stars")
         if isinstance(expected_total, int) and query.total_amount != expected_total:
             await query.answer(ok=False, error_message="Invoice amount mismatch. Run /sendgifts again.")
+            return
+        await query.answer(ok=True)
+        return
+
+    if payload.startswith("airdrop:"):
+        order = PENDING_AIRDROPS.get(payload)
+        if not order or int(order.get("sender_id", 0)) != query.from_user.id:
+            await query.answer(
+                ok=False,
+                error_message="Airdrop cancelled or expired. Run /airdrop again.",
+            )
+            return
+        expected_total = order.get("total_stars")
+        if isinstance(expected_total, int) and query.total_amount != expected_total:
+            await query.answer(ok=False, error_message="Invoice amount mismatch. Run /airdrop again.")
             return
         await query.answer(ok=True)
         return
@@ -3887,21 +4134,26 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
     if not payment:
         return
     payload = payment.invoice_payload or ""
+    repo = GuardianRepository(session)
+    payer_id = message.from_user.id if message.from_user else 0
+    payer_uname = message.from_user.username if message.from_user else None
 
-    if payload.startswith("sendgifts:"):
-        order = PENDING_SEND_GIFTS.pop(payload, None)
-        if message.from_user:
-            USER_FLOW_MESSAGES.pop(message.from_user.id, None)
+    if payload.startswith("airdrop:"):
+        order = PENDING_AIRDROPS.pop(payload, None)
+        if payer_id:
+            USER_FLOW_MESSAGES.pop(payer_id, None)
         if not order:
             await message.reply(
-                "⭐ Payment received, but this /sendgifts session expired. Contact the bot owner."
+                "⭐ Payment received, but this /airdrop session expired or was cancelled. Contact the bot owner."
             )
             return
-        targets: list[tuple[int | str, str]] = list(order.get("targets", []))  # type: ignore[arg-type]
-        gifts_each = max(1, int(order.get("gifts_each", 1)))
+        total_slots = max(1, int(order.get("total_slots", 1)))
         cost = max(1, min(int(order.get("gift_cost", 15)), MAX_GIFT_STARS))
         gift_label = str(order.get("gift_label", "🧸 Teddy (15⭐)"))
         explicit_gift_id = order.get("gift_id")
+        subtotal_stars = int(order.get("subtotal_stars", total_slots * cost))
+        fee_stars = int(order.get("fee_stars", 0))
+        total_stars = int(order.get("total_stars", payment.total_amount))
         comment = str(order.get("comment") or "").strip()[:MAX_GIFT_COMMENT_LEN]
 
         gift_id = await pick_available_gift_id(
@@ -3912,15 +4164,128 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
         )
         if not gift_id:
             refunded = False
-            if message.from_user and payment.telegram_payment_charge_id:
+            if payer_id and payment.telegram_payment_charge_id:
                 try:
                     await message.bot.refund_star_payment(
-                        user_id=message.from_user.id,
+                        user_id=payer_id,
+                        telegram_payment_charge_id=payment.telegram_payment_charge_id,
+                    )
+                    refunded = True
+                except TelegramAPIError as exc:
+                    logger.warning("Airdrop auto-refund failed: %s", exc)
+            await repo.record_star_payment(
+                user_id=payer_id,
+                username=payer_uname,
+                payment_type="airdrop",
+                subtotal_stars=subtotal_stars,
+                fee_stars=fee_stars,
+                total_stars=total_stars,
+                details=f"{total_slots}× {gift_label} (no gift found)",
+                status="refunded" if refunded else "paid",
+                charge_id=payment.telegram_payment_charge_id,
+            )
+            refund_note = " Your Stars were automatically refunded." if refunded else " Contact the bot owner for a refund."
+            await message.reply(
+                f"⚠️ Could not find a matching Telegram Star gift for <b>{cost}⭐</b> right now.{refund_note}"
+            )
+            return
+
+        code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
+        await repo.create_gift_airdrop(
+            code=code,
+            creator_id=payer_id,
+            creator_username=payer_uname,
+            gift_id=gift_id,
+            gift_label=gift_label,
+            gift_cost=cost,
+            comment=comment,
+            total_slots=total_slots,
+            subtotal_stars=subtotal_stars,
+            fee_stars=fee_stars,
+            total_stars=total_stars,
+            charge_id=payment.telegram_payment_charge_id,
+        )
+        await repo.record_star_payment(
+            user_id=payer_id,
+            username=payer_uname,
+            payment_type="airdrop",
+            subtotal_stars=subtotal_stars,
+            fee_stars=fee_stars,
+            total_stars=total_stars,
+            details=f"Airdrop {code}: {total_slots}× {gift_label}",
+            status="paid",
+            charge_id=payment.telegram_payment_charge_id,
+        )
+
+        me = await message.bot.get_me()
+        bot_uname = me.username or "elitemoderationbot"
+        claim_url = f"https://t.me/{bot_uname}?start=drop_{code}"
+        share_text = quote(
+            f"🎁 Claim a free {gift_label}! First {total_slots} people to tap Start win:"
+        )
+        share_url = f"https://t.me/share/url?url={quote(claim_url)}&text={share_text}"
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📢 Share Airdrop Link", url=share_url)],
+            ]
+        )
+        await message.reply(
+            f"🚀 <b>Gift Airdrop Ready!</b>\\n\\n"
+            f"• <b>Gift:</b> {html.escape(gift_label)}\\n"
+            f"• <b>Slots:</b> <b>{total_slots}</b> unique claims\\n"
+            f"• <b>Link:</b> <code>{html.escape(claim_url)}</code>\\n\\n"
+            f"<i>Share this link in any group or channel. The first {total_slots} people who tap Start receive the gift automatically!</i>",
+            reply_markup=markup,
+        )
+        return
+
+    if payload.startswith("sendgifts:"):
+        order = PENDING_SEND_GIFTS.pop(payload, None)
+        if payer_id:
+            USER_FLOW_MESSAGES.pop(payer_id, None)
+        if not order:
+            await message.reply(
+                "⭐ Payment received, but this /sendgifts session expired. Contact the bot owner."
+            )
+            return
+        targets: list[tuple[int | str, str]] = list(order.get("targets", []))  # type: ignore[arg-type]
+        gifts_each = max(1, int(order.get("gifts_each", 1)))
+        cost = max(1, min(int(order.get("gift_cost", 15)), MAX_GIFT_STARS))
+        gift_label = str(order.get("gift_label", "🧸 Teddy (15⭐)"))
+        explicit_gift_id = order.get("gift_id")
+        subtotal_stars = int(order.get("subtotal_stars", len(targets) * gifts_each * cost))
+        fee_stars = int(order.get("fee_stars", 0))
+        total_stars = int(order.get("total_stars", payment.total_amount))
+        comment = str(order.get("comment") or "").strip()[:MAX_GIFT_COMMENT_LEN]
+
+        gift_id = await pick_available_gift_id(
+            message.bot,
+            cost,
+            str(explicit_gift_id) if explicit_gift_id else None,
+            preferred_emoji=preferred_emoji_from_label(gift_label),
+        )
+        if not gift_id:
+            refunded = False
+            if payer_id and payment.telegram_payment_charge_id:
+                try:
+                    await message.bot.refund_star_payment(
+                        user_id=payer_id,
                         telegram_payment_charge_id=payment.telegram_payment_charge_id,
                     )
                     refunded = True
                 except TelegramAPIError as exc:
                     logger.warning("Auto-refund failed after missing gift_id: %s", exc)
+            await repo.record_star_payment(
+                user_id=payer_id,
+                username=payer_uname,
+                payment_type="sendgifts",
+                subtotal_stars=subtotal_stars,
+                fee_stars=fee_stars,
+                total_stars=total_stars,
+                details=f"{len(targets) * gifts_each}× {gift_label} (no gift found)",
+                status="refunded" if refunded else "paid",
+                charge_id=payment.telegram_payment_charge_id,
+            )
             refund_note = (
                 " Your Stars were automatically refunded."
                 if refunded
@@ -3958,11 +4323,11 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
                     f"• {html.escape(display)} ({html.escape(last_err or 'delivery failed')})"
                 )
 
-        if total_sent == 0 and message.from_user and payment.telegram_payment_charge_id:
-            refunded = False
+        refunded = False
+        if total_sent == 0 and payer_id and payment.telegram_payment_charge_id:
             try:
                 await message.bot.refund_star_payment(
-                    user_id=message.from_user.id,
+                    user_id=payer_id,
                     telegram_payment_charge_id=payment.telegram_payment_charge_id,
                 )
                 refunded = True
@@ -3971,9 +4336,23 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
             if refunded:
                 failed_lines.append("• <i>0 gifts delivered — your Stars have been refunded.</i>")
 
+        total_planned = len(targets) * gifts_each
+        pay_status = "refunded" if refunded else ("paid" if total_sent == total_planned else "partial")
+        await repo.record_star_payment(
+            user_id=payer_id,
+            username=payer_uname,
+            payment_type="sendgifts",
+            subtotal_stars=subtotal_stars,
+            fee_stars=fee_stars,
+            total_stars=total_stars,
+            details=f"{total_sent}/{total_planned}× {gift_label}",
+            status=pay_status,
+            charge_id=payment.telegram_payment_charge_id,
+        )
+
         summary_parts = [
             "🎉 <b>Star Gift Delivery Complete</b>",
-            f"<b>Gift:</b> {html.escape(gift_label)} · <b>Delivered:</b> {total_sent}/{len(targets) * gifts_each}",
+            f"<b>Gift:</b> {html.escape(gift_label)} · <b>Delivered:</b> {total_sent}/{total_planned}",
         ]
         if sent_lines:
             summary_parts.append("<b>Delivered to:</b>\\n" + "\\n".join(sent_lines))
@@ -3984,19 +4363,32 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
 
     if not payload.startswith("starvault:"):
         return
-    parts = payload.split(":", 2)
+    PENDING_VAULT_DEPOSITS.pop(payload, None)
+    if payer_id:
+        USER_FLOW_MESSAGES.pop(payer_id, None)
+    parts = payload.split(":", 3)
     if len(parts) < 3 or not parts[1].lstrip("-").isdigit():
         return
     group_id = int(parts[1])
     stars = int(payment.total_amount)
-    repo = GuardianRepository(session)
     pair = await _refresh_group_record(message.bot, session, group_id)
     group = pair[0] if pair else None
     group_display = _format_group_display(group)
 
     new_balance = await repo.add_stars(group_id, stars)
-    user_id = message.from_user.id if message.from_user else 0
-    wiz = DAILY_WIZARD.get(user_id)
+    await repo.record_star_payment(
+        user_id=payer_id,
+        username=payer_uname,
+        payment_type="daily_deposit",
+        group_id=group_id,
+        subtotal_stars=stars,
+        fee_stars=0,
+        total_stars=stars,
+        details=f"Deposit for {group.title if group else group_id}",
+        status="paid",
+        charge_id=payment.telegram_payment_charge_id,
+    )
+    wiz = DAILY_WIZARD.get(payer_id)
     if wiz and int(wiz.get("group_id", 0)) == group_id and wiz.get("step") == "deposit":
         text, markup = _format_deposit_step(group_display, wiz, new_balance)
         await message.reply(
@@ -4007,53 +4399,26 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
 
     await message.reply(
         f"⭐ <b>Stars Stored!</b>\\n"
-        f"Added <b>{stars} Stars</b> to {group_display}'s vault.\\n"
-        f"💰 <b>Total Vault Balance:</b> <b>{new_balance} Stars</b>",
+        f"Added <b>{stars} Stars</b> for {group_display}.\\n"
+        f"💰 <b>Total Balance:</b> <b>{new_balance} Stars</b>",
         reply_markup=_vault_keyboard(group_id),
     )
 
 
-@router.message(Command("starvault"))
-async def cmd_star_vault(message: Message, session: AsyncSession) -> None:
+@router.message(Command("daily"))
+async def cmd_daily(message: Message, session: AsyncSession) -> None:
     target = await _resolve_dm_group(message, session)
-    if not target:
+    if not target or not message.from_user:
         return
     group, _ = target
     text = await _format_vault_text(message.bot, session, group.group_id, group.title)
     await message.reply(text, reply_markup=_vault_keyboard(group.group_id))
 
 
-@router.message(Command("startdaily"))
-async def cmd_start_daily(message: Message, session: AsyncSession) -> None:
-    target = await _resolve_dm_group(message, session)
-    if not target or not message.from_user:
-        return
-    group, _ = target
-    group_display = _format_group_display(group)
-    _clear_other_wizards(message.from_user.id, keep="daily")
-    DAILY_WIZARD[message.from_user.id] = {
-        "group_id": group.group_id,
-        "group_display": group_display,
-        "step": "winners",
-        "top_n": 5,
-        "gift_label": "🧸 Teddy (15⭐)",
-        "gift_cost": 15,
-        "gift_id": None,
-        "comment": "",
-    }
-    await _reply_tracked(
-        message,
-        f"🎁 <b>Step 1/4 — Winners</b> ({group_display})\\n"
-        f"How many <b>top chatters</b> should win today's 1-day giveaway?\\n"
-        f"<i>Tap a button below or type any number from 1 to {MAX_DAILY_WINNERS}.</i>",
-        reply_markup=_winners_keyboard(group.group_id),
-    )
-
-
 @router.callback_query(F.data.startswith("sd:"))
 async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) -> None:
     if not callback.message or callback.message.chat.type != "private":
-        await callback.answer("Use /startdaily in bot DM.", show_alert=True)
+        await callback.answer("Use /daily in bot DM.", show_alert=True)
         return
     user_id = callback.from_user.id
     _clear_other_wizards(user_id, keep="daily")
@@ -4226,7 +4591,7 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
         text = await _format_vault_text(callback.bot, session, group_id)
         await callback.message.edit_text(
             f"🚀 <b>1-Day Giveaway Launched!</b>\\n"
-            f"It will deliver at the end of today and <b>stop automatically</b> until you run /startdaily again.\\n\\n{text}",
+            f"It will deliver at the end of today and <b>stop automatically</b> until you run /daily again.\\n\\n{text}",
             reply_markup=_vault_keyboard(group_id),
         )
         await callback.answer("1-day giveaway active!")
@@ -4235,16 +4600,16 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
 @router.callback_query(F.data.startswith("vault:"))
 async def cb_vault_action(callback: CallbackQuery, session: AsyncSession) -> None:
     if not callback.message or callback.message.chat.type != "private":
-        await callback.answer("Manage Star Vault in bot DM.", show_alert=True)
+        await callback.answer("Manage daily giveaway in bot DM.", show_alert=True)
         return
     parts = callback.data.split(":")
     if len(parts) < 3 or not parts[2].lstrip("-").isdigit():
-        await callback.answer("Invalid vault action.", show_alert=True)
+        await callback.answer("Invalid daily giveaway action.", show_alert=True)
         return
     action = parts[1]
     group_id = int(parts[2])
     if not await is_group_owner(callback.bot, group_id, callback.from_user.id):
-        await callback.answer("Only the group owner can manage the star vault.", show_alert=True)
+        await callback.answer("Only the group owner can manage this balance.", show_alert=True)
         return
     OWNER_SELECTED_GROUP[callback.from_user.id] = group_id
     pair = await _refresh_group_record(callback.bot, session, group_id)
@@ -4256,7 +4621,12 @@ async def cb_vault_action(callback: CallbackQuery, session: AsyncSession) -> Non
         amount = max(1, int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100)
         try:
             await _send_stars_invoice(
-                callback.bot, callback.message.chat.id, plain_group_name, group_id, amount
+                callback.bot,
+                callback.message.chat.id,
+                callback.from_user.id,
+                plain_group_name,
+                group_id,
+                amount,
             )
             await callback.answer("Invoice sent.")
         except TelegramAPIError as exc:
@@ -5012,6 +5382,7 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
                 ],
             )
             _track_msg(user_id, invoice_msg.message_id)
+            PENDING_SEND_GIFTS[payload]["invoice_msg_id"] = invoice_msg.message_id
         except TelegramAPIError as exc:
             PENDING_SEND_GIFTS.pop(payload, None)
             await callback.answer(f"Invoice failed: {str(exc)[:120]}", show_alert=True)
@@ -5248,6 +5619,48 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             return
         return
 
+    # 1b. /airdrop wizard
+    wiz_ad = AIRDROP_WIZARD.get(user_id)
+    if wiz_ad:
+        ad_step = str(wiz_ad.get("step"))
+        if ad_step == "slots":
+            if not raw.isdigit() or int(raw) < 1 or int(raw) > MAX_SENDGIFT_RECIPIENTS:
+                await _reply_tracked(message, f"Enter a number between 1 and {MAX_SENDGIFT_RECIPIENTS}.")
+                return
+            wiz_ad["total_slots"] = int(raw)
+            wiz_ad["step"] = "gift"
+            await _reply_tracked(
+                message,
+                f"🎁 <b>Airdrop Step 2/4 — Choose Gift</b>\\n"
+                f"<b>Claim Slots:</b> <b>{wiz_ad['total_slots']}</b>\\n\\n"
+                f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
+                reply_markup=_airdrop_gift_keyboard(),
+            )
+            return
+
+        if ad_step == "gift":
+            label, cost, gift_id, err = resolve_gift_spec(raw)
+            if err or not label:
+                await _reply_tracked(message, err or f"Pick a gift or enter 1–{MAX_GIFT_STARS}.")
+                return
+            wiz_ad["gift_label"] = label
+            wiz_ad["gift_cost"] = cost
+            wiz_ad["gift_id"] = gift_id
+            wiz_ad["step"] = "comment"
+            text, markup = _airdrop_comment_prompt(wiz_ad)
+            await _reply_tracked(message, text, reply_markup=markup)
+            return
+
+        if ad_step == "comment_text":
+            wiz_ad["comment"] = (
+                "" if raw.lower() in {"none", "no", "-"} else raw[:MAX_GIFT_COMMENT_LEN]
+            )
+            wiz_ad["step"] = "ready"
+            text, markup = _airdrop_payment_prompt(wiz_ad)
+            await _reply_tracked(message, text, reply_markup=markup)
+            return
+        return
+
     # 2. /giveaway wizard
     wiz_gw = GIVEAWAY_WIZARD.get(user_id)
     if wiz_gw:
@@ -5297,7 +5710,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             return
         return
 
-    # 3. /startdaily wizard
+    # 3. /daily wizard
     wiz = DAILY_WIZARD.get(user_id)
     if not wiz:
         return
@@ -5349,6 +5762,428 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         bal = pair[1].star_balance if pair else 0
         text, markup = _format_deposit_step(group_display, wiz, bal)
         await _reply_tracked(message, text, reply_markup=markup)
+
+
+# ---------------------------------------------------------------------------
+# /airdrop — Promo Star Gift Drop Links (DM, open to anyone)
+# First N unique users who open t.me/<bot>?start=drop_<code> receive 1 gift
+# automatically. Uses same 10% service fee rule when subtotal >= 100 Stars.
+# ---------------------------------------------------------------------------
+
+
+def _airdrop_slots_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="5", callback_data="ad:slots:5"),
+                InlineKeyboardButton(text="10", callback_data="ad:slots:10"),
+                InlineKeyboardButton(text="25", callback_data="ad:slots:25"),
+                InlineKeyboardButton(text="50", callback_data="ad:slots:50"),
+            ],
+            [
+                InlineKeyboardButton(text="100", callback_data="ad:slots:100"),
+                InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
+            ],
+        ]
+    )
+
+
+def _airdrop_gift_keyboard() -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    items = list(GIFT_PRESETS.items())
+    for i in range(0, len(items), 2):
+        rows.append(
+            [
+                InlineKeyboardButton(text=label, callback_data=f"ad:gift:{key}")
+                for key, (label, _) in items[i : i + 2]
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="« Back", callback_data="ad:step_slots"),
+            InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _airdrop_comment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboardMarkup]:
+    slots = int(wiz.get("total_slots", 5))
+    gift_label = html.escape(str(wiz.get("gift_label", "🧸 Teddy (15⭐)")))
+    text = (
+        f"💬 <b>Airdrop Step 3/4 — Gift Comment</b>\\n"
+        f"• <b>Slots:</b> {slots} unique claims · <b>Gift:</b> {gift_label}\\n\\n"
+        f"Would you like to attach a short message to every claimed gift?"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💬 Add Comment", callback_data="ad:cmt:yes"),
+                InlineKeyboardButton(text="Not Required", callback_data="ad:cmt:no"),
+            ],
+            [
+                InlineKeyboardButton(text="« Back", callback_data="ad:step_gift"),
+                InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+def _airdrop_payment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboardMarkup]:
+    slots = int(wiz.get("total_slots", 5))
+    cost = int(wiz.get("gift_cost", 15))
+    subtotal = slots * cost
+    fee, total = _calculate_sendgifts_pricing(subtotal)
+    gift_label = html.escape(str(wiz.get("gift_label", "🧸 Teddy (15⭐)")))
+    comment = str(wiz.get("comment") or "").strip()
+    comment_line = f"<code>{html.escape(comment)}</code>" if comment else "<i>(none)</i>"
+    fee_line = (
+        f"• <b>Service Fee (10%):</b> <b>{fee}⭐</b>\\n"
+        if fee > 0
+        else "• <b>Service Fee:</b> <b>0⭐</b> <i>(free under 100⭐)</i>\\n"
+    )
+    text = (
+        f"💳 <b>Airdrop Step 4/4 — Review &amp; Pay</b>\\n\\n"
+        f"• <b>Claim Slots:</b> <b>{slots}</b> unique users\\n"
+        f"• <b>Gift Each:</b> {gift_label}\\n"
+        f"• <b>Comment:</b> {comment_line}\\n"
+        f"• <b>Subtotal:</b> {subtotal}⭐\\n"
+        f"{fee_line}"
+        f"• <b>Total Required:</b> <b>{total}⭐</b>\\n\\n"
+        f"<i>After payment you'll receive a shareable link. The first {slots} users who tap Start claim a gift automatically.</i>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"💳 Pay {total}⭐ & Create Airdrop",
+                    callback_data="ad:dispatch",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="« Edit Comment", callback_data="ad:step_cmt"),
+                InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+async def start_airdrop_flow(message: Message) -> None:
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    _clear_other_wizards(user_id, keep="airdrop")
+    AIRDROP_WIZARD[user_id] = {
+        "step": "slots",
+        "total_slots": 10,
+        "gift_label": "🧸 Teddy (15⭐)",
+        "gift_cost": 15,
+        "gift_id": None,
+        "comment": "",
+    }
+    await _reply_tracked(
+        message,
+        f"🎁 <b>Gift Airdrop — Step 1/4: Claim Slots</b>\\n"
+        f"Create a shareable promo drop link! The first N people who tap <b>Start</b> get a gift automatically.\\n\\n"
+        f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>",
+        reply_markup=_airdrop_slots_keyboard(),
+    )
+
+
+@router.message(Command("airdrop"))
+async def cmd_airdrop(message: Message) -> None:
+    if message.chat.type != "private":
+        try:
+            await message.delete()
+        except TelegramAPIError:
+            pass
+        me = await message.bot.get_me()
+        dm_url = f"https://t.me/{me.username}?start=airdrop" if me.username else None
+        markup = (
+            InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="Open Bot DM for Airdrop", url=dm_url)]]
+            )
+            if dm_url
+            else None
+        )
+        note = await message.answer(
+            "🎁 Create Gift Airdrop links in my DM.",
+            reply_markup=markup,
+        )
+        _schedule_delete_after(message.bot, message.chat.id, note.message_id, 15.0)
+        return
+    await start_airdrop_flow(message)
+
+
+@router.callback_query(F.data.startswith("ad:"))
+async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer("Use /airdrop in bot DM.", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    parts = (callback.data or "").split(":", 2)
+    action = parts[1]
+
+    if action == "cancel":
+        await _cancel_all_for_user(
+            callback.bot,
+            user_id,
+            dm_chat_id=callback.message.chat.id,
+            extra_msg_ids=[callback.message.message_id],
+        )
+        note = await callback.bot.send_message(
+            chat_id=callback.message.chat.id,
+            text="✅ Airdrop setup cancelled.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        _schedule_delete_after(callback.bot, callback.message.chat.id, note.message_id)
+        await callback.answer("Cancelled.")
+        return
+
+    _clear_other_wizards(user_id, keep="airdrop")
+    if action == "start":
+        AIRDROP_WIZARD[user_id] = {
+            "step": "slots",
+            "total_slots": 10,
+            "gift_label": "🧸 Teddy (15⭐)",
+            "gift_cost": 15,
+            "gift_id": None,
+            "comment": "",
+        }
+        _track_msg(user_id, callback.message.message_id)
+        await callback.message.edit_text(
+            f"🎁 <b>Gift Airdrop — Step 1/4: Claim Slots</b>\\n"
+            f"Create a shareable promo drop link! The first N people who tap <b>Start</b> get a gift automatically.\\n\\n"
+            f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>",
+            reply_markup=_airdrop_slots_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    wiz = AIRDROP_WIZARD.setdefault(
+        user_id,
+        {
+            "step": "slots",
+            "total_slots": 10,
+            "gift_label": "🧸 Teddy (15⭐)",
+            "gift_cost": 15,
+            "gift_id": None,
+            "comment": "",
+        },
+    )
+    _track_msg(user_id, callback.message.message_id)
+
+    if action == "step_slots":
+        wiz["step"] = "slots"
+        await callback.message.edit_text(
+            f"🎁 <b>Gift Airdrop — Step 1/4: Claim Slots</b>\\n"
+            f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>",
+            reply_markup=_airdrop_slots_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    if action == "slots":
+        slots = max(1, min(MAX_SENDGIFT_RECIPIENTS, int(parts[2])))
+        wiz["total_slots"] = slots
+        wiz["step"] = "gift"
+        await callback.message.edit_text(
+            f"🎁 <b>Airdrop Step 2/4 — Choose Gift</b>\\n"
+            f"<b>Claim Slots:</b> <b>{slots}</b>\\n\\n"
+            f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
+            reply_markup=_airdrop_gift_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    if action == "step_gift":
+        wiz["step"] = "gift"
+        await callback.message.edit_text(
+            f"🎁 <b>Airdrop Step 2/4 — Choose Gift</b>\\n"
+            f"<b>Claim Slots:</b> <b>{wiz['total_slots']}</b>\\n\\n"
+            f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
+            reply_markup=_airdrop_gift_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    if action == "gift":
+        label, cost, gift_id, err = resolve_gift_spec(parts[2])
+        if err or not label:
+            await callback.answer(err or "Invalid gift.", show_alert=True)
+            return
+        wiz["gift_label"] = label
+        wiz["gift_cost"] = cost
+        wiz["gift_id"] = gift_id
+        wiz["step"] = "comment"
+        text, markup = _airdrop_comment_prompt(wiz)
+        await callback.message.edit_text(text, reply_markup=markup)
+        await callback.answer()
+        return
+
+    if action == "step_cmt":
+        wiz["step"] = "comment"
+        text, markup = _airdrop_comment_prompt(wiz)
+        await callback.message.edit_text(text, reply_markup=markup)
+        await callback.answer()
+        return
+
+    if action == "cmt":
+        if parts[2] == "yes":
+            wiz["step"] = "comment_text"
+            await callback.message.edit_text(
+                f"✍️ Send your <b>airdrop gift comment</b> now (max {MAX_GIFT_COMMENT_LEN} chars):",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="Not Required", callback_data="ad:cmt:no")],
+                        [InlineKeyboardButton(text="Cancel", callback_data="ad:cancel")],
+                    ]
+                ),
+            )
+            await callback.answer()
+            return
+        wiz["comment"] = ""
+        wiz["step"] = "ready"
+        text, markup = _airdrop_payment_prompt(wiz)
+        await callback.message.edit_text(text, reply_markup=markup)
+        await callback.answer()
+        return
+
+    if action == "dispatch":
+        slots = max(1, min(MAX_SENDGIFT_RECIPIENTS, int(wiz.get("total_slots", 10))))
+        cost = max(1, min(MAX_GIFT_STARS, int(wiz.get("gift_cost", 15))))
+        subtotal = slots * cost
+        fee, total = _calculate_sendgifts_pricing(subtotal)
+        gift_label = str(wiz.get("gift_label", "🧸 Teddy (15⭐)"))
+        explicit_gift_id = wiz.get("gift_id")
+
+        available_id = await pick_available_gift_id(
+            callback.bot,
+            cost,
+            str(explicit_gift_id) if explicit_gift_id else None,
+            preferred_emoji=preferred_emoji_from_label(gift_label),
+        )
+        if available_id is None:
+            await callback.answer(
+                f"No Telegram gift found in catalog for {cost}⭐ right now.",
+                show_alert=True,
+            )
+            return
+
+        _prune_stale_orders()
+        payload = f"airdrop:{user_id}:{secrets.token_hex(4)}"
+        PENDING_AIRDROPS[payload] = {
+            "sender_id": user_id,
+            "total_slots": slots,
+            "gift_cost": cost,
+            "gift_label": gift_label,
+            "gift_id": available_id,
+            "subtotal_stars": subtotal,
+            "fee_stars": fee,
+            "total_stars": total,
+            "comment": str(wiz.get("comment") or "")[:MAX_GIFT_COMMENT_LEN],
+            "created_at": time.time(),
+        }
+        fee_desc = f" (incl. {fee}⭐ fee)" if fee > 0 else " (no fee)"
+        try:
+            invoice_msg = await callback.bot.send_invoice(
+                chat_id=callback.message.chat.id,
+                title=f"Gift Airdrop: {slots}× {gift_label}",
+                description=f"Promo drop link for {slots} unique claims{fee_desc} via @elitemoderationbot.",
+                payload=payload,
+                provider_token="",
+                currency="XTR",
+                prices=[
+                    LabeledPrice(
+                        label=f"Airdrop {slots}× {gift_label}{fee_desc}",
+                        amount=total,
+                    )
+                ],
+            )
+            _track_msg(user_id, invoice_msg.message_id)
+            PENDING_AIRDROPS[payload]["invoice_msg_id"] = invoice_msg.message_id
+        except TelegramAPIError as exc:
+            PENDING_AIRDROPS.pop(payload, None)
+            await callback.answer(f"Invoice failed: {str(exc)[:120]}", show_alert=True)
+            return
+
+        AIRDROP_WIZARD.pop(user_id, None)
+        await callback.answer("Telegram Stars invoice sent!")
+        return
+
+    await callback.answer()
+
+
+async def claim_airdrop_deep_link(
+    message: Message, session: AsyncSession, code: str
+) -> None:
+    if not message.from_user:
+        return
+    repo = GuardianRepository(session)
+    drop = await repo.get_gift_airdrop_by_code(code)
+    if drop is None:
+        await message.reply("⚠️ This airdrop link is invalid or does not exist.")
+        return
+
+    if not drop.is_active or drop.claimed_slots >= drop.total_slots:
+        await message.reply(
+            f"🏁 This airdrop for <b>{html.escape(drop.gift_label)}</b> has ended "
+            f"(<b>{drop.claimed_slots}/{drop.total_slots}</b> claimed)."
+        )
+        return
+
+    status, claimed, total = await repo.try_claim_airdrop_slot(
+        drop.id, message.from_user.id, message.from_user.username
+    )
+    if status == "already_claimed":
+        await message.reply(
+            f"✅ You already claimed your <b>{html.escape(drop.gift_label)}</b> from this airdrop "
+            f"(<b>{claimed}/{total}</b> claimed)."
+        )
+        return
+    if status != "ok":
+        await message.reply(
+            f"🏁 All <b>{total}</b> gifts in this airdrop have already been claimed!"
+        )
+        return
+
+    gift_id = await pick_available_gift_id(
+        message.bot,
+        drop.gift_cost,
+        drop.gift_id,
+        preferred_emoji=preferred_emoji_from_label(drop.gift_label),
+    )
+    if not gift_id:
+        await repo.rollback_airdrop_claim(drop.id, message.from_user.id)
+        await message.reply(
+            "⚠️ That gift is temporarily unavailable in Telegram's catalog. Please try again shortly."
+        )
+        return
+
+    try:
+        await send_gift_with_retry(
+            message.bot,
+            user_id=message.from_user.id,
+            gift_id=gift_id,
+            comment=drop.comment or "",
+        )
+    except TelegramAPIError as exc:
+        await repo.rollback_airdrop_claim(drop.id, message.from_user.id)
+        logger.warning("Airdrop send_gift failed for %s: %s", message.from_user.id, exc)
+        await message.reply(
+            f"⚠️ Could not deliver your gift right now ({html.escape(str(exc))}). Your slot was released—try tapping the link again."
+        )
+        return
+
+    left = max(0, total - claimed)
+    await message.reply(
+        f"🎉 <b>You claimed {html.escape(drop.gift_label)}!</b>\\n"
+        f"Check your Telegram profile gifts.\\n"
+        f"<i>Remaining slots: {left}/{total}</i>"
+    )
+
 `,
   },
   {
@@ -5436,6 +6271,231 @@ async def cancel_pending_auto_deletes() -> None:
         with suppress(asyncio.CancelledError):
             await task
     _PENDING_TASKS.clear()
+`,
+  },
+  {
+    path: 'tg_guardian/utils/custom_emoji.py',
+    language: 'python',
+    category: 'Services & Utils',
+    summary: 'Telegram custom emoji ID mapping (all 44 emojis) and safe HTML request middleware with fallback.',
+    content: `from __future__ import annotations
+
+import logging
+import os
+import re
+from typing import Any, Awaitable, Callable
+
+from aiogram.client.default import Default
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import (
+    EditMessageCaption,
+    EditMessageText,
+    SendAnimation,
+    SendDocument,
+    SendMessage,
+    SendPhoto,
+    SendVideo,
+)
+from aiogram.methods.base import TelegramMethod, TelegramType
+
+logger = logging.getLogger("elitemoderationbot.emoji")
+
+# Exact mapping of all 44 bot emojis -> Telegram custom emoji IDs.
+# Telegram renders <tg-emoji emoji-id="ID">emoji</tg-emoji> automatically
+# when the bot owner has Telegram Premium (or a Fragment collectible username),
+# and falls back to the standard emoji otherwise.
+CUSTOM_EMOJI_MAP: dict[str, str] = {
+    # General & Status (1–14)
+    "✅": "5895514131896733546",
+    "⚠️": "5420323339723881652",
+    "🔒": "5197288647275071607",
+    "🔄": "5264727218734524899",
+    "⏳": "5382162868831552869",
+    "⏱": "5382194935057372936",
+    "➡️": "5416117059207572332",
+    "👇": "5470177992950946662",
+    "📌": "5397782960512444700",
+    "📢": "5424818078833715060",
+    "💬": "5465300082628763143",
+    "✍️": "5470060791883374114",
+    "🗑": "5445267414562389170",
+    "✨": "5472164874886846699",
+    # Moderation & Roles (15–22)
+    "🛡": "5893365724830765382",
+    "👑": "5467406098367521267",
+    "👤": "5256143829672672750",
+    "🚫": "5240241223632954241",
+    "🔇": "5890838600433536921",
+    "🔊": "5388632425314140043",
+    "👢": "5210952531676504517",
+    "🚨": "5395695537687123235",
+    # Giveaways, Payments & Ranks (23–36)
+    "⭐": "5463289097336405244",
+    "🎁": "5199749070830197566",
+    "💰": "5375296873982604963",
+    "💳": "5445353829304387411",
+    "🚀": "5445284980978621387",
+    "🎉": "5436040291507247633",
+    "🏁": "5411520005386806155",
+    "🏴": "5411091492204716695",
+    "🏆": "5409008750893734809",
+    "🥇": "5280735858926822987",
+    "🥈": "5283195573812340110",
+    "🥉": "5282750778409233531",
+    "4️⃣": "5793901252987330401",
+    "5️⃣": "5794066823976592976",
+    # Star Gift Presets (37–44)
+    "🧸": "5397915559037785261",
+    "❤️": "5449505950283078474",
+    "🌹": "5440911110838425969",
+    "💐": "5190661263629243818",
+    "🎂": "5370999492914976897",
+    "🍾": "5370900768796711127",
+    "💍": "5402100905883488232",
+    "💎": "5471952986970267163",
+}
+
+# Build variant lookup table so emojis match with or without VS16 (\\ufe0f).
+_LOOKUP_MAP: dict[str, str] = {}
+for _emoji, _eid in CUSTOM_EMOJI_MAP.items():
+    _LOOKUP_MAP[_emoji] = _eid
+    _stripped = _emoji.replace("\\ufe0f", "")
+    _LOOKUP_MAP.setdefault(_stripped, _eid)
+    if _emoji not in {"4️⃣", "5️⃣"} and "\\ufe0f" not in _emoji:
+        _LOOKUP_MAP.setdefault(_emoji + "\\ufe0f", _eid)
+
+# Longest-first alternation so multi-codepoint emojis (4️⃣, ⚠️, ❤️, ✍️) match cleanly.
+_EMOJI_PATTERN = re.compile(
+    "|".join(re.escape(k) for k in sorted(_LOOKUP_MAP.keys(), key=len, reverse=True))
+)
+
+# Tokenize HTML tags so we never rewrite inside tags, <code>, <pre>, or <tg-emoji>.
+_HTML_TOKEN_PATTERN = re.compile(r"(<[^>]+>)")
+
+_TEXT_METHODS = (SendMessage, EditMessageText)
+_CAPTION_METHODS = (SendPhoto, SendAnimation, SendDocument, SendVideo, EditMessageCaption)
+
+
+def custom_emojis_enabled() -> bool:
+    raw = os.getenv("CUSTOM_EMOJIS_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def get_custom_emoji_id(emoji: str) -> str | None:
+    return _LOOKUP_MAP.get(emoji) or _LOOKUP_MAP.get(emoji.replace("\\ufe0f", ""))
+
+
+def apply_custom_emojis(html_text: str) -> str:
+    """Wrap mapped emojis in Telegram HTML <tg-emoji> tags safely."""
+    if not html_text or not custom_emojis_enabled():
+        return html_text
+
+    tokens = _HTML_TOKEN_PATTERN.split(html_text)
+    out: list[str] = []
+    skip_depth_code = 0
+    skip_depth_pre = 0
+    skip_depth_tg_emoji = 0
+
+    for tok in tokens:
+        if not tok:
+            continue
+        if tok.startswith("<") and tok.endswith(">"):
+            lower = tok.lower()
+            if lower.startswith("<code") and (len(lower) == 5 or lower[5] in " >"):
+                skip_depth_code += 1
+            elif lower.startswith("</code"):
+                skip_depth_code = max(0, skip_depth_code - 1)
+            elif lower.startswith("<pre") and (len(lower) == 4 or lower[4] in " >"):
+                skip_depth_pre += 1
+            elif lower.startswith("</pre"):
+                skip_depth_pre = max(0, skip_depth_pre - 1)
+            elif lower.startswith("<tg-emoji") and (len(lower) == 9 or lower[9] in " >"):
+                skip_depth_tg_emoji += 1
+            elif lower.startswith("</tg-emoji"):
+                skip_depth_tg_emoji = max(0, skip_depth_tg_emoji - 1)
+            out.append(tok)
+            continue
+
+        if skip_depth_code or skip_depth_pre or skip_depth_tg_emoji:
+            out.append(tok)
+        else:
+            out.append(
+                _EMOJI_PATTERN.sub(
+                    lambda m: f'<tg-emoji emoji-id="{_LOOKUP_MAP[m.group(0)]}">{m.group(0)}</tg-emoji>',
+                    tok,
+                )
+            )
+
+    return "".join(out)
+
+
+def _is_html_parse_mode(parse_mode: Any) -> bool:
+    if isinstance(parse_mode, Default):
+        return True
+    if parse_mode is None:
+        return False
+    return str(parse_mode).upper() == "HTML"
+
+
+def _is_custom_emoji_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "custom_emoji" in msg
+        or "document_invalid" in msg
+        or "emoji" in msg
+        or "entity" in msg
+    )
+
+
+class CustomEmojiRequestMiddleware(BaseRequestMiddleware):
+    """Automatically maps standard emojis in outgoing HTML messages to custom emojis.
+
+    Never modifies InlineKeyboardButton/ReplyKeyboardButton labels, invoice strings,
+    or callback toasts. If Telegram rejects a custom emoji ID, retries once with the
+    original standard emojis so bot replies never fail.
+    """
+
+    async def __call__(
+        self,
+        make_request: Callable[[Any, TelegramMethod[TelegramType]], Awaitable[TelegramType]],
+        bot: Any,
+        method: TelegramMethod[TelegramType],
+    ) -> TelegramType:
+        if not custom_emojis_enabled():
+            return await make_request(bot, method)
+
+        field_name: str | None = None
+        if isinstance(method, _TEXT_METHODS):
+            field_name = "text"
+        elif isinstance(method, _CAPTION_METHODS):
+            field_name = "caption"
+
+        if field_name is None:
+            return await make_request(bot, method)
+
+        if not _is_html_parse_mode(getattr(method, "parse_mode", None)):
+            return await make_request(bot, method)
+
+        original_val = getattr(method, field_name, None)
+        if not isinstance(original_val, str) or not original_val:
+            return await make_request(bot, method)
+
+        transformed = apply_custom_emojis(original_val)
+        if transformed == original_val:
+            return await make_request(bot, method)
+
+        updated_method = method.model_copy(update={field_name: transformed})
+        try:
+            return await make_request(bot, updated_method)
+        except TelegramBadRequest as exc:
+            if _is_custom_emoji_error(exc):
+                logger.warning(
+                    "Telegram rejected custom emoji markup (%s); retrying with standard emojis",
+                    exc,
+                )
+                return await make_request(bot, method)
+            raise
 `,
   },
 ];

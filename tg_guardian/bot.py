@@ -34,6 +34,7 @@ from modules.giveaway.daily_stars import process_due_daily_payouts
 from modules.giveaway.service import giveaway_service
 from modules.warnings.service import WarningService
 from utils.auto_delete import cancel_pending_auto_deletes
+from utils.custom_emoji import CustomEmojiRequestMiddleware
 from utils.logging_setup import configure_logging
 
 logger = logging.getLogger("elitemoderationbot.bot")
@@ -81,13 +82,13 @@ PRIVATE_COMMANDS = [
     BotCommand(command="start", description="Show @elitemoderationbot welcome menu"),
     BotCommand(command="help", description="Open command reference"),
     BotCommand(command="pickgc", description="Select connected group/channel"),
-    BotCommand(command="starvault", description="View Star balance and daily leaders"),
-    BotCommand(command="startdaily", description="Guided 1-day Star giveaway wizard"),
-    BotCommand(command="giveaway", description="Start live hold-the-lead or race event"),
+    BotCommand(command="giveaway", description="Giveaway hub: live race, daily & airdrop"),
+    BotCommand(command="daily", description="Daily top-chatter giveaway & balance"),
+    BotCommand(command="airdrop", description="Create promo Star gift drop link"),
     BotCommand(command="endgiveaway", description="Stop active live event"),
     BotCommand(command="sendgifts", description="Send Telegram Star gifts (up to 100⭐)"),
-    BotCommand(command="cancel", description="Cancel active setup and delete messages"),
-    BotCommand(command="dashboard", description="Bot owner connected groups dashboard"),
+    BotCommand(command="cancel", description="Cancel active setup and payment button"),
+    BotCommand(command="dashboard", description="Owner: Groups, People, Logs & Payments"),
     BotCommand(command="id", description="Get your Telegram user ID"),
 ]
 
@@ -302,6 +303,7 @@ async def main() -> None:
         token=cfg.bot_token.get_secret_value(),
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    bot.session.middleware(CustomEmojiRequestMiddleware())
     dp = Dispatcher(storage=storage)
 
     # Outer & inner middlewares

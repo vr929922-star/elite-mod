@@ -168,7 +168,7 @@ async def deliver_daily_payout(
         return (
             f"🏁 <b>Giveaway Ended</b>{header_target}\n"
             "No eligible chatters were recorded today. Vault balance was not spent.\n"
-            "<i>Run /startdaily anytime to host a new giveaway.</i>"
+            "<i>Run /daily anytime to host a new giveaway.</i>"
         )
 
     cost = max(1, min(int(cfg.daily_gift_cost), MAX_GIFT_STARS))
@@ -230,7 +230,7 @@ async def deliver_daily_payout(
         + "\n".join(delivered)
         + comment_block
         + f"\n💰 Remaining vault: <b>{cfg.star_balance} Stars</b>{extra}\n"
-        + "🏁 <i>This giveaway has ended. Run /startdaily to host another.</i>"
+        + "🏁 <i>This giveaway has ended. Run /daily to host another.</i>"
     )
 
 

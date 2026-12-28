@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import (
@@ -11,10 +12,13 @@ from database.models import (
     AllowedDomain,
     CaptchaSession,
     DailyChatCount,
+    GiftAirdrop,
+    GiftAirdropClaim,
     Group,
     GroupSettings,
     ModerationAction,
     RaidEvent,
+    StarPayment,
     User,
     Warning,
     WordFilter,
@@ -470,3 +474,235 @@ class GuardianRepository:
             .limit(max(1, min(limit, 20)))
         )
         return list((await self.session.execute(stmt)).scalars().all())
+
+    async def count_users(self) -> int:
+        res = await self.session.execute(select(func.count(User.user_id)))
+        return int(res.scalar_one() or 0)
+
+    async def list_recent_users(self, limit: int = 20) -> list[User]:
+        stmt = (
+            select(User)
+            .where(User.is_bot.is_(False))
+            .order_by(User.last_seen_at.desc())
+            .limit(max(1, min(limit, 50)))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def list_recent_moderation_logs(
+        self, limit: int = 15
+    ) -> list[tuple[ModerationAction, str | None]]:
+        stmt = (
+            select(ModerationAction, Group.title)
+            .outerjoin(Group, ModerationAction.group_id == Group.group_id)
+            .order_by(ModerationAction.created_at.desc(), ModerationAction.id.desc())
+            .limit(max(1, min(limit, 40)))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [(action, title) for action, title in rows]
+
+    async def record_star_payment(
+        self,
+        *,
+        user_id: int,
+        username: str | None,
+        payment_type: str,
+        subtotal_stars: int,
+        fee_stars: int,
+        total_stars: int,
+        details: str = "",
+        status: str = "paid",
+        group_id: int | None = None,
+        charge_id: str | None = None,
+    ) -> StarPayment:
+        if charge_id:
+            existing = (
+                await self.session.execute(
+                    select(StarPayment).where(StarPayment.charge_id == charge_id)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                existing.status = status
+                existing.details = details[:256]
+                await self.session.flush()
+                return existing
+        entry = StarPayment(
+            user_id=user_id,
+            username=username[:64] if username else None,
+            payment_type=payment_type[:24],
+            group_id=group_id,
+            subtotal_stars=max(0, int(subtotal_stars)),
+            fee_stars=max(0, int(fee_stars)),
+            total_stars=max(0, int(total_stars)),
+            details=details[:256],
+            status=status[:24],
+            charge_id=charge_id[:128] if charge_id else None,
+        )
+        self.session.add(entry)
+        await self.session.flush()
+        return entry
+
+    async def list_recent_payments(self, limit: int = 15) -> list[StarPayment]:
+        stmt = (
+            select(StarPayment)
+            .order_by(StarPayment.created_at.desc(), StarPayment.id.desc())
+            .limit(max(1, min(limit, 40)))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def get_payment_totals(self) -> tuple[int, int, int, int]:
+        """Returns (paid_count, total_stars_paid, total_fee_stars, refunded_count)."""
+        stmt_paid = select(
+            func.count(StarPayment.id),
+            func.coalesce(func.sum(StarPayment.total_stars), 0),
+            func.coalesce(func.sum(StarPayment.fee_stars), 0),
+        ).where(StarPayment.status != "refunded")
+        row = (await self.session.execute(stmt_paid)).one()
+        stmt_ref = select(func.count(StarPayment.id)).where(
+            StarPayment.status == "refunded"
+        )
+        ref_count = int((await self.session.execute(stmt_ref)).scalar_one() or 0)
+        return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0), ref_count
+
+    async def create_gift_airdrop(
+        self,
+        *,
+        code: str,
+        creator_id: int,
+        creator_username: str | None,
+        gift_id: str | None,
+        gift_label: str,
+        gift_cost: int,
+        comment: str,
+        total_slots: int,
+        subtotal_stars: int,
+        fee_stars: int,
+        total_stars: int,
+        charge_id: str | None = None,
+    ) -> GiftAirdrop:
+        drop = GiftAirdrop(
+            code=code[:32],
+            creator_id=creator_id,
+            creator_username=creator_username[:64] if creator_username else None,
+            gift_id=gift_id[:64] if gift_id else None,
+            gift_label=gift_label[:64],
+            gift_cost=max(1, int(gift_cost)),
+            comment=comment[:128],
+            total_slots=max(1, int(total_slots)),
+            claimed_slots=0,
+            subtotal_stars=max(0, int(subtotal_stars)),
+            fee_stars=max(0, int(fee_stars)),
+            total_stars=max(0, int(total_stars)),
+            is_active=True,
+            charge_id=charge_id[:128] if charge_id else None,
+        )
+        self.session.add(drop)
+        await self.session.flush()
+        return drop
+
+    async def get_gift_airdrop_by_code(self, code: str) -> GiftAirdrop | None:
+        clean = code.strip()
+        if not clean:
+            return None
+        stmt = select(GiftAirdrop).where(GiftAirdrop.code == clean)
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_recent_airdrops(self, limit: int = 10) -> list[GiftAirdrop]:
+        stmt = (
+            select(GiftAirdrop)
+            .order_by(GiftAirdrop.created_at.desc(), GiftAirdrop.id.desc())
+            .limit(max(1, min(limit, 30)))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def try_claim_airdrop_slot(
+        self, airdrop_id: int, user_id: int, username: str | None = None
+    ) -> tuple[str, int, int]:
+        """Atomically reserves one airdrop slot. Returns (status, claimed_slots, total_slots)."""
+        drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
+        if drop is None:
+            return "not_found", 0, 0
+        existing = (
+            await self.session.execute(
+                select(GiftAirdropClaim).where(
+                    GiftAirdropClaim.airdrop_id == airdrop_id,
+                    GiftAirdropClaim.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            return "already_claimed", int(drop.claimed_slots), int(drop.total_slots)
+
+        res = await self.session.execute(
+            update(GiftAirdrop)
+            .where(
+                GiftAirdrop.id == airdrop_id,
+                GiftAirdrop.is_active.is_(True),
+                GiftAirdrop.claimed_slots < GiftAirdrop.total_slots,
+            )
+            .values(claimed_slots=GiftAirdrop.claimed_slots + 1)
+        )
+        if (res.rowcount or 0) == 0:
+            drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
+            return (
+                "ended",
+                int(drop.claimed_slots) if drop else 0,
+                int(drop.total_slots) if drop else 0,
+            )
+
+        try:
+            async with self.session.begin_nested():
+                self.session.add(
+                    GiftAirdropClaim(
+                        airdrop_id=airdrop_id,
+                        user_id=user_id,
+                        username=username[:64] if username else None,
+                    )
+                )
+                await self.session.flush()
+        except IntegrityError:
+            await self.session.execute(
+                update(GiftAirdrop)
+                .where(
+                    GiftAirdrop.id == airdrop_id,
+                    GiftAirdrop.claimed_slots > 0,
+                )
+                .values(claimed_slots=GiftAirdrop.claimed_slots - 1)
+            )
+            drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
+            return (
+                "already_claimed",
+                int(drop.claimed_slots) if drop else 0,
+                int(drop.total_slots) if drop else 0,
+            )
+
+        drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
+        if drop and drop.claimed_slots >= drop.total_slots:
+            drop.is_active = False
+            await self.session.flush()
+        return (
+            "ok",
+            int(drop.claimed_slots) if drop else 0,
+            int(drop.total_slots) if drop else 0,
+        )
+
+    async def rollback_airdrop_claim(self, airdrop_id: int, user_id: int) -> None:
+        del_res = await self.session.execute(
+            delete(GiftAirdropClaim).where(
+                GiftAirdropClaim.airdrop_id == airdrop_id,
+                GiftAirdropClaim.user_id == user_id,
+            )
+        )
+        if (del_res.rowcount or 0) > 0:
+            await self.session.execute(
+                update(GiftAirdrop)
+                .where(
+                    GiftAirdrop.id == airdrop_id,
+                    GiftAirdrop.claimed_slots > 0,
+                )
+                .values(
+                    claimed_slots=GiftAirdrop.claimed_slots - 1,
+                    is_active=True,
+                )
+            )
+            await self.session.flush()
+

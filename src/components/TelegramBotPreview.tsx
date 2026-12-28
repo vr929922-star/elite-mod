@@ -147,8 +147,8 @@ const GIVEAWAY_DM_COMMANDS = new Set([
   '/pickgc',
   '/giveaway',
   '/endgiveaway',
-  '/starvault',
-  '/startdaily',
+  '/daily',
+  '/airdrop',
   '/sendgifts',
 ]);
 
@@ -692,14 +692,67 @@ export default function TelegramBotPreview() {
     );
   };
 
-  const buildOwnerDashboardButtons = (sourceGroups: GroupSettings[] = groups): InlineBtn[][] =>
-    sourceGroups.map((g) => [
-      { label: `Open: ${g.groupTitle.split(' ')[0]}`, callbackData: `nav:${g.groupId}` },
-      {
-        label: g.chatLocked ? 'Unlock GC' : 'Lock GC',
-        callbackData: `ownercfg:${g.groupId}:chatLocked`,
-      },
-    ]);
+  const buildOwnerTabText = (
+    tab: 'groups' | 'people' | 'logs' | 'payments',
+    sourceGroups: GroupSettings[] = groups
+  ) => {
+    if (tab === 'people') {
+      const lines = SIM_USERS.map(
+        (u, idx) => `${idx + 1}. **${u.firstName}** (@${u.username}) · ID \`${u.id}\``
+      );
+      return `👤 **Owner Dashboard — People**\nTotal Seen: **${SIM_USERS.length}**\n\n${lines.join('\n')}`;
+    }
+    if (tab === 'logs') {
+      const recent = logs.slice(0, 8);
+      if (recent.length === 0) {
+        return `📋 **Owner Dashboard — Logs**\n\nNo moderation actions logged yet.`;
+      }
+      const lines = recent.map(
+        (l, idx) => `${idx + 1}. **${l.action.toUpperCase()}** · Target \`${l.userId}\` by ${l.adminLabel}\n   • ${l.reason}`
+      );
+      return `📋 **Owner Dashboard — Logs**\nLatest **${recent.length}** action(s)\n\n${lines.join('\n')}`;
+    }
+    if (tab === 'payments') {
+      const totalVault = sourceGroups.reduce((s, g) => s + (starVaults[g.groupId] || 0), 0);
+      return (
+        `💰 **Owner Dashboard — Payments**\n` +
+        `Vault Balances: **${totalVault}⭐** · Fee Rule: **10% from 100⭐**\n\n` +
+        `• Tracked types: \`sendgifts\`, \`airdrop\`, \`daily_deposit\`\n` +
+        `• All paid/refunded Stars orders and active airdrop drop links appear here in the live bot.`
+      );
+    }
+    return buildOwnerDashboardText(sourceGroups);
+  };
+
+  const buildOwnerDashboardButtons = (
+    sourceGroups: GroupSettings[] = groups,
+    activeTab: 'groups' | 'people' | 'logs' | 'payments' = 'groups'
+  ): InlineBtn[][] => {
+    const lbl = (k: 'groups' | 'people' | 'logs' | 'payments', t: string) =>
+      activeTab === k ? `• ${t} •` : t;
+    const rows: InlineBtn[][] = [
+      [
+        { label: lbl('groups', '🛡 Groups'), callbackData: 'ownertab:groups' },
+        { label: lbl('people', '👤 People'), callbackData: 'ownertab:people' },
+      ],
+      [
+        { label: lbl('logs', '📋 Logs'), callbackData: 'ownertab:logs' },
+        { label: lbl('payments', '💰 Payments'), callbackData: 'ownertab:payments' },
+      ],
+    ];
+    if (activeTab === 'groups') {
+      for (const g of sourceGroups) {
+        rows.push([
+          { label: `Open: ${g.groupTitle.split(' ')[0]}`, callbackData: `nav:${g.groupId}` },
+          {
+            label: g.chatLocked ? 'Unlock GC' : 'Lock GC',
+            callbackData: `ownercfg:${g.groupId}:chatLocked`,
+          },
+        ]);
+      }
+    }
+    return rows;
+  };
 
   const emitLog = (
     groupId: number,
@@ -772,7 +825,27 @@ export default function TelegramBotPreview() {
         botReply(activeChatId, 'Access denied. Bot owner only.');
         return;
       }
-      botReply(activeChatId, buildOwnerDashboardText(), undefined, buildOwnerDashboardButtons());
+      botReply(activeChatId, buildOwnerTabText('groups'), undefined, buildOwnerDashboardButtons(groups, 'groups'));
+      return;
+    }
+
+    if (callbackData.startsWith('ownertab:')) {
+      if (activeSender.id !== BOT_OWNER_ID) {
+        botReply(activeChatId, 'Access denied. Bot owner only.');
+        return;
+      }
+      const tab = callbackData.split(':')[1] as 'groups' | 'people' | 'logs' | 'payments';
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? {
+                ...m,
+                text: buildOwnerTabText(tab, groups),
+                inlineButtons: buildOwnerDashboardButtons(groups, tab),
+              }
+            : m
+        )
+      );
       return;
     }
 
@@ -896,7 +969,7 @@ export default function TelegramBotPreview() {
         index:
           `**@${BOT_USERNAME} Command Modules**\nSelect a category below to inspect commands:` +
           (isBotDm
-            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/starvault` `/startdaily` `/giveaway` `/endgiveaway`'
+            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/giveaway` `/daily` `/airdrop` `/endgiveaway` `/cancel`'
             : ''),
         mod:
           '**Moderation (Admins)**\n' +
@@ -1267,7 +1340,7 @@ export default function TelegramBotPreview() {
         emitLog(gid, 'daily_giveaway_set', gid, groups.find((g) => g.groupId === gid)?.groupUsername ?? null, activeSender.id, `@${activeSender.username}`, `1-day GW: Top ${wiz.topN} · ${wiz.giftLabel} · ${wiz.comment ? `"${wiz.comment}"` : 'no comment'}`);
         const panel = renderStarVaultPanel(gid, cfg);
         editMsg(
-          `🚀 **1-Day Giveaway Launched!**\nIt will deliver at the end of today and **stop automatically** until you run \`/startdaily\` again.\n\n${panel.text}`,
+          `🚀 **1-Day Giveaway Launched!**\nIt will deliver at the end of today and **stop automatically** until you run \`/daily\` again.\n\n${panel.text}`,
           panel.buttons
         );
         return;
@@ -1638,7 +1711,7 @@ export default function TelegramBotPreview() {
     const commentDisplay = cfg?.comment ? `\`${cfg.comment}\`` : '_(none — normal gift)_';
     const dailyLine = cfg && cfg.enabled
       ? `**Status:** Active today _(1-day run — auto-stops after payout)_\n**Prize:** Top **${cfg.topN}** (1–20) · ${cfg.giftLabel}\n**Comment:** ${commentDisplay}\n**Required:** **${cfg.topN * cfg.giftCostStars} Stars**`
-      : '**Status:** Inactive _(run `/startdaily` to launch a 1-day giveaway)_';
+      : '**Status:** Inactive _(run `/daily` to launch a 1-day giveaway)_';
     return {
       text:
         `⭐ **Star Vault & Daily Gifts**\n` +
@@ -1675,7 +1748,7 @@ export default function TelegramBotPreview() {
     const replyChat = isBotDm ? BOT_DM_ID : gid;
     const cfg = dailyGiveaways[gid];
     if (!cfg || !cfg.enabled) {
-      botReply(replyChat, 'No active 1-day giveaway. Run `/startdaily` first.');
+      botReply(replyChat, 'No active 1-day giveaway. Run `/daily` first.');
       return;
     }
     const gMap = dailyCountsRef.current.get(gid);
@@ -1702,7 +1775,7 @@ export default function TelegramBotPreview() {
     }
     setStarVaults((prev) => ({ ...prev, [gid]: remaining }));
     const todayKey = new Date().toISOString().slice(0, 10);
-    // Automatically stop after this 1-day run until the owner starts another via /startdaily
+    // Automatically stop after this 1-day run until the owner starts another via /daily
     setDailyGiveaways((prev) => ({
       ...prev,
       [gid]: { ...cfg, enabled: false, lastPayoutDay: todayKey },
@@ -1712,7 +1785,7 @@ export default function TelegramBotPreview() {
     if (delivered.length === 0) {
       botReply(
         replyChat,
-        `Not enough stored Stars in the vault (**${remaining}⭐** left, need **${cfg.giftCostStars}⭐** per gift). Run \`/startdaily\` to deposit & start again.\n🏁 _This 1-day giveaway has ended._`
+        `Not enough stored Stars in the vault (**${remaining}⭐** left, need **${cfg.giftCostStars}⭐** per gift). Run \`/daily\` to deposit & start again.\n🏁 _This 1-day giveaway has ended._`
       );
       return;
     }
@@ -1723,7 +1796,7 @@ export default function TelegramBotPreview() {
       `Top **${delivered.length}** chatter(s) received **${cfg.giftLabel}**\n\n` +
       `${delivered.join('\n')}${commentBlock}\n` +
       `💰 Remaining vault: **${remaining} Stars**${footer}\n` +
-      `🏁 _This 1-day giveaway has ended automatically. Run \`/startdaily\` to host another._`;
+      `🏁 _This 1-day giveaway has ended automatically. Run \`/daily\` to host another._`;
     botReply(gid, announcement);
     if (replyChat !== gid) {
       botReply(replyChat, announcement);
@@ -1802,7 +1875,7 @@ export default function TelegramBotPreview() {
         activeChatId,
         `**@${BOT_USERNAME} Command Modules**\nSelect a category below to inspect commands:` +
           (isBotDm
-            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/starvault` `/startdaily` `/giveaway` `/endgiveaway` `/cancel`'
+            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/giveaway` `/daily` `/airdrop` `/endgiveaway` `/cancel`'
             : ''),
         userMsgId,
         HelpButtons()
@@ -1958,29 +2031,20 @@ export default function TelegramBotPreview() {
         return;
       }
 
-      if (cmd === '/starvault') {
+      if (cmd === '/daily') {
         const panel = renderStarVaultPanel(targetGroup.groupId);
         botReply(BOT_DM_ID, panel.text, userMsgId, panel.buttons);
         return;
       }
 
-      if (cmd === '/startdaily') {
-        setSendGiftsWizard(null);
-        const init: DailyWizardState = {
-          groupId: targetGroup.groupId,
-          groupTitle: targetGroup.groupTitle,
-          step: 'winners',
-          topN: 5,
-          giftLabel: '🧸 Teddy (15⭐)',
-          giftCost: 15,
-          comment: '',
-        };
-        setDailyWizard(init);
+      if (cmd === '/airdrop') {
         botReply(
           BOT_DM_ID,
-          `🎁 **Step 1/4 — Winners** (${formatGroupDisplay(targetGroup)})\nHow many **top chatters** should win today's 1-day giveaway?\n_Tap a button below or type any number from 1 to 20._`,
-          userMsgId,
-          buildWinnersButtons(targetGroup.groupId)
+          `🎁 **Gift Airdrop — Promo Drop Link**\n` +
+            `Create a shareable link (\`t.me/${BOT_USERNAME}?start=drop_...\`). The first N unique users who tap **Start** receive a gift automatically!\n\n` +
+            `• Fee rule: **0⭐** under 100⭐ · **10%** from 100⭐\n` +
+            `• Works in the live bot via \`/airdrop\` or inside \`/giveaway\`.`,
+          userMsgId
         );
         return;
       }
@@ -2873,7 +2937,7 @@ export default function TelegramBotPreview() {
       | 'raid'
       | 'summary'
       | 'giveaway'
-      | 'starvault'
+      | 'daily'
   ) => {
     setShowMoreMenu(false);
     if (!activeGroup) return;
@@ -2882,7 +2946,7 @@ export default function TelegramBotPreview() {
     if (kind === 'word') sendMessage('Claim FREE CRYPTO airdrop right now', SIM_USERS[4].id);
     if (kind === 'summary') sendMessage('/summary', activeSender.id);
     if (kind === 'giveaway') sendMessage('/giveaway 2m 300 stars', BOT_OWNER_ID);
-    if (kind === 'starvault') sendMessage('/starvault', BOT_OWNER_ID);
+    if (kind === 'daily') sendMessage('/daily', BOT_OWNER_ID);
     if (kind === 'flood') {
       for (let i = 1; i <= activeGroup.antiFloodLimit + 1; i++) {
         sendMessage(`spam burst ${i}`, SIM_USERS[4].id);
@@ -3077,10 +3141,10 @@ export default function TelegramBotPreview() {
                     Start giveaway event (2m · 300 stars)
                   </button>
                   <button
-                    onClick={() => triggerEvent('starvault')}
+                    onClick={() => triggerEvent('daily')}
                     className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
                   >
-                    Open Star Vault & Daily Gifts
+                    Open /daily Giveaway & Balance
                   </button>
                   <div className="my-1 border-t border-[#27272a]" />
                   <button

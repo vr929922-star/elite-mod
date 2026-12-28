@@ -5,8 +5,8 @@ Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiog
 **Zero AI Moderation.** Every enforcement rule (bans, warns, mutes, filters, links, flood, raids) is transparent, deterministic, fast, and isolated per group. Admins and owners are exempt from all moderation restrictions. AI is only used optionally for `/summary` when `GEMINI_API_KEY` is set.
 
 ## Core Modules
-- **Owner Dashboard (`/dashboard`)**: Bot-owner-only list of all connected groups, protections, lock status, and inline Lock/Unlock controls.
-- **Giveaways & Star Gifts (`/sendgifts`, `/pickgc`, `/starvault`, `/startdaily`, `/giveaway`)**: Anyone in Telegram can send Star gifts (up to 100⭐ per gift) via `/sendgifts` in DM using Telegram's global user picker, forwarded messages, contacts, user IDs, or channels; group owners manage Star vaults and 1-day/live giveaways per connected group.
+- **Owner Dashboard (`/dashboard`)**: Bot-owner-only dashboard with **Groups** (Lock/Unlock), **People**, **Logs**, and **Payments** (including fees, refunds, and active airdrops).
+- **Giveaways & Star Gifts (`/sendgifts`, `/pickgc`, `/giveaway`, `/daily`, `/airdrop`, `/endgiveaway`)**: Send Star gifts (up to 100⭐), run live events or `/daily` top-chatter giveaways with integrated Star balance, or create shareable `/airdrop` promo drop links that automatically deliver gifts to the first N users who tap Start.
 - **Moderation & Auto-Clean**: `/warn`, `/dwarn`, `/warns`, `/mute`, `/dmute`, `/unmute`, `/ban`, `/unban`, `/kick`, `/promote`, `/demote`, `/info`, and `/id` work by reply, `@username`, or numeric user ID, displaying explicit reasons alongside warnings/bans and a one-tap `Remove warn (admin only)` button; admin/bot command messages auto-delete after 2 minutes.
 - **AI Chat Summary (`/summary`)**: Recaps missed group messages via Gemini (`GEMINI_API_KEY` in `.env`, model `gemini-helium`) with shared cooldown flood protection.
 - **Anti-Spam / Anti-Flood (`/setflood`) / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (`/captcha on|off`)**.

@@ -293,3 +293,71 @@ class DailyChatCount(Base):
     username: Mapped[str | None] = mapped_column(String(64))
     first_name: Mapped[str] = mapped_column(String(128), default="Member", nullable=False)
     message_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+class StarPayment(Base):
+    __tablename__ = "star_payments"
+    __table_args__ = (
+        Index("ix_star_payments_created", "created_at"),
+        Index("ix_star_payments_user_created", "user_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64))
+    payment_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    group_id: Mapped[int | None] = mapped_column(BigInteger)
+    subtotal_stars: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    fee_stars: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_stars: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    details: Mapped[str] = mapped_column(String(256), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="paid", nullable=False)
+    charge_id: Mapped[str | None] = mapped_column(String(128), unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class GiftAirdrop(Base):
+    __tablename__ = "gift_airdrops"
+    __table_args__ = (
+        Index("ix_gift_airdrops_creator", "creator_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    creator_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    creator_username: Mapped[str | None] = mapped_column(String(64))
+    gift_id: Mapped[str | None] = mapped_column(String(64))
+    gift_label: Mapped[str] = mapped_column(String(64), nullable=False)
+    gift_cost: Mapped[int] = mapped_column(Integer, nullable=False)
+    comment: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    total_slots: Mapped[int] = mapped_column(Integer, nullable=False)
+    claimed_slots: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    subtotal_stars: Mapped[int] = mapped_column(Integer, nullable=False)
+    fee_stars: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_stars: Mapped[int] = mapped_column(Integer, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    charge_id: Mapped[str | None] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class GiftAirdropClaim(Base):
+    __tablename__ = "gift_airdrop_claims"
+    __table_args__ = (
+        UniqueConstraint("airdrop_id", "user_id", name="uq_airdrop_claim_user"),
+        Index("ix_airdrop_claims_airdrop", "airdrop_id"),
+    )
+
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
+    airdrop_id: Mapped[int] = mapped_column(
+        PKInt, ForeignKey("gift_airdrops.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64))
+    claimed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
