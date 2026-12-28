@@ -283,8 +283,9 @@ async def deliver_daily_payout(
     delivered: list[str] = []
     skipped = 0
     failed = 0
+    balance_low = False
 
-    for entry in ranked:
+    for idx, entry in enumerate(ranked):
         if not await repo.deduct_stars(cfg.group_id, cost):
             skipped += 1
             continue
@@ -298,7 +299,16 @@ async def deliver_daily_payout(
         except TelegramAPIError as exc:
             await repo.add_stars(cfg.group_id, cost)
             failed += 1
+            err_l = str(exc).lower()
             logger.warning("send_gift failed for user %s: %s", entry.user_id, exc)
+            if (
+                "balance_too_low" in err_l
+                or "not enough stars" in err_l
+                or "insufficient balance" in err_l
+            ):
+                balance_low = True
+                skipped += len(ranked) - (idx + 1)
+                break
             continue
 
         handle = f"@{html.escape(entry.username)}" if entry.username else html.escape(entry.first_name)
@@ -307,16 +317,18 @@ async def deliver_daily_payout(
         )
 
     if not delivered:
+        low_note = " (bot Star balance too low — top up Stars)" if balance_low else ""
         return (
             f"🏁 <b>Giveaway Ended</b>{header_target}\n"
             f"No gifts were delivered (Vault: <b>{cfg.star_balance}⭐</b>, "
-            f"needed <b>{cost}⭐</b> each, failed: {failed})."
+            f"needed <b>{cost}⭐</b> each, failed: {failed}){low_note}."
         )
 
     comment_block = f"\n\n💬 <i>&quot;{html.escape(comment)}&quot;</i>" if comment else ""
     extra = ""
     if skipped or failed:
-        extra = f"\n\n<i>Skipped (low balance): {skipped} · Failed deliveries: {failed}</i>"
+        low_suffix = " · Bot Star balance too low" if balance_low else ""
+        extra = f"\n\n<i>Skipped (low balance): {skipped} · Failed deliveries: {failed}{low_suffix}</i>"
 
     return (
         f"🎁 <b>Giveaway Ended &amp; Gifts Delivered!</b>{header_target}\n"

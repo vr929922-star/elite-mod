@@ -233,7 +233,11 @@ async def cb_owner_toggle_lock(callback: CallbackQuery, session: AsyncSession) -
     if not _is_bot_owner(callback.from_user.id):
         await callback.answer("Access denied. Bot owner only.", show_alert=True)
         return
-    group_id = int(callback.data.split(":", 2)[2])
+    try:
+        group_id = int((callback.data or "").split(":", 2)[2])
+    except (IndexError, ValueError):
+        await callback.answer("Invalid group ID.", show_alert=True)
+        return
     repo = GuardianRepository(session)
     rows = await repo.list_groups_with_settings()
     target = next((cfg for g, cfg in rows if g.group_id == group_id), None)

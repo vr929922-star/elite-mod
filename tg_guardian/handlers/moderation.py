@@ -1385,6 +1385,7 @@ async def inspect_group_message(
             message.voice,
             message.video_note,
             message.poll,
+            message.forward_origin,
         )
     )
     if not has_user_content:

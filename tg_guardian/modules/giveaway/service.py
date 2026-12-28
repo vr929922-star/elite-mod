@@ -5,7 +5,7 @@ import logging
 import time
 from dataclasses import dataclass
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 logger = logging.getLogger("elitemoderationbot.giveaway")
@@ -46,6 +46,8 @@ class GiveawayEvent:
     # Mode "race" fields:
     race_counts: dict[int, dict[str, object]] | None = None
     last_banner_update: float = 0.0
+    last_alert_at: float = 0.0
+    alert_cooldown_until: float = 0.0
 
 
 def _format_leader(username: str | None, first_name: str | None) -> str:
@@ -195,6 +197,8 @@ class GiveawayService:
             if ev.banner_message_id and (
                 now - ev.last_banner_update >= 10 or total_msgs % 5 == 0
             ):
+                if not ev.active:
+                    return
                 ev.last_banner_update = now
                 try:
                     await bot.edit_message_text(
@@ -203,6 +207,8 @@ class GiveawayService:
                         text=render_banner(ev, now),
                         reply_markup=owner_end_keyboard(ev.event_id),
                     )
+                except TelegramRetryAfter as exc:
+                    ev.last_banner_update = now + min(float(exc.retry_after), 30.0)
                 except TelegramAPIError:
                     pass
             return
@@ -211,24 +217,36 @@ class GiveawayService:
         if ev.leader_id == user_id:
             return
 
+        now = time.time()
         prev_had_leader = ev.leader_id is not None
         prev_leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
         ev.leader_id = user_id
         ev.leader_username = username
         ev.leader_first_name = first_name or f"User{user_id}"
-        ev.ends_at = time.time() + ev.duration_sec
+        ev.ends_at = now + ev.duration_sec
         cur_leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
 
-        if ev.banner_message_id:
+        if ev.banner_message_id and ev.active and (
+            not prev_had_leader or now - ev.last_banner_update >= 2.0
+        ):
+            ev.last_banner_update = now
             try:
                 await bot.edit_message_text(
                     chat_id=group_id,
                     message_id=ev.banner_message_id,
-                    text=render_banner(ev),
+                    text=render_banner(ev, now),
                     reply_markup=owner_end_keyboard(ev.event_id),
                 )
+            except TelegramRetryAfter as exc:
+                ev.last_banner_update = now + min(float(exc.retry_after), 30.0)
             except TelegramAPIError:
                 pass
+
+        if not ev.active or now < ev.alert_cooldown_until:
+            return
+        if prev_had_leader and now - ev.last_alert_at < 1.5:
+            return
+        ev.last_alert_at = now
 
         if prev_had_leader:
             alert = (
@@ -243,6 +261,9 @@ class GiveawayService:
             )
         try:
             await bot.send_message(chat_id=group_id, text=alert)
+        except TelegramRetryAfter as exc:
+            ev.alert_cooldown_until = time.time() + min(float(exc.retry_after) + 1.0, 30.0)
+            logger.warning("Rate-limited lead alert in %s; cooling down %.1fs", group_id, exc.retry_after)
         except TelegramAPIError as exc:
             logger.warning("Failed to post lead alert in %s: %s", group_id, exc)
 

@@ -640,6 +640,15 @@ class GuardianRepository:
         )
         return list((await self.session.execute(stmt)).scalars().all())
 
+    async def get_airdrop_claim(
+        self, airdrop_id: int, user_id: int
+    ) -> GiftAirdropClaim | None:
+        stmt = select(GiftAirdropClaim).where(
+            GiftAirdropClaim.airdrop_id == airdrop_id,
+            GiftAirdropClaim.user_id == user_id,
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
     async def try_claim_airdrop_slot(
         self,
         airdrop_id: int,

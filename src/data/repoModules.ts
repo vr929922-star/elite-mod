@@ -1152,7 +1152,7 @@ import logging
 import time
 from dataclasses import dataclass
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 logger = logging.getLogger("elitemoderationbot.giveaway")
@@ -1193,6 +1193,8 @@ class GiveawayEvent:
     # Mode "race" fields:
     race_counts: dict[int, dict[str, object]] | None = None
     last_banner_update: float = 0.0
+    last_alert_at: float = 0.0
+    alert_cooldown_until: float = 0.0
 
 
 def _format_leader(username: str | None, first_name: str | None) -> str:
@@ -1342,6 +1344,8 @@ class GiveawayService:
             if ev.banner_message_id and (
                 now - ev.last_banner_update >= 10 or total_msgs % 5 == 0
             ):
+                if not ev.active:
+                    return
                 ev.last_banner_update = now
                 try:
                     await bot.edit_message_text(
@@ -1350,6 +1354,8 @@ class GiveawayService:
                         text=render_banner(ev, now),
                         reply_markup=owner_end_keyboard(ev.event_id),
                     )
+                except TelegramRetryAfter as exc:
+                    ev.last_banner_update = now + min(float(exc.retry_after), 30.0)
                 except TelegramAPIError:
                     pass
             return
@@ -1358,24 +1364,36 @@ class GiveawayService:
         if ev.leader_id == user_id:
             return
 
+        now = time.time()
         prev_had_leader = ev.leader_id is not None
         prev_leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
         ev.leader_id = user_id
         ev.leader_username = username
         ev.leader_first_name = first_name or f"User{user_id}"
-        ev.ends_at = time.time() + ev.duration_sec
+        ev.ends_at = now + ev.duration_sec
         cur_leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
 
-        if ev.banner_message_id:
+        if ev.banner_message_id and ev.active and (
+            not prev_had_leader or now - ev.last_banner_update >= 2.0
+        ):
+            ev.last_banner_update = now
             try:
                 await bot.edit_message_text(
                     chat_id=group_id,
                     message_id=ev.banner_message_id,
-                    text=render_banner(ev),
+                    text=render_banner(ev, now),
                     reply_markup=owner_end_keyboard(ev.event_id),
                 )
+            except TelegramRetryAfter as exc:
+                ev.last_banner_update = now + min(float(exc.retry_after), 30.0)
             except TelegramAPIError:
                 pass
+
+        if not ev.active or now < ev.alert_cooldown_until:
+            return
+        if prev_had_leader and now - ev.last_alert_at < 1.5:
+            return
+        ev.last_alert_at = now
 
         if prev_had_leader:
             alert = (
@@ -1390,6 +1408,9 @@ class GiveawayService:
             )
         try:
             await bot.send_message(chat_id=group_id, text=alert)
+        except TelegramRetryAfter as exc:
+            ev.alert_cooldown_until = time.time() + min(float(exc.retry_after) + 1.0, 30.0)
+            logger.warning("Rate-limited lead alert in %s; cooling down %.1fs", group_id, exc.retry_after)
         except TelegramAPIError as exc:
             logger.warning("Failed to post lead alert in %s: %s", group_id, exc)
 
@@ -1787,8 +1808,9 @@ async def deliver_daily_payout(
     delivered: list[str] = []
     skipped = 0
     failed = 0
+    balance_low = False
 
-    for entry in ranked:
+    for idx, entry in enumerate(ranked):
         if not await repo.deduct_stars(cfg.group_id, cost):
             skipped += 1
             continue
@@ -1802,7 +1824,16 @@ async def deliver_daily_payout(
         except TelegramAPIError as exc:
             await repo.add_stars(cfg.group_id, cost)
             failed += 1
+            err_l = str(exc).lower()
             logger.warning("send_gift failed for user %s: %s", entry.user_id, exc)
+            if (
+                "balance_too_low" in err_l
+                or "not enough stars" in err_l
+                or "insufficient balance" in err_l
+            ):
+                balance_low = True
+                skipped += len(ranked) - (idx + 1)
+                break
             continue
 
         handle = f"@{html.escape(entry.username)}" if entry.username else html.escape(entry.first_name)
@@ -1811,16 +1842,18 @@ async def deliver_daily_payout(
         )
 
     if not delivered:
+        low_note = " (bot Star balance too low — top up Stars)" if balance_low else ""
         return (
             f"🏁 <b>Giveaway Ended</b>{header_target}\\n"
             f"No gifts were delivered (Vault: <b>{cfg.star_balance}⭐</b>, "
-            f"needed <b>{cost}⭐</b> each, failed: {failed})."
+            f"needed <b>{cost}⭐</b> each, failed: {failed}){low_note}."
         )
 
     comment_block = f"\\n\\n💬 <i>&quot;{html.escape(comment)}&quot;</i>" if comment else ""
     extra = ""
     if skipped or failed:
-        extra = f"\\n\\n<i>Skipped (low balance): {skipped} · Failed deliveries: {failed}</i>"
+        low_suffix = " · Bot Star balance too low" if balance_low else ""
+        extra = f"\\n\\n<i>Skipped (low balance): {skipped} · Failed deliveries: {failed}{low_suffix}</i>"
 
     return (
         f"🎁 <b>Giveaway Ended &amp; Gifts Delivered!</b>{header_target}\\n"
