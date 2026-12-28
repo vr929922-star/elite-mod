@@ -35,8 +35,10 @@ from modules.giveaway.daily_stars import (
     MAX_GIFT_COMMENT_LEN,
     MAX_GIFT_STARS,
     deliver_daily_payout,
+    get_gift_menu_items,
     pick_available_gift_id,
     preferred_emoji_from_label,
+    resolve_gift_choice,
     resolve_gift_spec,
     send_gift_with_retry,
     utc_day_key,
@@ -375,13 +377,13 @@ def _winners_keyboard(group_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def _gifts_keyboard(group_id: int) -> InlineKeyboardMarkup:
-    items = list(GIFT_PRESETS.items())
+async def _gifts_keyboard(bot: Bot, group_id: int) -> InlineKeyboardMarkup:
+    items = await get_gift_menu_items(bot)
     rows: list[list[InlineKeyboardButton]] = []
     for i in range(0, len(items), 2):
         row = [
             InlineKeyboardButton(text=label, callback_data=f"sd:gift:{group_id}:{key}")
-            for key, (label, _) in items[i : i + 2]
+            for key, label in items[i : i + 2]
         ]
         rows.append(row)
     rows.append(
@@ -1519,7 +1521,7 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
             f"🎁 <b>Step 2/4 — Select Gift</b> ({group_display})\n"
             f"<b>Winners:</b> Top <b>{top_n}</b> chatters\n\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS} Stars</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_gifts_keyboard(group_id),
+            reply_markup=await _gifts_keyboard(callback.bot, group_id),
         )
         await callback.answer()
         return
@@ -1530,14 +1532,14 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
             f"🎁 <b>Step 2/4 — Select Gift</b> ({group_display})\n"
             f"<b>Winners:</b> Top <b>{wiz['top_n']}</b> chatters\n\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS} Stars</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_gifts_keyboard(group_id),
+            reply_markup=await _gifts_keyboard(callback.bot, group_id),
         )
         await callback.answer()
         return
 
     if action == "gift":
         key = parts[3]
-        label, cost, gift_id, err = resolve_gift_spec(key)
+        label, cost, gift_id, err = await resolve_gift_choice(callback.bot, key)
         if err or not label:
             await callback.answer(err or "Invalid gift.", show_alert=True)
             return
@@ -1742,13 +1744,13 @@ def _sendgifts_count_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def _sendgifts_gift_keyboard() -> InlineKeyboardMarkup:
-    items = list(GIFT_PRESETS.items())
+async def _sendgifts_gift_keyboard(bot: Bot) -> InlineKeyboardMarkup:
+    items = await get_gift_menu_items(bot)
     rows: list[list[InlineKeyboardButton]] = []
     for i in range(0, len(items), 2):
         row = [
             InlineKeyboardButton(text=label, callback_data=f"sg:gift:{key}")
-            for key, (label, _) in items[i : i + 2]
+            for key, label in items[i : i + 2]
         ]
         rows.append(row)
     rows.append(
@@ -2265,14 +2267,14 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
             f"🎁 <b>Step 3/6 — Choose Star Gift</b>\n\n"
             f"• <b>Recipients:</b> {wiz.get('recipients_count', 1)} · <b>Gifts Each:</b> {cnt}\n\n"
             f"Select a gift below (up to <b>{MAX_GIFT_STARS}⭐</b>) or type a custom Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_sendgifts_gift_keyboard(),
+            reply_markup=await _sendgifts_gift_keyboard(callback.bot),
         )
         await callback.answer()
         return
 
     if action == "gift":
         key = parts[2]
-        label, cost, gift_id, err = resolve_gift_spec(key)
+        label, cost, gift_id, err = await resolve_gift_choice(callback.bot, key)
         if err or not label:
             await callback.answer(err or "Invalid gift.", show_alert=True)
             return
@@ -2587,7 +2589,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 f"🎁 <b>Step 3/6 — Choose Star Gift</b>\n\n"
                 f"• <b>Recipients:</b> {wiz_sg.get('recipients_count')} · <b>Gifts Each:</b> {cnt}\n\n"
                 f"Select a gift below (up to <b>{MAX_GIFT_STARS}⭐</b>) or type a custom Star amount (1–{MAX_GIFT_STARS}):",
-                reply_markup=_sendgifts_gift_keyboard(),
+                reply_markup=await _sendgifts_gift_keyboard(message.bot),
             )
             return
 
@@ -2658,7 +2660,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 f"🎁 <b>Airdrop Step 2/4 — Choose Gift</b>\n"
                 f"<b>Claim Slots:</b> <b>{wiz_ad['total_slots']}</b>\n\n"
                 f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-                reply_markup=_airdrop_gift_keyboard(),
+                reply_markup=await _airdrop_gift_keyboard(message.bot),
             )
             return
 
@@ -2754,7 +2756,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             f"🎁 <b>Step 2/4 — Select Gift</b> ({group_display})\n"
             f"<b>Winners:</b> Top <b>{top_n}</b> chatters\n\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS} Stars</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_gifts_keyboard(group_id),
+            reply_markup=await _gifts_keyboard(message.bot, group_id),
         )
         return
 
@@ -2812,14 +2814,14 @@ def _airdrop_slots_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def _airdrop_gift_keyboard() -> InlineKeyboardMarkup:
+async def _airdrop_gift_keyboard(bot: Bot) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    items = list(GIFT_PRESETS.items())
+    items = await get_gift_menu_items(bot)
     for i in range(0, len(items), 2):
         rows.append(
             [
                 InlineKeyboardButton(text=label, callback_data=f"ad:gift:{key}")
-                for key, (label, _) in items[i : i + 2]
+                for key, label in items[i : i + 2]
             ]
         )
     rows.append(
@@ -3017,7 +3019,7 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             f"🎁 <b>Airdrop Step 2/4 — Choose Gift</b>\n"
             f"<b>Claim Slots:</b> <b>{slots}</b>\n\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_airdrop_gift_keyboard(),
+            reply_markup=await _airdrop_gift_keyboard(callback.bot),
         )
         await callback.answer()
         return
@@ -3028,13 +3030,13 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             f"🎁 <b>Airdrop Step 2/4 — Choose Gift</b>\n"
             f"<b>Claim Slots:</b> <b>{wiz['total_slots']}</b>\n\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_airdrop_gift_keyboard(),
+            reply_markup=await _airdrop_gift_keyboard(callback.bot),
         )
         await callback.answer()
         return
 
     if action == "gift":
-        label, cost, gift_id, err = resolve_gift_spec(parts[2])
+        label, cost, gift_id, err = await resolve_gift_choice(callback.bot, parts[2])
         if err or not label:
             await callback.answer(err or "Invalid gift.", show_alert=True)
             return
@@ -3207,4 +3209,140 @@ async def claim_airdrop_deep_link(
         f"Check your Telegram profile gifts.\n"
         f"<i>Remaining slots: {left}/{total}</i>"
     )
+
+
+async def launch_start_action(
+    callback: CallbackQuery, session: AsyncSession, action: str
+) -> None:
+    """Launch DM workflows from the /start inline menu without tracking the banner message."""
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer("Open bot DM to continue.", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    chat_id = callback.message.chat.id
+    bot = callback.bot
+
+    if action == "sendgifts":
+        _clear_other_wizards(user_id, keep="sendgifts")
+        SEND_GIFTS_WIZARD[user_id] = {
+            "step": "recipients",
+            "recipients_count": 1,
+            "gifts_per_recipient": 1,
+            "gift_label": "🧸 Teddy (15⭐)",
+            "gift_cost": 15,
+            "gift_id": None,
+            "comment": "",
+            "resolved_targets": [],
+        }
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🎁 <b>Send Telegram Star Gifts</b> (Up to {MAX_GIFT_STARS}⭐ per gift)\n\n"
+                f"<b>Step 1/6 — How Many Recipients?</b> (1 to {MAX_SENDGIFT_RECIPIENTS})\n"
+                f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>"
+            ),
+            reply_markup=_sendgifts_recipients_keyboard(),
+        )
+        _track_msg(user_id, sent.message_id)
+        await callback.answer()
+        return
+
+    if action == "airdrop":
+        _clear_other_wizards(user_id, keep="airdrop")
+        AIRDROP_WIZARD[user_id] = {
+            "step": "slots",
+            "total_slots": 10,
+            "gift_label": "🧸 Teddy (15⭐)",
+            "gift_cost": 15,
+            "gift_id": None,
+            "comment": "",
+        }
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🎁 <b>Gift Airdrop — Step 1/4: Claim Slots</b>\n"
+                f"Create a shareable promo drop link! The first N people who tap <b>Start</b> get a gift automatically.\n\n"
+                f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>"
+            ),
+            reply_markup=_airdrop_slots_keyboard(),
+        )
+        _track_msg(user_id, sent.message_id)
+        await callback.answer()
+        return
+
+    owned = await _get_owned_groups(bot, session, user_id)
+    if not owned:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "You don't own any connected groups yet.\n"
+                "Add me as an admin in a group you own, then tap this button again."
+            ),
+        )
+        await callback.answer()
+        return
+
+    if action == "pickgc":
+        await bot.send_message(
+            chat_id=chat_id,
+            text="<b>Choose a connected group/channel</b> to manage giveaways &amp; Stars:",
+            reply_markup=_group_picker_keyboard(owned),
+        )
+        await callback.answer()
+        return
+
+    selected_id = OWNER_SELECTED_GROUP.get(user_id)
+    target = next((pair for pair in owned if pair[0].group_id == selected_id), None)
+    if target is None:
+        if len(owned) == 1:
+            target = owned[0]
+            OWNER_SELECTED_GROUP[user_id] = target[0].group_id
+        else:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="<b>Choose a connected group/channel</b> first:",
+                reply_markup=_group_picker_keyboard(owned),
+            )
+            await callback.answer()
+            return
+
+    refreshed = await _refresh_group_record(bot, session, target[0].group_id)
+    group = refreshed[0] if refreshed else target[0]
+    group_display = _format_group_display(group)
+
+    if action == "daily":
+        text = await _format_vault_text(bot, session, group.group_id, group.title)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=_vault_keyboard(group.group_id),
+        )
+        await callback.answer()
+        return
+
+    if action == "giveaway":
+        _clear_other_wizards(user_id, keep="giveaway")
+        GIVEAWAY_WIZARD[user_id] = {
+            "group_id": group.group_id,
+            "group_display": group_display,
+            "step": "mode",
+            "mode": "still",
+            "duration_sec": 120,
+            "prize": "300 stars",
+        }
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🎁 <b>Launch a Live Giveaway</b> — {group_display}\n\n"
+                f"Choose the giveaway competition mode:\n\n"
+                f"• ⏳ <b>Staying Still:</b> Members message to take the lead. Hold without interruption to win!\n"
+                f"• 🏁 <b>Chat Race:</b> Members race to send the most messages before timer expires!\n\n"
+                f"<i>Admins and owners are automatically excluded from participating.</i>"
+            ),
+            reply_markup=_giveaway_mode_keyboard(group.group_id),
+        )
+        _track_msg(user_id, sent.message_id)
+        await callback.answer()
+        return
+
 

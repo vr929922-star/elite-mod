@@ -72,6 +72,7 @@ const BOT_OWNER_ID = SIM_USERS[0].id;
 const BOT_NAME = 'Elite Moderation';
 const BOT_USERNAME = 'elitemoderationbot';
 const EVENT_BANNER_URL = '/src/assets/images/elite_event_banner_1798362949438.jpg';
+const START_BANNER_URL = '/assets/aistudio/group_chat_banner_9b12dcb9.mp4';
 const BOT_DM_ID = 999000111;
 const LOG_CHANNEL_CHAT_ID = -1002190044112;
 const STORAGE_KEY = 'tg_guardian_groups_v1';
@@ -826,6 +827,27 @@ export default function TelegramBotPreview() {
         return;
       }
       botReply(activeChatId, buildOwnerTabText('groups'), undefined, buildOwnerDashboardButtons(groups, 'groups'));
+      return;
+    }
+
+    if (callbackData.startsWith('start:')) {
+      const action = callbackData.split(':')[1];
+      if (action === 'close') {
+        setMessages((prev) => prev.filter((m) => m.id !== msgId));
+        return;
+      }
+      if (action === 'help') {
+        executeCommand('/help', msgId);
+        return;
+      }
+      if (action === 'addgroup') {
+        botReply(activeChatId, `In Telegram, this button opens \`https://t.me/${BOT_USERNAME}?startgroup=true\` to add the bot to your group.`);
+        return;
+      }
+      if (action === 'sendgifts' || action === 'airdrop' || action === 'giveaway' || action === 'daily' || action === 'pickgc') {
+        executeCommand(`/${action}`, msgId);
+        return;
+      }
       return;
     }
 
@@ -1822,21 +1844,33 @@ export default function TelegramBotPreview() {
     const isAdmin = isPrivilegedRole(activeSender.role);
 
     if (cmd === '/start') {
+      const rows: InlineBtn[][] = [
+        [
+          { label: '🎁 Send Gifts', callbackData: 'start:sendgifts' },
+          { label: '📢 Airdrop Link', callbackData: 'start:airdrop' },
+        ],
+        [
+          { label: '🚀 Live Giveaway', callbackData: 'start:giveaway' },
+          { label: '⭐ Daily Giveaway', callbackData: 'start:daily' },
+        ],
+        [
+          { label: '📌 Pick Group', callbackData: 'start:pickgc' },
+          { label: '💬 Commands', callbackData: 'start:help' },
+        ],
+        [{ label: '🛡 Add to a Group', callbackData: 'start:addgroup' }],
+      ];
+      if (activeSender.id === BOT_OWNER_ID) {
+        rows.push([{ label: '👑 Owner Dashboard', callbackData: 'owner:dash' }]);
+      }
       botReply(
         activeChatId,
-        `**${BOT_NAME}** (\`@${BOT_USERNAME}\`)\n` +
-          'Deterministic multi-group moderation bot.\n\n' +
-          'Use `/help` to browse commands, `/settings` inside a group to configure protection, or `/dashboard` (bot owner only) to view all connected groups.',
+        `**Welcome to Elite Moderation**\n` +
+          `Everything in one place for your group chat\n\n` +
+          `⭐ **Star Gifts** · 🎁 **Giveaways** · 🛡 **Moderation**\n\n` +
+          `Please choose an option below`,
         userMsgId,
-        [
-          [
-            { label: 'Owner Dashboard', callbackData: 'owner:dash' },
-            { label: 'Help & Commands', callbackData: 'help:index' },
-          ],
-          [
-            { label: 'Export Bot Source (.zip)', callbackData: 'export:zip' },
-          ],
-        ]
+        rows,
+        isBotDm ? START_BANNER_URL : undefined
       );
       return;
     }
@@ -3274,12 +3308,23 @@ export default function TelegramBotPreview() {
 
                         {msg.imageUrl && !msg.deleted && (
                           <div className="mb-2 -mx-3.5 -mt-2 overflow-hidden rounded-t-2xl border-b border-[#27272a] bg-[#09090b]">
-                            <img
-                              src={msg.imageUrl}
-                              alt="Event banner"
-                              referrerPolicy="no-referrer"
-                              className="w-full h-44 object-cover"
-                            />
+                            {msg.imageUrl.endsWith('.mp4') ? (
+                              <video
+                                src={msg.imageUrl}
+                                autoPlay
+                                loop
+                                muted
+                                playsInline
+                                className="w-full h-44 object-cover"
+                              />
+                            ) : (
+                              <img
+                                src={msg.imageUrl}
+                                alt="Event banner"
+                                referrerPolicy="no-referrer"
+                                className="w-full h-44 object-cover"
+                              />
+                            )}
                           </div>
                         )}
 

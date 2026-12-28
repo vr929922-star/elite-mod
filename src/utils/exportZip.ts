@@ -46,6 +46,14 @@ export async function downloadGuardianZip(groups: GroupSettings[]): Promise<void
     zip.file(cleanPath, file.content);
   }
   zip.file('database/seed_groups.sql', buildGroupSeedSql(groups));
+  try {
+    const res = await fetch('/assets/aistudio/group_chat_banner_9b12dcb9.mp4');
+    if (res.ok) {
+      zip.file('assets/start_banner.mp4', await res.arrayBuffer());
+    }
+  } catch {
+    // Skip binary banner if unavailable offline
+  }
 
   const blob = await zip.generateAsync({ type: 'blob' });
   const url = URL.createObjectURL(blob);

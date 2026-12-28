@@ -11,10 +11,17 @@ export const repoHandlerFiles: RepoFile[] = [
 import html
 import time
 from collections import defaultdict, deque
-from aiogram import Router
+from pathlib import Path
+from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +31,10 @@ from modules.summary.service import ChatSummaryService, SummaryAIError, SummaryE
 from utils.auto_delete import schedule_auto_delete
 
 router = Router(name="commands")
+
+START_BANNER_PATH = Path(__file__).resolve().parent.parent / "assets" / "start_banner.mp4"
+_START_BANNER_FILE_ID: str | None = None
+_CACHED_BOT_USERNAME: str | None = None
 
 # Lightweight per-group message buffer for /summary (keeps last 200 messages in RAM)
 SUMMARY_BUFFERS: dict[int, deque[SummaryEntry]] = defaultdict(lambda: deque(maxlen=200))
@@ -42,6 +53,123 @@ async def _reply_cmd(message: Message, text: str, is_admin: bool = False) -> Mes
     if is_admin and message.chat.type in {"group", "supergroup"}:
         schedule_auto_delete(message.bot, message.chat.id, message.message_id, sent.message_id)
     return sent
+
+
+def _is_bot_owner(user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    return user_id in get_settings().super_admin_ids
+
+
+async def _get_bot_username(bot) -> str | None:
+    global _CACHED_BOT_USERNAME
+    if _CACHED_BOT_USERNAME:
+        return _CACHED_BOT_USERNAME
+    try:
+        me = await bot.get_me()
+        if me.username:
+            _CACHED_BOT_USERNAME = me.username
+    except TelegramAPIError:
+        pass
+    return _CACHED_BOT_USERNAME
+
+
+def _build_start_caption() -> str:
+    return (
+        "<b>Welcome to Elite Moderation</b>\\n"
+        "Everything in one place for your group chat\\n\\n"
+        "<blockquote>⭐ <b>Star Gifts</b> · 🎁 <b>Giveaways</b> · 🛡 <b>Moderation</b></blockquote>\\n\\n"
+        "<i>Please choose an option below</i>"
+    )
+
+
+def _build_start_keyboard(
+    user_id: int | None, bot_username: str | None = None
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="🎁 Send Gifts", callback_data="start:sendgifts"),
+            InlineKeyboardButton(text="📢 Airdrop Link", callback_data="start:airdrop"),
+        ],
+        [
+            InlineKeyboardButton(text="🚀 Live Giveaway", callback_data="start:giveaway"),
+            InlineKeyboardButton(text="⭐ Daily Giveaway", callback_data="start:daily"),
+        ],
+        [
+            InlineKeyboardButton(text="📌 Pick Group", callback_data="start:pickgc"),
+            InlineKeyboardButton(text="💬 Commands", callback_data="start:help"),
+        ],
+    ]
+    if bot_username:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🛡 Add to a Group",
+                    url=f"https://t.me/{bot_username}?startgroup=true",
+                )
+            ]
+        )
+    if _is_bot_owner(user_id):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="👑 Owner Dashboard",
+                    callback_data="owner:tab:groups",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _dm_help_text() -> str:
+    return (
+        "<b>@elitemoderationbot Commands</b>\\n\\n"
+        "<b>Star Gifts (Anyone — DM)</b>\\n"
+        "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\\n\\n"
+        "<b>Giveaways (DM)</b>\\n"
+        "/pickgc — Select connected group/channel\\n"
+        "/giveaway — Live Staying Still or Chat Race event\\n"
+        "/daily — Daily top-chatter giveaway &amp; balance\\n"
+        "/airdrop — Promo gift drop link (first N claims)\\n"
+        "/endgiveaway — Stop active live event\\n\\n"
+        "<b>Bot Owner</b>\\n"
+        "/dashboard — Groups, People, Logs &amp; Payments\\n\\n"
+        "<b>General</b>\\n"
+        "/start /help /cancel /id"
+    )
+
+
+async def _send_start_card(message: Message, user_id: int | None) -> None:
+    global _START_BANNER_FILE_ID
+    bot_username = await _get_bot_username(message.bot)
+    caption = _build_start_caption()
+    markup = _build_start_keyboard(user_id, bot_username)
+
+    if _START_BANNER_FILE_ID:
+        try:
+            await message.answer_animation(
+                animation=_START_BANNER_FILE_ID,
+                caption=caption,
+                reply_markup=markup,
+            )
+            return
+        except TelegramAPIError:
+            _START_BANNER_FILE_ID = None
+
+    if START_BANNER_PATH.is_file():
+        try:
+            sent = await message.answer_animation(
+                animation=FSInputFile(START_BANNER_PATH),
+                caption=caption,
+                reply_markup=markup,
+            )
+            if sent.animation and sent.animation.file_id:
+                _START_BANNER_FILE_ID = sent.animation.file_id
+            return
+        except TelegramAPIError:
+            pass
+
+    await message.answer(caption, reply_markup=markup)
 
 
 @router.message(Command("start"))
@@ -73,14 +201,7 @@ async def cmd_start(
 
             await start_pickgc_flow(message, session)
             return
-        await message.reply(
-            "<b>Elite Moderation (@elitemoderationbot)</b>\\n"
-            "Deterministic multi-group moderation &amp; Telegram Stars gift bot.\\n\\n"
-            "• Run /sendgifts to send Telegram Star gifts (up to 100⭐)\\n"
-            "• Run /giveaway, /daily &amp; /airdrop for giveaways and promo gift drops\\n"
-            "• Add me to a group as admin with delete, restrict, and ban permissions\\n"
-            "• Run /help for the command list"
-        )
+        await _send_start_card(message, message.from_user.id if message.from_user else None)
         return
 
     await _reply_cmd(
@@ -92,24 +213,42 @@ async def cmd_start(
     )
 
 
+@router.callback_query(F.data.startswith("start:"))
+async def cb_start_menu(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer("Open bot DM to use this menu.", show_alert=True)
+        return
+    action = (callback.data or "").split(":", 1)[1]
+    if action == "close":
+        try:
+            await callback.message.delete()
+        except TelegramAPIError:
+            pass
+        await callback.answer()
+        return
+    if action == "help":
+        await callback.message.answer(
+            _dm_help_text(),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="« Close", callback_data="start:close")]
+                ]
+            ),
+        )
+        await callback.answer()
+        return
+    if action in {"sendgifts", "airdrop", "giveaway", "daily", "pickgc"}:
+        from handlers.giveaway import launch_start_action
+
+        await launch_start_action(callback, session, action)
+        return
+    await callback.answer()
+
+
 @router.message(Command("help"))
 async def cmd_help(message: Message, is_admin: bool = False) -> None:
     if message.chat.type == "private":
-        await message.reply(
-            "<b>@elitemoderationbot Commands</b>\\n\\n"
-            "<b>Star Gifts (Anyone — DM)</b>\\n"
-            "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\\n\\n"
-            "<b>Giveaways (DM)</b>\\n"
-            "/pickgc — Select connected group/channel\\n"
-            "/giveaway — Live Staying Still or Chat Race event\\n"
-            "/daily — Daily top-chatter giveaway &amp; balance\\n"
-            "/airdrop — Promo gift drop link (first N claims)\\n"
-            "/endgiveaway — Stop active live event\\n\\n"
-            "<b>Bot Owner</b>\\n"
-            "/dashboard — Groups, People, Logs &amp; Payments\\n\\n"
-            "<b>General</b>\\n"
-            "/start /help /cancel /id"
-        )
+        await message.reply(_dm_help_text())
         return
     await _reply_cmd(
         message,
@@ -3011,8 +3150,10 @@ from modules.giveaway.daily_stars import (
     MAX_GIFT_COMMENT_LEN,
     MAX_GIFT_STARS,
     deliver_daily_payout,
+    get_gift_menu_items,
     pick_available_gift_id,
     preferred_emoji_from_label,
+    resolve_gift_choice,
     resolve_gift_spec,
     send_gift_with_retry,
     utc_day_key,
@@ -3351,13 +3492,13 @@ def _winners_keyboard(group_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def _gifts_keyboard(group_id: int) -> InlineKeyboardMarkup:
-    items = list(GIFT_PRESETS.items())
+async def _gifts_keyboard(bot: Bot, group_id: int) -> InlineKeyboardMarkup:
+    items = await get_gift_menu_items(bot)
     rows: list[list[InlineKeyboardButton]] = []
     for i in range(0, len(items), 2):
         row = [
             InlineKeyboardButton(text=label, callback_data=f"sd:gift:{group_id}:{key}")
-            for key, (label, _) in items[i : i + 2]
+            for key, label in items[i : i + 2]
         ]
         rows.append(row)
     rows.append(
@@ -4495,7 +4636,7 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
             f"🎁 <b>Step 2/4 — Select Gift</b> ({group_display})\\n"
             f"<b>Winners:</b> Top <b>{top_n}</b> chatters\\n\\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS} Stars</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_gifts_keyboard(group_id),
+            reply_markup=await _gifts_keyboard(callback.bot, group_id),
         )
         await callback.answer()
         return
@@ -4506,14 +4647,14 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
             f"🎁 <b>Step 2/4 — Select Gift</b> ({group_display})\\n"
             f"<b>Winners:</b> Top <b>{wiz['top_n']}</b> chatters\\n\\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS} Stars</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_gifts_keyboard(group_id),
+            reply_markup=await _gifts_keyboard(callback.bot, group_id),
         )
         await callback.answer()
         return
 
     if action == "gift":
         key = parts[3]
-        label, cost, gift_id, err = resolve_gift_spec(key)
+        label, cost, gift_id, err = await resolve_gift_choice(callback.bot, key)
         if err or not label:
             await callback.answer(err or "Invalid gift.", show_alert=True)
             return
@@ -4718,13 +4859,13 @@ def _sendgifts_count_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def _sendgifts_gift_keyboard() -> InlineKeyboardMarkup:
-    items = list(GIFT_PRESETS.items())
+async def _sendgifts_gift_keyboard(bot: Bot) -> InlineKeyboardMarkup:
+    items = await get_gift_menu_items(bot)
     rows: list[list[InlineKeyboardButton]] = []
     for i in range(0, len(items), 2):
         row = [
             InlineKeyboardButton(text=label, callback_data=f"sg:gift:{key}")
-            for key, (label, _) in items[i : i + 2]
+            for key, label in items[i : i + 2]
         ]
         rows.append(row)
     rows.append(
@@ -5241,14 +5382,14 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
             f"🎁 <b>Step 3/6 — Choose Star Gift</b>\\n\\n"
             f"• <b>Recipients:</b> {wiz.get('recipients_count', 1)} · <b>Gifts Each:</b> {cnt}\\n\\n"
             f"Select a gift below (up to <b>{MAX_GIFT_STARS}⭐</b>) or type a custom Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_sendgifts_gift_keyboard(),
+            reply_markup=await _sendgifts_gift_keyboard(callback.bot),
         )
         await callback.answer()
         return
 
     if action == "gift":
         key = parts[2]
-        label, cost, gift_id, err = resolve_gift_spec(key)
+        label, cost, gift_id, err = await resolve_gift_choice(callback.bot, key)
         if err or not label:
             await callback.answer(err or "Invalid gift.", show_alert=True)
             return
@@ -5563,7 +5704,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 f"🎁 <b>Step 3/6 — Choose Star Gift</b>\\n\\n"
                 f"• <b>Recipients:</b> {wiz_sg.get('recipients_count')} · <b>Gifts Each:</b> {cnt}\\n\\n"
                 f"Select a gift below (up to <b>{MAX_GIFT_STARS}⭐</b>) or type a custom Star amount (1–{MAX_GIFT_STARS}):",
-                reply_markup=_sendgifts_gift_keyboard(),
+                reply_markup=await _sendgifts_gift_keyboard(message.bot),
             )
             return
 
@@ -5634,7 +5775,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 f"🎁 <b>Airdrop Step 2/4 — Choose Gift</b>\\n"
                 f"<b>Claim Slots:</b> <b>{wiz_ad['total_slots']}</b>\\n\\n"
                 f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-                reply_markup=_airdrop_gift_keyboard(),
+                reply_markup=await _airdrop_gift_keyboard(message.bot),
             )
             return
 
@@ -5730,7 +5871,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             f"🎁 <b>Step 2/4 — Select Gift</b> ({group_display})\\n"
             f"<b>Winners:</b> Top <b>{top_n}</b> chatters\\n\\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS} Stars</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_gifts_keyboard(group_id),
+            reply_markup=await _gifts_keyboard(message.bot, group_id),
         )
         return
 
@@ -5788,14 +5929,14 @@ def _airdrop_slots_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def _airdrop_gift_keyboard() -> InlineKeyboardMarkup:
+async def _airdrop_gift_keyboard(bot: Bot) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    items = list(GIFT_PRESETS.items())
+    items = await get_gift_menu_items(bot)
     for i in range(0, len(items), 2):
         rows.append(
             [
                 InlineKeyboardButton(text=label, callback_data=f"ad:gift:{key}")
-                for key, (label, _) in items[i : i + 2]
+                for key, label in items[i : i + 2]
             ]
         )
     rows.append(
@@ -5993,7 +6134,7 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             f"🎁 <b>Airdrop Step 2/4 — Choose Gift</b>\\n"
             f"<b>Claim Slots:</b> <b>{slots}</b>\\n\\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_airdrop_gift_keyboard(),
+            reply_markup=await _airdrop_gift_keyboard(callback.bot),
         )
         await callback.answer()
         return
@@ -6004,13 +6145,13 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             f"🎁 <b>Airdrop Step 2/4 — Choose Gift</b>\\n"
             f"<b>Claim Slots:</b> <b>{wiz['total_slots']}</b>\\n\\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
-            reply_markup=_airdrop_gift_keyboard(),
+            reply_markup=await _airdrop_gift_keyboard(callback.bot),
         )
         await callback.answer()
         return
 
     if action == "gift":
-        label, cost, gift_id, err = resolve_gift_spec(parts[2])
+        label, cost, gift_id, err = await resolve_gift_choice(callback.bot, parts[2])
         if err or not label:
             await callback.answer(err or "Invalid gift.", show_alert=True)
             return
@@ -6184,6 +6325,142 @@ async def claim_airdrop_deep_link(
         f"<i>Remaining slots: {left}/{total}</i>"
     )
 
+
+async def launch_start_action(
+    callback: CallbackQuery, session: AsyncSession, action: str
+) -> None:
+    """Launch DM workflows from the /start inline menu without tracking the banner message."""
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer("Open bot DM to continue.", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    chat_id = callback.message.chat.id
+    bot = callback.bot
+
+    if action == "sendgifts":
+        _clear_other_wizards(user_id, keep="sendgifts")
+        SEND_GIFTS_WIZARD[user_id] = {
+            "step": "recipients",
+            "recipients_count": 1,
+            "gifts_per_recipient": 1,
+            "gift_label": "🧸 Teddy (15⭐)",
+            "gift_cost": 15,
+            "gift_id": None,
+            "comment": "",
+            "resolved_targets": [],
+        }
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🎁 <b>Send Telegram Star Gifts</b> (Up to {MAX_GIFT_STARS}⭐ per gift)\\n\\n"
+                f"<b>Step 1/6 — How Many Recipients?</b> (1 to {MAX_SENDGIFT_RECIPIENTS})\\n"
+                f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>"
+            ),
+            reply_markup=_sendgifts_recipients_keyboard(),
+        )
+        _track_msg(user_id, sent.message_id)
+        await callback.answer()
+        return
+
+    if action == "airdrop":
+        _clear_other_wizards(user_id, keep="airdrop")
+        AIRDROP_WIZARD[user_id] = {
+            "step": "slots",
+            "total_slots": 10,
+            "gift_label": "🧸 Teddy (15⭐)",
+            "gift_cost": 15,
+            "gift_id": None,
+            "comment": "",
+        }
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🎁 <b>Gift Airdrop — Step 1/4: Claim Slots</b>\\n"
+                f"Create a shareable promo drop link! The first N people who tap <b>Start</b> get a gift automatically.\\n\\n"
+                f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>"
+            ),
+            reply_markup=_airdrop_slots_keyboard(),
+        )
+        _track_msg(user_id, sent.message_id)
+        await callback.answer()
+        return
+
+    owned = await _get_owned_groups(bot, session, user_id)
+    if not owned:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "You don't own any connected groups yet.\\n"
+                "Add me as an admin in a group you own, then tap this button again."
+            ),
+        )
+        await callback.answer()
+        return
+
+    if action == "pickgc":
+        await bot.send_message(
+            chat_id=chat_id,
+            text="<b>Choose a connected group/channel</b> to manage giveaways &amp; Stars:",
+            reply_markup=_group_picker_keyboard(owned),
+        )
+        await callback.answer()
+        return
+
+    selected_id = OWNER_SELECTED_GROUP.get(user_id)
+    target = next((pair for pair in owned if pair[0].group_id == selected_id), None)
+    if target is None:
+        if len(owned) == 1:
+            target = owned[0]
+            OWNER_SELECTED_GROUP[user_id] = target[0].group_id
+        else:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="<b>Choose a connected group/channel</b> first:",
+                reply_markup=_group_picker_keyboard(owned),
+            )
+            await callback.answer()
+            return
+
+    refreshed = await _refresh_group_record(bot, session, target[0].group_id)
+    group = refreshed[0] if refreshed else target[0]
+    group_display = _format_group_display(group)
+
+    if action == "daily":
+        text = await _format_vault_text(bot, session, group.group_id, group.title)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=_vault_keyboard(group.group_id),
+        )
+        await callback.answer()
+        return
+
+    if action == "giveaway":
+        _clear_other_wizards(user_id, keep="giveaway")
+        GIVEAWAY_WIZARD[user_id] = {
+            "group_id": group.group_id,
+            "group_display": group_display,
+            "step": "mode",
+            "mode": "still",
+            "duration_sec": 120,
+            "prize": "300 stars",
+        }
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🎁 <b>Launch a Live Giveaway</b> — {group_display}\\n\\n"
+                f"Choose the giveaway competition mode:\\n\\n"
+                f"• ⏳ <b>Staying Still:</b> Members message to take the lead. Hold without interruption to win!\\n"
+                f"• 🏁 <b>Chat Race:</b> Members race to send the most messages before timer expires!\\n\\n"
+                f"<i>Admins and owners are automatically excluded from participating.</i>"
+            ),
+            reply_markup=_giveaway_mode_keyboard(group.group_id),
+        )
+        _track_msg(user_id, sent.message_id)
+        await callback.answer()
+        return
+
+
 `,
   },
   {
@@ -6290,6 +6567,7 @@ from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import (
     EditMessageCaption,
+    EditMessageReplyMarkup,
     EditMessageText,
     SendAnimation,
     SendDocument,
@@ -6298,6 +6576,7 @@ from aiogram.methods import (
     SendVideo,
 )
 from aiogram.methods.base import TelegramMethod, TelegramType
+from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 logger = logging.getLogger("elitemoderationbot.emoji")
 
@@ -6366,15 +6645,16 @@ for _emoji, _eid in CUSTOM_EMOJI_MAP.items():
         _LOOKUP_MAP.setdefault(_emoji + "\\ufe0f", _eid)
 
 # Longest-first alternation so multi-codepoint emojis (4️⃣, ⚠️, ❤️, ✍️) match cleanly.
-_EMOJI_PATTERN = re.compile(
-    "|".join(re.escape(k) for k in sorted(_LOOKUP_MAP.keys(), key=len, reverse=True))
-)
+_EMOJI_ALTS = "|".join(re.escape(k) for k in sorted(_LOOKUP_MAP.keys(), key=len, reverse=True))
+_EMOJI_PATTERN = re.compile(_EMOJI_ALTS)
+_LEADING_EMOJI_PATTERN = re.compile(rf"^\\s*({_EMOJI_ALTS})\\s*(.*)$", re.DOTALL)
 
 # Tokenize HTML tags so we never rewrite inside tags, <code>, <pre>, or <tg-emoji>.
 _HTML_TOKEN_PATTERN = re.compile(r"(<[^>]+>)")
 
 _TEXT_METHODS = (SendMessage, EditMessageText)
 _CAPTION_METHODS = (SendPhoto, SendAnimation, SendDocument, SendVideo, EditMessageCaption)
+_MARKUP_METHODS = (EditMessageReplyMarkup,)
 
 
 def custom_emojis_enabled() -> bool:
@@ -6430,6 +6710,62 @@ def apply_custom_emojis(html_text: str) -> str:
     return "".join(out)
 
 
+def _transform_button(btn: Any) -> tuple[Any, bool]:
+    if not hasattr(btn, "text") or not isinstance(btn.text, str):
+        return btn, False
+    if getattr(btn, "icon_custom_emoji_id", None):
+        return btn, False
+    model_fields = getattr(btn.__class__, "model_fields", {})
+    if "icon_custom_emoji_id" not in model_fields:
+        return btn, False
+    match = _LEADING_EMOJI_PATTERN.match(btn.text)
+    if not match:
+        return btn, False
+    emoji_char, remainder = match.group(1), match.group(2).strip()
+    emoji_id = _LOOKUP_MAP.get(emoji_char)
+    if not emoji_id or not remainder:
+        return btn, False
+    return btn.model_copy(update={"text": remainder, "icon_custom_emoji_id": emoji_id}), True
+
+
+def apply_custom_emojis_to_markup(reply_markup: Any) -> tuple[Any, bool]:
+    """Attach icon_custom_emoji_id to InlineKeyboardButton / KeyboardButton starting with a mapped emoji."""
+    if not reply_markup or not custom_emojis_enabled():
+        return reply_markup, False
+
+    if isinstance(reply_markup, InlineKeyboardMarkup):
+        changed = False
+        new_rows = []
+        for row in reply_markup.inline_keyboard:
+            new_row = []
+            for btn in row:
+                new_btn, btn_changed = _transform_button(btn)
+                if btn_changed:
+                    changed = True
+                new_row.append(new_btn)
+            new_rows.append(new_row)
+        if changed:
+            return reply_markup.model_copy(update={"inline_keyboard": new_rows}), True
+        return reply_markup, False
+
+    if isinstance(reply_markup, ReplyKeyboardMarkup):
+        changed = False
+        new_rows = []
+        for row in reply_markup.keyboard:
+            new_row = []
+            for btn in row:
+                new_btn, btn_changed = _transform_button(btn)
+                if btn_changed:
+                    changed = True
+                new_row.append(new_btn)
+            new_rows.append(new_row)
+        if changed:
+            return reply_markup.model_copy(update={"keyboard": new_rows}), True
+        return reply_markup, False
+
+    return reply_markup, False
+
+
 def _is_html_parse_mode(parse_mode: Any) -> bool:
     if isinstance(parse_mode, Default):
         return True
@@ -6442,6 +6778,7 @@ def _is_custom_emoji_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return (
         "custom_emoji" in msg
+        or "icon_custom_emoji" in msg
         or "document_invalid" in msg
         or "emoji" in msg
         or "entity" in msg
@@ -6449,11 +6786,13 @@ def _is_custom_emoji_error(exc: Exception) -> bool:
 
 
 class CustomEmojiRequestMiddleware(BaseRequestMiddleware):
-    """Automatically maps standard emojis in outgoing HTML messages to custom emojis.
+    """Automatically maps standard emojis in outgoing HTML messages, captions, and buttons to custom emojis.
 
-    Never modifies InlineKeyboardButton/ReplyKeyboardButton labels, invoice strings,
-    or callback toasts. If Telegram rejects a custom emoji ID, retries once with the
-    original standard emojis so bot replies never fail.
+    - Message/caption HTML text: wraps mapped emojis in <tg-emoji emoji-id="...">emoji</tg-emoji>.
+    - Inline/reply buttons: sets icon_custom_emoji_id when the button starts with a mapped emoji
+      (when running aiogram 3.25+ which declares the field).
+    - Never touches invoice strings or callback toasts.
+    - If Telegram rejects any custom emoji or icon ID, retries once with the original standard emojis.
     """
 
     async def __call__(
@@ -6470,28 +6809,34 @@ class CustomEmojiRequestMiddleware(BaseRequestMiddleware):
             field_name = "text"
         elif isinstance(method, _CAPTION_METHODS):
             field_name = "caption"
-
-        if field_name is None:
+        elif not isinstance(method, _MARKUP_METHODS):
             return await make_request(bot, method)
 
-        if not _is_html_parse_mode(getattr(method, "parse_mode", None)):
+        updates: dict[str, Any] = {}
+
+        if field_name is not None and _is_html_parse_mode(getattr(method, "parse_mode", None)):
+            original_val = getattr(method, field_name, None)
+            if isinstance(original_val, str) and original_val:
+                transformed = apply_custom_emojis(original_val)
+                if transformed != original_val:
+                    updates[field_name] = transformed
+
+        orig_markup = getattr(method, "reply_markup", None)
+        if orig_markup is not None:
+            new_markup, markup_changed = apply_custom_emojis_to_markup(orig_markup)
+            if markup_changed:
+                updates["reply_markup"] = new_markup
+
+        if not updates:
             return await make_request(bot, method)
 
-        original_val = getattr(method, field_name, None)
-        if not isinstance(original_val, str) or not original_val:
-            return await make_request(bot, method)
-
-        transformed = apply_custom_emojis(original_val)
-        if transformed == original_val:
-            return await make_request(bot, method)
-
-        updated_method = method.model_copy(update={field_name: transformed})
+        updated_method = method.model_copy(update=updates)
         try:
             return await make_request(bot, updated_method)
         except TelegramBadRequest as exc:
             if _is_custom_emoji_error(exc):
                 logger.warning(
-                    "Telegram rejected custom emoji markup (%s); retrying with standard emojis",
+                    "Telegram rejected custom emoji markup/icon (%s); retrying with standard emojis",
                     exc,
                 )
                 return await make_request(bot, method)

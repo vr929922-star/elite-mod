@@ -475,7 +475,7 @@ if __name__ == "__main__":
     language: 'txt',
     category: 'Root',
     summary: 'Pinned runtime and testing dependencies for Python 3.12+ ARM64.',
-    content: `aiogram>=3.15.0,<4.0
+    content: `aiogram>=3.25.0,<4.0
 aiohttp>=3.9.0
 SQLAlchemy>=2.0.36,<2.1
 asyncpg>=0.30.0

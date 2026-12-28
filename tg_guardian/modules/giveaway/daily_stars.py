@@ -47,6 +47,14 @@ GIFT_EMOJIS: dict[str, str] = {
 }
 
 
+_GIFT_CATALOG_CACHE: tuple[float, list[object]] | None = None
+_GIFT_CACHE_TTL_SEC = 60.0
+
+_PRESET_BY_EMOJI_COST: dict[tuple[str, int], str] = {
+    (GIFT_EMOJIS[k], cost): label for k, (label, cost) in GIFT_PRESETS.items() if k in GIFT_EMOJIS
+}
+
+
 def utc_day_key(dt: datetime | None = None) -> str:
     cur = dt if dt is not None else datetime.now(timezone.utc)
     return cur.strftime("%Y-%m-%d")
@@ -59,6 +67,74 @@ def preferred_emoji_from_label(label: str | None) -> str | None:
         if label.startswith(emoji):
             return emoji
     return None
+
+
+def _norm_emoji(em: str | None) -> str:
+    return (em or "").replace("\ufe0f", "")
+
+
+def _format_live_gift_label(gift: object) -> tuple[str, int, bool]:
+    cost = int(getattr(gift, "star_count", 0) or 0)
+    raw_emoji = getattr(getattr(gift, "sticker", None), "emoji", None) or "🎁"
+    total_cnt = getattr(gift, "total_count", None)
+    rem_cnt = getattr(gift, "remaining_count", None)
+    is_limited = total_cnt is not None or rem_cnt is not None
+    if is_limited:
+        if isinstance(rem_cnt, int) and rem_cnt > 0:
+            left_txt = f"{rem_cnt // 1000}k" if rem_cnt >= 1000 else str(rem_cnt)
+            return f"{raw_emoji} Limited {cost}⭐ ({left_txt})", cost, True
+        return f"{raw_emoji} Limited {cost}⭐", cost, True
+    for (p_em, p_cost), p_label in _PRESET_BY_EMOJI_COST.items():
+        if p_cost == cost and _norm_emoji(p_em) == _norm_emoji(raw_emoji):
+            return p_label, cost, False
+    return f"{raw_emoji} Gift ({cost}⭐)", cost, False
+
+
+async def fetch_live_gifts(bot: Bot, *, force: bool = False) -> list[object]:
+    """Fetch available Telegram Star gifts (<= MAX_GIFT_STARS), cached briefly for snappy menus."""
+    global _GIFT_CATALOG_CACHE
+    now = asyncio.get_running_loop().time()
+    if not force and _GIFT_CATALOG_CACHE is not None:
+        cached_at, cached_gifts = _GIFT_CATALOG_CACHE
+        if now - cached_at < _GIFT_CACHE_TTL_SEC:
+            return cached_gifts
+    try:
+        catalog = await bot.get_available_gifts()
+        gifts = [
+            g
+            for g in (getattr(catalog, "gifts", []) or [])
+            if 0 < int(getattr(g, "star_count", 0) or 0) <= MAX_GIFT_STARS
+            and getattr(g, "remaining_count", None) != 0
+        ]
+        # Limited-time / seasonal gifts appear first, then sort by Star price.
+        gifts.sort(
+            key=lambda g: (
+                0 if (getattr(g, "total_count", None) is not None or getattr(g, "remaining_count", None) is not None) else 1,
+                int(getattr(g, "star_count", 0) or 0),
+                str(getattr(getattr(g, "sticker", None), "emoji", "") or ""),
+            )
+        )
+        _GIFT_CATALOG_CACHE = (now, gifts)
+        return gifts
+    except Exception as exc:
+        logger.warning("Could not fetch available Telegram gifts: %s", exc)
+        return _GIFT_CATALOG_CACHE[1] if _GIFT_CATALOG_CACHE is not None else []
+
+
+async def get_gift_menu_items(bot: Bot) -> list[tuple[str, str]]:
+    """Returns [(callback_key, button_label), ...] from live Telegram catalog, falling back to presets."""
+    gifts = await fetch_live_gifts(bot)
+    if gifts:
+        items: list[tuple[str, str]] = []
+        for g in gifts[:20]:
+            gid = str(getattr(g, "id", "")).strip()
+            if not gid:
+                continue
+            label, _, _ = _format_live_gift_label(g)
+            items.append((f"id_{gid}", label))
+        if items:
+            return items
+    return [(k, label) for k, (label, _) in GIFT_PRESETS.items()]
 
 
 def resolve_gift_spec(raw: str) -> tuple[str | None, int, str | None, str | None]:
@@ -75,38 +151,56 @@ def resolve_gift_spec(raw: str) -> tuple[str | None, int, str | None, str | None
     return None, 0, None, f"Choose a gift preset or enter a Star amount (1–{MAX_GIFT_STARS})."
 
 
+async def resolve_gift_choice(bot: Bot, key: str) -> tuple[str | None, int, str | None, str | None]:
+    """Resolves either a live catalog key ('id_<gift_id>') or legacy preset key / Star amount."""
+    clean = key.strip()
+    if clean.startswith("id_"):
+        target_id = clean[3:].strip()
+        gifts = await fetch_live_gifts(bot)
+        for g in gifts:
+            if str(getattr(g, "id", "")) == target_id:
+                label, cost, _ = _format_live_gift_label(g)
+                return label, cost, target_id, None
+        # Retry once bypassing cache in case a new limited gift just dropped
+        gifts = await fetch_live_gifts(bot, force=True)
+        for g in gifts:
+            if str(getattr(g, "id", "")) == target_id:
+                label, cost, _ = _format_live_gift_label(g)
+                return label, cost, target_id, None
+        return None, 0, None, "That limited gift is no longer available or sold out."
+    return resolve_gift_spec(clean)
+
+
 async def pick_available_gift_id(
     bot: Bot,
     target_cost: int,
     explicit_gift_id: str | None = None,
     preferred_emoji: str | None = None,
 ) -> str | None:
-    if explicit_gift_id:
-        return explicit_gift_id
     capped = max(1, min(target_cost, MAX_GIFT_STARS))
     try:
-        catalog = await bot.get_available_gifts()
-        gifts = [
-            g
-            for g in (getattr(catalog, "gifts", []) or [])
-            if getattr(g, "star_count", 0) <= MAX_GIFT_STARS
-            and getattr(g, "remaining_count", None) != 0
-        ]
+        gifts = await fetch_live_gifts(bot, force=bool(explicit_gift_id))
+        if explicit_gift_id:
+            for g in gifts:
+                if str(getattr(g, "id", "")) == str(explicit_gift_id):
+                    return str(explicit_gift_id)
+            return None
         if preferred_emoji:
+            norm_pref = _norm_emoji(preferred_emoji)
             emoji_exact = [
                 g
                 for g in gifts
-                if getattr(g, "star_count", 0) == capped
-                and getattr(getattr(g, "sticker", None), "emoji", None) == preferred_emoji
+                if int(getattr(g, "star_count", 0) or 0) == capped
+                and _norm_emoji(getattr(getattr(g, "sticker", None), "emoji", None)) == norm_pref
             ]
             if emoji_exact:
                 return str(emoji_exact[0].id)
-        exact = [g for g in gifts if getattr(g, "star_count", 0) == capped]
+        exact = [g for g in gifts if int(getattr(g, "star_count", 0) or 0) == capped]
         if exact:
             return str(exact[0].id)
         cheaper = sorted(
-            [g for g in gifts if getattr(g, "star_count", 0) <= capped],
-            key=lambda g: getattr(g, "star_count", 0),
+            [g for g in gifts if int(getattr(g, "star_count", 0) or 0) <= capped],
+            key=lambda g: int(getattr(g, "star_count", 0) or 0),
             reverse=True,
         )
         if cheaper:

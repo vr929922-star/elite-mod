@@ -3,10 +3,17 @@ from __future__ import annotations
 import html
 import time
 from collections import defaultdict, deque
-from aiogram import Router
+from pathlib import Path
+from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +23,10 @@ from modules.summary.service import ChatSummaryService, SummaryAIError, SummaryE
 from utils.auto_delete import schedule_auto_delete
 
 router = Router(name="commands")
+
+START_BANNER_PATH = Path(__file__).resolve().parent.parent / "assets" / "start_banner.mp4"
+_START_BANNER_FILE_ID: str | None = None
+_CACHED_BOT_USERNAME: str | None = None
 
 # Lightweight per-group message buffer for /summary (keeps last 200 messages in RAM)
 SUMMARY_BUFFERS: dict[int, deque[SummaryEntry]] = defaultdict(lambda: deque(maxlen=200))
@@ -34,6 +45,123 @@ async def _reply_cmd(message: Message, text: str, is_admin: bool = False) -> Mes
     if is_admin and message.chat.type in {"group", "supergroup"}:
         schedule_auto_delete(message.bot, message.chat.id, message.message_id, sent.message_id)
     return sent
+
+
+def _is_bot_owner(user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    return user_id in get_settings().super_admin_ids
+
+
+async def _get_bot_username(bot) -> str | None:
+    global _CACHED_BOT_USERNAME
+    if _CACHED_BOT_USERNAME:
+        return _CACHED_BOT_USERNAME
+    try:
+        me = await bot.get_me()
+        if me.username:
+            _CACHED_BOT_USERNAME = me.username
+    except TelegramAPIError:
+        pass
+    return _CACHED_BOT_USERNAME
+
+
+def _build_start_caption() -> str:
+    return (
+        "<b>Welcome to Elite Moderation</b>\n"
+        "Everything in one place for your group chat\n\n"
+        "<blockquote>⭐ <b>Star Gifts</b> · 🎁 <b>Giveaways</b> · 🛡 <b>Moderation</b></blockquote>\n\n"
+        "<i>Please choose an option below</i>"
+    )
+
+
+def _build_start_keyboard(
+    user_id: int | None, bot_username: str | None = None
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="🎁 Send Gifts", callback_data="start:sendgifts"),
+            InlineKeyboardButton(text="📢 Airdrop Link", callback_data="start:airdrop"),
+        ],
+        [
+            InlineKeyboardButton(text="🚀 Live Giveaway", callback_data="start:giveaway"),
+            InlineKeyboardButton(text="⭐ Daily Giveaway", callback_data="start:daily"),
+        ],
+        [
+            InlineKeyboardButton(text="📌 Pick Group", callback_data="start:pickgc"),
+            InlineKeyboardButton(text="💬 Commands", callback_data="start:help"),
+        ],
+    ]
+    if bot_username:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🛡 Add to a Group",
+                    url=f"https://t.me/{bot_username}?startgroup=true",
+                )
+            ]
+        )
+    if _is_bot_owner(user_id):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="👑 Owner Dashboard",
+                    callback_data="owner:tab:groups",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _dm_help_text() -> str:
+    return (
+        "<b>@elitemoderationbot Commands</b>\n\n"
+        "<b>Star Gifts (Anyone — DM)</b>\n"
+        "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\n\n"
+        "<b>Giveaways (DM)</b>\n"
+        "/pickgc — Select connected group/channel\n"
+        "/giveaway — Live Staying Still or Chat Race event\n"
+        "/daily — Daily top-chatter giveaway &amp; balance\n"
+        "/airdrop — Promo gift drop link (first N claims)\n"
+        "/endgiveaway — Stop active live event\n\n"
+        "<b>Bot Owner</b>\n"
+        "/dashboard — Groups, People, Logs &amp; Payments\n\n"
+        "<b>General</b>\n"
+        "/start /help /cancel /id"
+    )
+
+
+async def _send_start_card(message: Message, user_id: int | None) -> None:
+    global _START_BANNER_FILE_ID
+    bot_username = await _get_bot_username(message.bot)
+    caption = _build_start_caption()
+    markup = _build_start_keyboard(user_id, bot_username)
+
+    if _START_BANNER_FILE_ID:
+        try:
+            await message.answer_animation(
+                animation=_START_BANNER_FILE_ID,
+                caption=caption,
+                reply_markup=markup,
+            )
+            return
+        except TelegramAPIError:
+            _START_BANNER_FILE_ID = None
+
+    if START_BANNER_PATH.is_file():
+        try:
+            sent = await message.answer_animation(
+                animation=FSInputFile(START_BANNER_PATH),
+                caption=caption,
+                reply_markup=markup,
+            )
+            if sent.animation and sent.animation.file_id:
+                _START_BANNER_FILE_ID = sent.animation.file_id
+            return
+        except TelegramAPIError:
+            pass
+
+    await message.answer(caption, reply_markup=markup)
 
 
 @router.message(Command("start"))
@@ -65,14 +193,7 @@ async def cmd_start(
 
             await start_pickgc_flow(message, session)
             return
-        await message.reply(
-            "<b>Elite Moderation (@elitemoderationbot)</b>\n"
-            "Deterministic multi-group moderation &amp; Telegram Stars gift bot.\n\n"
-            "• Run /sendgifts to send Telegram Star gifts (up to 100⭐)\n"
-            "• Run /giveaway, /daily &amp; /airdrop for giveaways and promo gift drops\n"
-            "• Add me to a group as admin with delete, restrict, and ban permissions\n"
-            "• Run /help for the command list"
-        )
+        await _send_start_card(message, message.from_user.id if message.from_user else None)
         return
 
     await _reply_cmd(
@@ -84,24 +205,42 @@ async def cmd_start(
     )
 
 
+@router.callback_query(F.data.startswith("start:"))
+async def cb_start_menu(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer("Open bot DM to use this menu.", show_alert=True)
+        return
+    action = (callback.data or "").split(":", 1)[1]
+    if action == "close":
+        try:
+            await callback.message.delete()
+        except TelegramAPIError:
+            pass
+        await callback.answer()
+        return
+    if action == "help":
+        await callback.message.answer(
+            _dm_help_text(),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="« Close", callback_data="start:close")]
+                ]
+            ),
+        )
+        await callback.answer()
+        return
+    if action in {"sendgifts", "airdrop", "giveaway", "daily", "pickgc"}:
+        from handlers.giveaway import launch_start_action
+
+        await launch_start_action(callback, session, action)
+        return
+    await callback.answer()
+
+
 @router.message(Command("help"))
 async def cmd_help(message: Message, is_admin: bool = False) -> None:
     if message.chat.type == "private":
-        await message.reply(
-            "<b>@elitemoderationbot Commands</b>\n\n"
-            "<b>Star Gifts (Anyone — DM)</b>\n"
-            "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\n\n"
-            "<b>Giveaways (DM)</b>\n"
-            "/pickgc — Select connected group/channel\n"
-            "/giveaway — Live Staying Still or Chat Race event\n"
-            "/daily — Daily top-chatter giveaway &amp; balance\n"
-            "/airdrop — Promo gift drop link (first N claims)\n"
-            "/endgiveaway — Stop active live event\n\n"
-            "<b>Bot Owner</b>\n"
-            "/dashboard — Groups, People, Logs &amp; Payments\n\n"
-            "<b>General</b>\n"
-            "/start /help /cancel /id"
-        )
+        await message.reply(_dm_help_text())
         return
     await _reply_cmd(
         message,

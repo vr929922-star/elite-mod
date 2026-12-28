@@ -10,6 +10,7 @@ from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import (
     EditMessageCaption,
+    EditMessageReplyMarkup,
     EditMessageText,
     SendAnimation,
     SendDocument,
@@ -18,6 +19,7 @@ from aiogram.methods import (
     SendVideo,
 )
 from aiogram.methods.base import TelegramMethod, TelegramType
+from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 logger = logging.getLogger("elitemoderationbot.emoji")
 
@@ -86,15 +88,16 @@ for _emoji, _eid in CUSTOM_EMOJI_MAP.items():
         _LOOKUP_MAP.setdefault(_emoji + "\ufe0f", _eid)
 
 # Longest-first alternation so multi-codepoint emojis (4️⃣, ⚠️, ❤️, ✍️) match cleanly.
-_EMOJI_PATTERN = re.compile(
-    "|".join(re.escape(k) for k in sorted(_LOOKUP_MAP.keys(), key=len, reverse=True))
-)
+_EMOJI_ALTS = "|".join(re.escape(k) for k in sorted(_LOOKUP_MAP.keys(), key=len, reverse=True))
+_EMOJI_PATTERN = re.compile(_EMOJI_ALTS)
+_LEADING_EMOJI_PATTERN = re.compile(rf"^\s*({_EMOJI_ALTS})\s*(.*)$", re.DOTALL)
 
 # Tokenize HTML tags so we never rewrite inside tags, <code>, <pre>, or <tg-emoji>.
 _HTML_TOKEN_PATTERN = re.compile(r"(<[^>]+>)")
 
 _TEXT_METHODS = (SendMessage, EditMessageText)
 _CAPTION_METHODS = (SendPhoto, SendAnimation, SendDocument, SendVideo, EditMessageCaption)
+_MARKUP_METHODS = (EditMessageReplyMarkup,)
 
 
 def custom_emojis_enabled() -> bool:
@@ -150,6 +153,62 @@ def apply_custom_emojis(html_text: str) -> str:
     return "".join(out)
 
 
+def _transform_button(btn: Any) -> tuple[Any, bool]:
+    if not hasattr(btn, "text") or not isinstance(btn.text, str):
+        return btn, False
+    if getattr(btn, "icon_custom_emoji_id", None):
+        return btn, False
+    model_fields = getattr(btn.__class__, "model_fields", {})
+    if "icon_custom_emoji_id" not in model_fields:
+        return btn, False
+    match = _LEADING_EMOJI_PATTERN.match(btn.text)
+    if not match:
+        return btn, False
+    emoji_char, remainder = match.group(1), match.group(2).strip()
+    emoji_id = _LOOKUP_MAP.get(emoji_char)
+    if not emoji_id or not remainder:
+        return btn, False
+    return btn.model_copy(update={"text": remainder, "icon_custom_emoji_id": emoji_id}), True
+
+
+def apply_custom_emojis_to_markup(reply_markup: Any) -> tuple[Any, bool]:
+    """Attach icon_custom_emoji_id to InlineKeyboardButton / KeyboardButton starting with a mapped emoji."""
+    if not reply_markup or not custom_emojis_enabled():
+        return reply_markup, False
+
+    if isinstance(reply_markup, InlineKeyboardMarkup):
+        changed = False
+        new_rows = []
+        for row in reply_markup.inline_keyboard:
+            new_row = []
+            for btn in row:
+                new_btn, btn_changed = _transform_button(btn)
+                if btn_changed:
+                    changed = True
+                new_row.append(new_btn)
+            new_rows.append(new_row)
+        if changed:
+            return reply_markup.model_copy(update={"inline_keyboard": new_rows}), True
+        return reply_markup, False
+
+    if isinstance(reply_markup, ReplyKeyboardMarkup):
+        changed = False
+        new_rows = []
+        for row in reply_markup.keyboard:
+            new_row = []
+            for btn in row:
+                new_btn, btn_changed = _transform_button(btn)
+                if btn_changed:
+                    changed = True
+                new_row.append(new_btn)
+            new_rows.append(new_row)
+        if changed:
+            return reply_markup.model_copy(update={"keyboard": new_rows}), True
+        return reply_markup, False
+
+    return reply_markup, False
+
+
 def _is_html_parse_mode(parse_mode: Any) -> bool:
     if isinstance(parse_mode, Default):
         return True
@@ -162,6 +221,7 @@ def _is_custom_emoji_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return (
         "custom_emoji" in msg
+        or "icon_custom_emoji" in msg
         or "document_invalid" in msg
         or "emoji" in msg
         or "entity" in msg
@@ -169,11 +229,13 @@ def _is_custom_emoji_error(exc: Exception) -> bool:
 
 
 class CustomEmojiRequestMiddleware(BaseRequestMiddleware):
-    """Automatically maps standard emojis in outgoing HTML messages to custom emojis.
+    """Automatically maps standard emojis in outgoing HTML messages, captions, and buttons to custom emojis.
 
-    Never modifies InlineKeyboardButton/ReplyKeyboardButton labels, invoice strings,
-    or callback toasts. If Telegram rejects a custom emoji ID, retries once with the
-    original standard emojis so bot replies never fail.
+    - Message/caption HTML text: wraps mapped emojis in <tg-emoji emoji-id="...">emoji</tg-emoji>.
+    - Inline/reply buttons: sets icon_custom_emoji_id when the button starts with a mapped emoji
+      (when running aiogram 3.25+ which declares the field).
+    - Never touches invoice strings or callback toasts.
+    - If Telegram rejects any custom emoji or icon ID, retries once with the original standard emojis.
     """
 
     async def __call__(
@@ -190,28 +252,34 @@ class CustomEmojiRequestMiddleware(BaseRequestMiddleware):
             field_name = "text"
         elif isinstance(method, _CAPTION_METHODS):
             field_name = "caption"
-
-        if field_name is None:
+        elif not isinstance(method, _MARKUP_METHODS):
             return await make_request(bot, method)
 
-        if not _is_html_parse_mode(getattr(method, "parse_mode", None)):
+        updates: dict[str, Any] = {}
+
+        if field_name is not None and _is_html_parse_mode(getattr(method, "parse_mode", None)):
+            original_val = getattr(method, field_name, None)
+            if isinstance(original_val, str) and original_val:
+                transformed = apply_custom_emojis(original_val)
+                if transformed != original_val:
+                    updates[field_name] = transformed
+
+        orig_markup = getattr(method, "reply_markup", None)
+        if orig_markup is not None:
+            new_markup, markup_changed = apply_custom_emojis_to_markup(orig_markup)
+            if markup_changed:
+                updates["reply_markup"] = new_markup
+
+        if not updates:
             return await make_request(bot, method)
 
-        original_val = getattr(method, field_name, None)
-        if not isinstance(original_val, str) or not original_val:
-            return await make_request(bot, method)
-
-        transformed = apply_custom_emojis(original_val)
-        if transformed == original_val:
-            return await make_request(bot, method)
-
-        updated_method = method.model_copy(update={field_name: transformed})
+        updated_method = method.model_copy(update=updates)
         try:
             return await make_request(bot, updated_method)
         except TelegramBadRequest as exc:
             if _is_custom_emoji_error(exc):
                 logger.warning(
-                    "Telegram rejected custom emoji markup (%s); retrying with standard emojis",
+                    "Telegram rejected custom emoji markup/icon (%s); retrying with standard emojis",
                     exc,
                 )
                 return await make_request(bot, method)
