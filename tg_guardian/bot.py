@@ -61,6 +61,7 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="dmute", description="Delete replied message and mute member"),
     BotCommand(command="unmute", description="Unmute member (reply, @user, or ID)"),
     BotCommand(command="ban", description="Ban member (reply, @user, or ID)"),
+    BotCommand(command="dban", description="Delete replied message and ban member"),
     BotCommand(command="unban", description="Unban user (@user or numeric ID)"),
     BotCommand(command="kick", description="Kick member (reply, @user, or ID)"),
     BotCommand(command="promote", description="Promote member to admin (optional title)"),

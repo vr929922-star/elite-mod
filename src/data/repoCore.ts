@@ -47,7 +47,11 @@ class Settings(BaseSettings):
     default_raid_threshold: int = Field(default=8, ge=3, le=100)
     default_raid_window_sec: int = Field(default=10, ge=2, le=120)
 
-    # Optional AI summary (Gemini Interactions API — used only by /summary)
+    # Optional AI summary (Groq free tier, OpenRouter free tier, Gemini, or built-in offline fallback)
+    groq_api_key: SecretStr = Field(default=SecretStr(""))
+    groq_model: str = Field(default="llama-3.3-70b-versatile")
+    openrouter_api_key: SecretStr = Field(default=SecretStr(""))
+    openrouter_model: str = Field(default="meta-llama/llama-3.3-70b-instruct:free")
     gemini_api_key: SecretStr = Field(default=SecretStr(""))
     gemini_model: str = Field(default="gemini-helium")
 
@@ -158,6 +162,7 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="dmute", description="Delete replied message and mute member"),
     BotCommand(command="unmute", description="Unmute member (reply, @user, or ID)"),
     BotCommand(command="ban", description="Ban member (reply, @user, or ID)"),
+    BotCommand(command="dban", description="Delete replied message and ban member"),
     BotCommand(command="unban", description="Unban user (@user or numeric ID)"),
     BotCommand(command="kick", description="Kick member (reply, @user, or ID)"),
     BotCommand(command="promote", description="Promote member to admin (optional title)"),
@@ -593,7 +598,7 @@ Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiog
 ## Core Modules
 - **Owner Dashboard (\`/dashboard\`)**: Bot-owner-only dashboard with **Groups** (Lock/Unlock), **People**, **Logs**, and **Payments** (including fees, refunds, and active airdrops).
 - **Giveaways & Star Gifts (\`/sendgifts\`, \`/pickgc\`, \`/giveaway\`, \`/daily\`, \`/airdrop\`, \`/endgiveaway\`)**: Send Star gifts (up to 100⭐), run live events or \`/daily\` top-chatter giveaways with integrated Star balance, or create shareable \`/airdrop\` promo drop links that automatically deliver gifts to the first N users who tap Start.
-- **Moderation & Auto-Clean**: \`/warn\`, \`/dwarn\`, \`/warns\`, \`/mute\`, \`/dmute\`, \`/unmute\`, \`/ban\`, \`/unban\`, \`/kick\`, \`/promote\`, \`/demote\`, \`/info\`, and \`/id\` work by reply, \`@username\`, or numeric user ID, displaying explicit reasons alongside warnings/bans and a one-tap \`Remove warn (admin only)\` button; admin/bot command messages auto-delete after 2 minutes.
+- **Moderation & Auto-Clean**: \`/warn\`, \`/dwarn\`, \`/warns\`, \`/mute\`, \`/dmute\`, \`/unmute\`, \`/ban\`, \`/dban\`, \`/unban\`, \`/kick\`, \`/promote\`, \`/demote\`, \`/info\`, and \`/id\` work by reply, \`@username\`, or numeric user ID, displaying explicit reasons alongside warnings/bans and a one-tap \`Remove warn (admin only)\` button; admin/bot command messages auto-delete after 2 minutes.
 - **AI Chat Summary (\`/summary\`)**: Recaps missed group messages via Gemini (\`GEMINI_API_KEY\` in \`.env\`, model \`gemini-helium\`) with shared cooldown flood protection.
 - **Anti-Spam / Anti-Flood (\`/setflood\`) / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (\`/captcha on|off\`)**.
 - **Warnings & Punishments**: Escalates to automatic **ban** when warnings hit the configured limit (\`warn_limit = 3\` default), clears warnings on ban, and parses durations (\`10m\`, \`2h\`, \`3d\`).

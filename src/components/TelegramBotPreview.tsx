@@ -1866,7 +1866,8 @@ export default function TelegramBotPreview() {
         activeChatId,
         `**Welcome to Elite Moderation**\n` +
           `Everything in one place for your group chat\n\n` +
-          `⭐ **Star Gifts** · 🎁 **Giveaways** · 🛡 **Moderation**\n\n` +
+          `⭐ **Star Gifts** · 🎁 **Giveaways** · 🛡 **Moderation**\n` +
+          `Sponsored by @comworldwide\n\n` +
           `Please choose an option below`,
         userMsgId,
         rows,
@@ -2517,15 +2518,19 @@ export default function TelegramBotPreview() {
         return;
       }
 
-      case '/ban': {
+      case '/ban':
+      case '/dban': {
         if (!requireAdmin()) return;
         if (!targetUser) {
-          adminAutoReply('Reply to a member or pass `@user` / `user_id` to ban.');
+          adminAutoReply(`Reply to a member or pass \`@user\` / \`user_id\` to ban.`);
           return;
         }
         if (isPrivilegedRole(targetUser.role)) {
           adminAutoReply('Cannot ban an administrator.');
           return;
+        }
+        if (cmd === '/dban' && replyTargetMsg) {
+          markDeleted(replyTargetMsg.id, 'Deleted via /dban');
         }
         const reason = resolvedTail || 'No reason provided';
         const reasonBlock = resolvedTail ? `\n**Reason:**\n${resolvedTail}` : '';

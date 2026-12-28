@@ -78,7 +78,8 @@ def _build_start_caption() -> str:
     return (
         "<b>Welcome to Elite Moderation</b>\\n"
         "Everything in one place for your group chat\\n\\n"
-        "<blockquote>⭐ <b>Star Gifts</b> · 🎁 <b>Giveaways</b> · 🛡 <b>Moderation</b></blockquote>\\n\\n"
+        "<blockquote>⭐ <b>Star Gifts</b> · 🎁 <b>Giveaways</b> · 🛡 <b>Moderation</b>\\n"
+        "Sponsored by @comworldwide</blockquote>\\n\\n"
         "<i>Please choose an option below</i>"
     )
 
@@ -114,7 +115,7 @@ def _build_start_keyboard(
             [
                 InlineKeyboardButton(
                     text="👑 Owner Dashboard",
-                    callback_data="owner:tab:groups",
+                    callback_data="owner:open",
                 )
             ]
         )
@@ -256,7 +257,7 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
         "<b>General</b>\\n"
         "/start /help /id /info /admins /rules /summary /report\\n\\n"
         "<b>Moderation (Admins)</b>\\n"
-        "/ban /unban /mute /dmute /unmute /kick /promote /demote /warn /dwarn /warns /resetwarns /purge\\n\\n"
+        "/ban /dban /unban /mute /dmute /unmute /kick /promote /demote /warn /dwarn /warns /resetwarns /purge\\n\\n"
         "<b>Protection (Admins)</b>\\n"
         "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /filters",
         is_admin=is_admin,
@@ -310,6 +311,10 @@ async def cmd_summary(
             api_key=app_settings.gemini_api_key.get_secret_value(),
             model=app_settings.gemini_model,
             until_ts=time.time(),
+            groq_api_key=app_settings.groq_api_key.get_secret_value(),
+            groq_model=app_settings.groq_model,
+            openrouter_api_key=app_settings.openrouter_api_key.get_secret_value(),
+            openrouter_model=app_settings.openrouter_model,
         )
     except SummaryAIError as exc:
         await _summary_svc.release_cooldown(message.chat.id)
@@ -1113,12 +1118,17 @@ async def cmd_unmute(
     await _reply_admin_auto_delete(message, f"🔊 Unmuted {mention}.")
 
 
-@router.message(Command("ban"))
-async def cmd_ban(
-    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+async def _execute_ban(
+    message: Message,
+    session: AsyncSession,
+    redis: Redis | None,
+    is_admin: bool,
+    *,
+    delete_replied: bool = False,
 ) -> None:
+    cmd_name = "/dban" if delete_replied else "/ban"
     if message.chat.type == "private" or not message.from_user:
-        await message.reply("Use /ban inside a Telegram group.")
+        await message.reply(f"Use {cmd_name} inside a Telegram group.")
         return
     if not is_admin:
         await message.reply("Administrator permissions required.")
@@ -1127,7 +1137,7 @@ async def cmd_ban(
     if not target:
         await _reply_admin_auto_delete(
             message,
-            err_hint or "Reply to a member or specify @username / user ID to ban.",
+            err_hint or f"Reply to a member or specify @username / user ID to ban.",
         )
         return
     if target.user_id == message.bot.id:
@@ -1136,6 +1146,12 @@ async def cmd_ban(
     if await is_user_admin(message.bot, message.chat.id, target.user_id):
         await _reply_admin_auto_delete(message, "Cannot ban an administrator.")
         return
+
+    if delete_replied and message.reply_to_message:
+        try:
+            await message.reply_to_message.delete()
+        except TelegramAPIError:
+            pass
 
     reason = tail or "No reason provided"
     repo = GuardianRepository(session)
@@ -1173,6 +1189,20 @@ async def cmd_ban(
     )
     reason_block = f"\\n<b>Reason:</b>\\n{html.escape(tail)}" if tail else ""
     await _reply_admin_auto_delete(message, f"🚫 Banned {mention}.{reason_block}")
+
+
+@router.message(Command("ban"))
+async def cmd_ban(
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+) -> None:
+    await _execute_ban(message, session, redis, is_admin, delete_replied=False)
+
+
+@router.message(Command("dban"))
+async def cmd_dban(
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+) -> None:
+    await _execute_ban(message, session, redis, is_admin, delete_replied=True)
 
 
 @router.message(Command("unban"))
@@ -3067,6 +3097,31 @@ async def cmd_owner_dashboard(message: Message, session: AsyncSession) -> None:
     await message.reply(text, reply_markup=markup)
 
 
+async def _deliver_dashboard(callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup) -> None:
+    if not callback.message:
+        return
+    if getattr(callback.message, "text", None) is not None:
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+            return
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+    await callback.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data == "owner:open")
+async def cb_owner_open(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not _is_bot_owner(callback.from_user.id):
+        await callback.answer("Access denied. Bot owner only.", show_alert=True)
+        return
+    repo = GuardianRepository(session)
+    text, markup = await _render_tab(repo, "groups")
+    if callback.message:
+        await callback.message.answer(text, reply_markup=markup)
+    await callback.answer()
+
+
 @router.callback_query(F.data.startswith("owner:tab:"))
 async def cb_owner_tab(callback: CallbackQuery, session: AsyncSession) -> None:
     if not _is_bot_owner(callback.from_user.id):
@@ -3077,11 +3132,7 @@ async def cb_owner_tab(callback: CallbackQuery, session: AsyncSession) -> None:
         tab = "groups"
     repo = GuardianRepository(session)
     text, markup = await _render_tab(repo, tab)
-    if callback.message:
-        try:
-            await callback.message.edit_text(text, reply_markup=markup)
-        except TelegramAPIError:
-            pass
+    await _deliver_dashboard(callback, text, markup)
     await callback.answer()
 
 
@@ -3100,11 +3151,7 @@ async def cb_owner_toggle_lock(callback: CallbackQuery, session: AsyncSession) -
     await repo.update_setting(group_id, callback.from_user.id, "chat_locked", not target.chat_locked)
     updated_rows = await repo.list_groups_with_settings()
     text, markup = _render_groups_tab(updated_rows)
-    if callback.message:
-        try:
-            await callback.message.edit_text(text, reply_markup=markup)
-        except TelegramAPIError:
-            pass
+    await _deliver_dashboard(callback, text, markup)
     await callback.answer("Updated lock status.")
 `,
   },

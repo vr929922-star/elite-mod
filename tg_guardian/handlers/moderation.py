@@ -636,12 +636,17 @@ async def cmd_unmute(
     await _reply_admin_auto_delete(message, f"🔊 Unmuted {mention}.")
 
 
-@router.message(Command("ban"))
-async def cmd_ban(
-    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+async def _execute_ban(
+    message: Message,
+    session: AsyncSession,
+    redis: Redis | None,
+    is_admin: bool,
+    *,
+    delete_replied: bool = False,
 ) -> None:
+    cmd_name = "/dban" if delete_replied else "/ban"
     if message.chat.type == "private" or not message.from_user:
-        await message.reply("Use /ban inside a Telegram group.")
+        await message.reply(f"Use {cmd_name} inside a Telegram group.")
         return
     if not is_admin:
         await message.reply("Administrator permissions required.")
@@ -650,7 +655,7 @@ async def cmd_ban(
     if not target:
         await _reply_admin_auto_delete(
             message,
-            err_hint or "Reply to a member or specify @username / user ID to ban.",
+            err_hint or f"Reply to a member or specify @username / user ID to ban.",
         )
         return
     if target.user_id == message.bot.id:
@@ -659,6 +664,12 @@ async def cmd_ban(
     if await is_user_admin(message.bot, message.chat.id, target.user_id):
         await _reply_admin_auto_delete(message, "Cannot ban an administrator.")
         return
+
+    if delete_replied and message.reply_to_message:
+        try:
+            await message.reply_to_message.delete()
+        except TelegramAPIError:
+            pass
 
     reason = tail or "No reason provided"
     repo = GuardianRepository(session)
@@ -696,6 +707,20 @@ async def cmd_ban(
     )
     reason_block = f"\n<b>Reason:</b>\n{html.escape(tail)}" if tail else ""
     await _reply_admin_auto_delete(message, f"🚫 Banned {mention}.{reason_block}")
+
+
+@router.message(Command("ban"))
+async def cmd_ban(
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+) -> None:
+    await _execute_ban(message, session, redis, is_admin, delete_replied=False)
+
+
+@router.message(Command("dban"))
+async def cmd_dban(
+    message: Message, session: AsyncSession, redis: Redis | None, is_admin: bool
+) -> None:
+    await _execute_ban(message, session, redis, is_admin, delete_replied=True)
 
 
 @router.message(Command("unban"))

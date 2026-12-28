@@ -39,7 +39,11 @@ class Settings(BaseSettings):
     default_raid_threshold: int = Field(default=8, ge=3, le=100)
     default_raid_window_sec: int = Field(default=10, ge=2, le=120)
 
-    # Optional AI summary (Gemini Interactions API — used only by /summary)
+    # Optional AI summary (Groq free tier, OpenRouter free tier, Gemini, or built-in offline fallback)
+    groq_api_key: SecretStr = Field(default=SecretStr(""))
+    groq_model: str = Field(default="llama-3.3-70b-versatile")
+    openrouter_api_key: SecretStr = Field(default=SecretStr(""))
+    openrouter_model: str = Field(default="meta-llama/llama-3.3-70b-instruct:free")
     gemini_api_key: SecretStr = Field(default=SecretStr(""))
     gemini_model: str = Field(default="gemini-helium")
 

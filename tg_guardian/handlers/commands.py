@@ -70,7 +70,8 @@ def _build_start_caption() -> str:
     return (
         "<b>Welcome to Elite Moderation</b>\n"
         "Everything in one place for your group chat\n\n"
-        "<blockquote>⭐ <b>Star Gifts</b> · 🎁 <b>Giveaways</b> · 🛡 <b>Moderation</b></blockquote>\n\n"
+        "<blockquote>⭐ <b>Star Gifts</b> · 🎁 <b>Giveaways</b> · 🛡 <b>Moderation</b>\n"
+        "Sponsored by @comworldwide</blockquote>\n\n"
         "<i>Please choose an option below</i>"
     )
 
@@ -106,7 +107,7 @@ def _build_start_keyboard(
             [
                 InlineKeyboardButton(
                     text="👑 Owner Dashboard",
-                    callback_data="owner:tab:groups",
+                    callback_data="owner:open",
                 )
             ]
         )
@@ -248,7 +249,7 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
         "<b>General</b>\n"
         "/start /help /id /info /admins /rules /summary /report\n\n"
         "<b>Moderation (Admins)</b>\n"
-        "/ban /unban /mute /dmute /unmute /kick /promote /demote /warn /dwarn /warns /resetwarns /purge\n\n"
+        "/ban /dban /unban /mute /dmute /unmute /kick /promote /demote /warn /dwarn /warns /resetwarns /purge\n\n"
         "<b>Protection (Admins)</b>\n"
         "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /filters",
         is_admin=is_admin,
@@ -302,6 +303,10 @@ async def cmd_summary(
             api_key=app_settings.gemini_api_key.get_secret_value(),
             model=app_settings.gemini_model,
             until_ts=time.time(),
+            groq_api_key=app_settings.groq_api_key.get_secret_value(),
+            groq_model=app_settings.groq_model,
+            openrouter_api_key=app_settings.openrouter_api_key.get_secret_value(),
+            openrouter_model=app_settings.openrouter_model,
         )
     except SummaryAIError as exc:
         await _summary_svc.release_cooldown(message.chat.id)

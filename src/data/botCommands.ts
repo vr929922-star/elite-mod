@@ -32,6 +32,7 @@ export const BOT_COMMANDS: BotCommandSpec[] = [
   { command: '/dmute', usage: '/dmute [10m|2h] [reason]', description: 'Delete replied message and mute member', adminOnly: true },
   { command: '/unmute', usage: '/unmute [@user|id]', description: 'Restore member messaging (reply, @user, or ID)', adminOnly: true },
   { command: '/ban', usage: '/ban [@user|id] [reason]', description: 'Ban member from group (reply, @user, or ID)', adminOnly: true },
+  { command: '/dban', usage: '/dban [reason]', description: 'Delete replied message and ban member', adminOnly: true },
   { command: '/unban', usage: '/unban <@user|user_id>', description: 'Revoke ban by @username or user ID', adminOnly: true },
   { command: '/kick', usage: '/kick [@user|id] [reason]', description: 'Kick member without permanent ban', adminOnly: true },
   { command: '/promote', usage: '/promote [@user|id] [title]', description: 'Promote member to admin (optional title)', adminOnly: true },

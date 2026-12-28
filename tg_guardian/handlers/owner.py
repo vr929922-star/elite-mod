@@ -189,6 +189,31 @@ async def cmd_owner_dashboard(message: Message, session: AsyncSession) -> None:
     await message.reply(text, reply_markup=markup)
 
 
+async def _deliver_dashboard(callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup) -> None:
+    if not callback.message:
+        return
+    if getattr(callback.message, "text", None) is not None:
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+            return
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+    await callback.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data == "owner:open")
+async def cb_owner_open(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not _is_bot_owner(callback.from_user.id):
+        await callback.answer("Access denied. Bot owner only.", show_alert=True)
+        return
+    repo = GuardianRepository(session)
+    text, markup = await _render_tab(repo, "groups")
+    if callback.message:
+        await callback.message.answer(text, reply_markup=markup)
+    await callback.answer()
+
+
 @router.callback_query(F.data.startswith("owner:tab:"))
 async def cb_owner_tab(callback: CallbackQuery, session: AsyncSession) -> None:
     if not _is_bot_owner(callback.from_user.id):
@@ -199,11 +224,7 @@ async def cb_owner_tab(callback: CallbackQuery, session: AsyncSession) -> None:
         tab = "groups"
     repo = GuardianRepository(session)
     text, markup = await _render_tab(repo, tab)
-    if callback.message:
-        try:
-            await callback.message.edit_text(text, reply_markup=markup)
-        except TelegramAPIError:
-            pass
+    await _deliver_dashboard(callback, text, markup)
     await callback.answer()
 
 
@@ -222,9 +243,5 @@ async def cb_owner_toggle_lock(callback: CallbackQuery, session: AsyncSession) -
     await repo.update_setting(group_id, callback.from_user.id, "chat_locked", not target.chat_locked)
     updated_rows = await repo.list_groups_with_settings()
     text, markup = _render_groups_tab(updated_rows)
-    if callback.message:
-        try:
-            await callback.message.edit_text(text, reply_markup=markup)
-        except TelegramAPIError:
-            pass
+    await _deliver_dashboard(callback, text, markup)
     await callback.answer("Updated lock status.")
