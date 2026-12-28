@@ -91,6 +91,7 @@ class GroupSettings(Base):
     antiraid_enable_captcha: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     lockdown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     chat_locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    locked_types: Mapped[str] = mapped_column(String(255), default="", nullable=False)
 
     # CAPTCHA
     captcha_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

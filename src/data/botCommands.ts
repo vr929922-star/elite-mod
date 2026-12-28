@@ -44,7 +44,8 @@ export const BOT_COMMANDS: BotCommandSpec[] = [
   { command: '/antispam', usage: '/antispam on|off', description: 'Toggle repeat/promo/mention detection', adminOnly: true },
   { command: '/antiraid', usage: '/antiraid on|off', description: 'Toggle automatic join-raid lockdown', adminOnly: true },
   { command: '/captcha', usage: '/captcha on|off', description: 'Toggle new-member button verification', adminOnly: true },
-  { command: '/lock', usage: '/lock', description: 'Lock group chat for non-admins', adminOnly: true },
-  { command: '/unlock', usage: '/unlock', description: 'Unlock chat and clear raid lockdown', adminOnly: true },
+  { command: '/lock', usage: '/lock all|sticker|gif|photo|video|voice|audio|document|poll|media|forward|url', description: 'Lock entire chat (/lock all) or specific content type', adminOnly: true },
+  { command: '/unlock', usage: '/unlock all|type', description: 'Unlock entire chat (/unlock all) or specific content type', adminOnly: true },
+  { command: '/locks', usage: '/locks', description: 'Show active group content locks', adminOnly: true },
   { command: '/filters', usage: '/filters [list|add|remove]', description: 'Manage banned words and phrases', adminOnly: true },
 ];

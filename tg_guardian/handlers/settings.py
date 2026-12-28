@@ -239,6 +239,133 @@ async def cmd_setwarns(
     )
 
 
+LOCK_TYPE_ORDER: tuple[str, ...] = (
+    "sticker",
+    "gif",
+    "photo",
+    "video",
+    "voice",
+    "audio",
+    "document",
+    "videonote",
+    "poll",
+    "media",
+    "forward",
+    "url",
+)
+
+LOCK_TYPE_ALIASES: dict[str, str] = {
+    "sticker": "sticker",
+    "stickers": "sticker",
+    "gif": "gif",
+    "gifs": "gif",
+    "animation": "gif",
+    "animations": "gif",
+    "photo": "photo",
+    "photos": "photo",
+    "pic": "photo",
+    "pics": "photo",
+    "image": "photo",
+    "images": "photo",
+    "video": "video",
+    "videos": "video",
+    "voice": "voice",
+    "voices": "voice",
+    "audio": "audio",
+    "audios": "audio",
+    "document": "document",
+    "documents": "document",
+    "doc": "document",
+    "docs": "document",
+    "file": "document",
+    "files": "document",
+    "videonote": "videonote",
+    "videonotes": "videonote",
+    "poll": "poll",
+    "polls": "poll",
+    "media": "media",
+    "forward": "forward",
+    "forwards": "forward",
+    "fwd": "forward",
+    "url": "url",
+    "urls": "url",
+    "link": "url",
+    "links": "url",
+}
+
+_LOCK_LABELS: dict[str, str] = {
+    "sticker": "stickers",
+    "gif": "GIFs",
+    "photo": "photos",
+    "video": "videos",
+    "voice": "voice notes",
+    "audio": "audio files",
+    "document": "documents",
+    "videonote": "video notes",
+    "poll": "polls",
+    "media": "media",
+    "forward": "forwarded messages",
+    "url": "links/URLs",
+}
+
+
+def parse_locked_types(raw: str | None) -> set[str]:
+    if not raw:
+        return set()
+    out: set[str] = set()
+    for part in str(raw).split(","):
+        canonical = LOCK_TYPE_ALIASES.get(part.strip().lower())
+        if canonical and canonical != "url":
+            out.add(canonical)
+    return out
+
+
+def serialize_locked_types(locked: set[str]) -> str:
+    return ",".join(t for t in LOCK_TYPE_ORDER if t in locked and t != "url")
+
+
+def match_locked_type(message: Message, locked: set[str]) -> str | None:
+    """Return the canonical lock type violated by message, or None."""
+    if not locked:
+        return None
+    if "forward" in locked and (
+        getattr(message, "forward_origin", None) is not None
+        or getattr(message, "forward_date", None) is not None
+    ):
+        return "forward"
+    if "sticker" in locked and getattr(message, "sticker", None) is not None:
+        return "sticker"
+    if "gif" in locked and getattr(message, "animation", None) is not None:
+        return "gif"
+    if "photo" in locked and getattr(message, "photo", None):
+        return "photo"
+    if "video" in locked and getattr(message, "video", None) is not None:
+        return "video"
+    if "voice" in locked and getattr(message, "voice", None) is not None:
+        return "voice"
+    if "audio" in locked and getattr(message, "audio", None) is not None:
+        return "audio"
+    if "document" in locked and getattr(message, "document", None) is not None:
+        return "document"
+    if "videonote" in locked and getattr(message, "video_note", None) is not None:
+        return "videonote"
+    if "poll" in locked and getattr(message, "poll", None) is not None:
+        return "poll"
+    if "media" in locked and any(
+        (
+            getattr(message, "photo", None),
+            getattr(message, "video", None),
+            getattr(message, "animation", None),
+            getattr(message, "document", None),
+            getattr(message, "audio", None),
+            getattr(message, "voice", None),
+            getattr(message, "video_note", None),
+        )
+    ):
+        return "media"
+    return None
+
+
 @router.message(Command("lock"))
 async def cmd_lock(message: Message, session: AsyncSession, is_admin: bool) -> None:
     if message.chat.type == "private" or not message.from_user:
@@ -248,15 +375,72 @@ async def cmd_lock(message: Message, session: AsyncSession, is_admin: bool) -> N
         await message.reply("Administrator permissions required.")
         return
     repo = GuardianRepository(session)
-    await repo.get_or_create_group_settings(
+    cfg = await repo.get_or_create_group_settings(
         message.chat.id,
         message.chat.title or "Group",
         message.chat.username,
         sync_username=True,
     )
-    await repo.update_setting(message.chat.id, message.from_user.id, "chat_locked", True)
+    parts = (message.text or "").split()[1:]
+    if not parts:
+        types_str = ", ".join(f"<code>{t}</code>" for t in LOCK_TYPE_ORDER)
+        await _reply_auto_delete(
+            message,
+            "<b>Lock Usage</b>\n"
+            "• <code>/lock all</code> — lock entire chat (admins only)\n"
+            "• <code>/lock sticker</code> — lock a specific type (or multiple)\n\n"
+            f"<b>Types:</b> <code>all</code>, {types_str}",
+        )
+        return
+
+    lower_parts = [p.strip().lower() for p in parts]
+    if "all" in lower_parts:
+        await repo.update_setting(message.chat.id, message.from_user.id, "chat_locked", True)
+        await _reply_auto_delete(
+            message, "🔒 Group chat locked. Only administrators may send messages."
+        )
+        return
+
+    requested: list[str] = []
+    unknown: list[str] = []
+    for raw_tok in parts:
+        tok = raw_tok.strip().lower()
+        canonical = LOCK_TYPE_ALIASES.get(tok)
+        if canonical:
+            if canonical not in requested:
+                requested.append(canonical)
+        else:
+            unknown.append(raw_tok)
+
+    if not requested:
+        types_str = ", ".join(f"<code>{t}</code>" for t in LOCK_TYPE_ORDER)
+        await _reply_auto_delete(
+            message,
+            f"Unknown lock type. Supported types:\n<code>all</code>, {types_str}\n\n"
+            "Example: <code>/lock sticker</code> or <code>/lock all</code>",
+        )
+        return
+
+    locked = parse_locked_types(getattr(cfg, "locked_types", ""))
+    lock_url = False
+    for item in requested:
+        if item == "url":
+            lock_url = True
+        else:
+            locked.add(item)
+
+    if lock_url:
+        await repo.update_setting(message.chat.id, message.from_user.id, "antilink_enabled", True)
+    if any(item != "url" for item in requested):
+        await repo.update_setting(
+            message.chat.id, message.from_user.id, "locked_types", serialize_locked_types(locked)
+        )
+
+    labels = ", ".join(f"<b>{_LOCK_LABELS[t]}</b>" for t in requested)
+    extra = f"\n<i>Ignored unknown: {html.escape(', '.join(unknown))}</i>" if unknown else ""
     await _reply_auto_delete(
-        message, "Group chat locked. Only administrators may send messages."
+        message,
+        f"🔒 Locked {labels}. Non-admin messages matching this will be deleted.{extra}",
     )
 
 
@@ -275,10 +459,90 @@ async def cmd_unlock(message: Message, session: AsyncSession, is_admin: bool) ->
         message.chat.username,
         sync_username=True,
     )
-    await repo.update_setting(message.chat.id, message.from_user.id, "chat_locked", False)
-    if cfg.lockdown_until is not None:
-        await repo.update_setting(message.chat.id, message.from_user.id, "lockdown_until", None)
-    await _reply_auto_delete(message, "Group chat unlocked.")
+    parts = (message.text or "").split()[1:]
+    if not parts:
+        types_str = ", ".join(f"<code>{t}</code>" for t in LOCK_TYPE_ORDER)
+        await _reply_auto_delete(
+            message,
+            "<b>Unlock Usage</b>\n"
+            "• <code>/unlock all</code> — unlock entire chat\n"
+            "• <code>/unlock sticker</code> — unlock a specific type\n\n"
+            f"<b>Types:</b> <code>all</code>, {types_str}",
+        )
+        return
+
+    lower_parts = [p.strip().lower() for p in parts]
+    if "all" in lower_parts:
+        await repo.update_setting(message.chat.id, message.from_user.id, "chat_locked", False)
+        if cfg.lockdown_until is not None:
+            await repo.update_setting(message.chat.id, message.from_user.id, "lockdown_until", None)
+        await _reply_auto_delete(message, "Group chat unlocked.")
+        return
+
+    requested: list[str] = []
+    for raw_tok in parts:
+        canonical = LOCK_TYPE_ALIASES.get(raw_tok.strip().lower())
+        if canonical and canonical not in requested:
+            requested.append(canonical)
+
+    if not requested:
+        types_str = ", ".join(f"<code>{t}</code>" for t in LOCK_TYPE_ORDER)
+        await _reply_auto_delete(
+            message,
+            f"Unknown lock type. Supported types:\n<code>all</code>, {types_str}",
+        )
+        return
+
+    locked = parse_locked_types(getattr(cfg, "locked_types", ""))
+    unlock_url = False
+    for item in requested:
+        if item == "url":
+            unlock_url = True
+        else:
+            locked.discard(item)
+
+    if unlock_url:
+        await repo.update_setting(message.chat.id, message.from_user.id, "antilink_enabled", False)
+    if any(item != "url" for item in requested):
+        await repo.update_setting(
+            message.chat.id, message.from_user.id, "locked_types", serialize_locked_types(locked)
+        )
+
+    labels = ", ".join(f"<b>{_LOCK_LABELS[t]}</b>" for t in requested)
+    await _reply_auto_delete(message, f"Unlocked {labels}.")
+
+
+@router.message(Command("locks"))
+async def cmd_locks(message: Message, session: AsyncSession, is_admin: bool) -> None:
+    if message.chat.type == "private" or not message.from_user:
+        await message.reply("Use /locks inside a Telegram group.")
+        return
+    repo = GuardianRepository(session)
+    cfg = await repo.get_or_create_group_settings(
+        message.chat.id,
+        message.chat.title or "Group",
+        message.chat.username,
+        sync_username=True,
+    )
+    locked = parse_locked_types(getattr(cfg, "locked_types", ""))
+    active: list[str] = []
+    if cfg.chat_locked:
+        active.append("entire chat (all)")
+    for t in LOCK_TYPE_ORDER:
+        if t == "url" and cfg.antilink_enabled:
+            active.append(_LOCK_LABELS["url"])
+        elif t in locked:
+            active.append(_LOCK_LABELS[t])
+
+    active_text = ", ".join(f"<b>{a}</b>" for a in active) if active else "None"
+    types_str = ", ".join(f"<code>{t}</code>" for t in LOCK_TYPE_ORDER)
+    await _reply_auto_delete(
+        message,
+        f"🔒 <b>Active Locks</b>\n"
+        f"• Locked: {active_text}\n\n"
+        f"<b>Usage:</b> <code>/lock all</code> · <code>/lock sticker</code> · <code>/unlock all</code>\n"
+        f"<b>Types:</b> <code>all</code>, {types_str}",
+    )
 
 
 @router.message(Command("filters"))

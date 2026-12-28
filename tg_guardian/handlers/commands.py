@@ -251,7 +251,7 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
         "<b>Moderation (Admins)</b>\n"
         "/ban /dban /unban /mute /dmute /unmute /kick /promote /demote /warn /dwarn /warns /resetwarns /purge\n\n"
         "<b>Protection (Admins)</b>\n"
-        "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /filters",
+        "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /locks /filters",
         is_admin=is_admin,
     )
 

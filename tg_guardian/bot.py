@@ -73,8 +73,9 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="antispam", description="Toggle repeat/promo/mention guard"),
     BotCommand(command="antiraid", description="Toggle automatic join-raid lockdown"),
     BotCommand(command="captcha", description="Toggle new-member button verification"),
-    BotCommand(command="lock", description="Lock group chat for non-admins"),
-    BotCommand(command="unlock", description="Unlock chat and clear raid lockdown"),
+    BotCommand(command="lock", description="Lock chat (/lock all) or type (/lock sticker)"),
+    BotCommand(command="unlock", description="Unlock chat (/unlock all) or type"),
+    BotCommand(command="locks", description="Show active group content locks"),
     BotCommand(command="filters", description="Manage banned words and phrases"),
     *GROUP_MEMBER_COMMANDS,
 ]
@@ -241,6 +242,7 @@ async def main() -> None:
             }
             gs_migrations = {
                 "chat_locked": "BOOLEAN NOT NULL DEFAULT 0",
+                "locked_types": "VARCHAR(255) NOT NULL DEFAULT ''",
                 "english_only_enabled": "BOOLEAN NOT NULL DEFAULT 0",
                 "summary_cooldown_sec": "INTEGER NOT NULL DEFAULT 60",
                 "star_balance": "INTEGER NOT NULL DEFAULT 0",

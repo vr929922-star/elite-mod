@@ -1426,6 +1426,24 @@ async def inspect_group_message(
             pass
         return
 
+    from handlers.settings import match_locked_type, parse_locked_types
+
+    locked_hit = match_locked_type(
+        message, parse_locked_types(getattr(settings, "locked_types", ""))
+    )
+    if locked_hit:
+        logger.info(
+            "Deleting message in %s from %s: reason=lock:%s",
+            message.chat.id,
+            message.from_user.id,
+            locked_hit,
+        )
+        try:
+            await message.delete()
+        except TelegramAPIError:
+            pass
+        return
+
     executor = PunishmentExecutor(message.bot, redis)
     mention = format_user_mention(
         message.from_user.id, message.from_user.first_name, message.from_user.username

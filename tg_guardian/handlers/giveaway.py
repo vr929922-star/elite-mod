@@ -63,9 +63,21 @@ SENDGIFT_FEE_PERCENT = 10
 PENDING_ORDER_TTL_SEC = 86400
 
 
-def _calculate_sendgifts_pricing(subtotal_stars: int) -> tuple[int, int]:
-    """Returns (fee_stars, total_stars). 10% fee applies when subtotal >= 100 Stars; 0 fee below."""
+def _is_bot_owner(user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    from config import get_settings
+
+    return user_id in get_settings().super_admin_ids
+
+
+def _calculate_sendgifts_pricing(
+    subtotal_stars: int, user_id: int | None = None
+) -> tuple[int, int]:
+    """Returns (fee_stars, total_stars). 10% fee when subtotal >= 100⭐; 0 fee below or for bot owner."""
     subtotal = max(0, int(subtotal_stars))
+    if _is_bot_owner(user_id):
+        return 0, subtotal
     fee = (subtotal * SENDGIFT_FEE_PERCENT) // 100 if subtotal >= SENDGIFT_FEE_THRESHOLD_STARS else 0
     return fee, subtotal + fee
 
@@ -1887,13 +1899,15 @@ def _sendgifts_comment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboa
     return text, markup
 
 
-def _sendgifts_payment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboardMarkup]:
+def _sendgifts_payment_prompt(
+    wiz: dict[str, object], user_id: int | None = None
+) -> tuple[str, InlineKeyboardMarkup]:
     resolved: list[tuple[int | str, str]] = list(wiz.get("resolved_targets") or [])  # type: ignore[arg-type]
     rec_count = len(resolved)
     gifts_each = int(wiz.get("gifts_per_recipient", 1))
     cost = int(wiz.get("gift_cost", 15))
     subtotal_stars = rec_count * gifts_each * cost
-    fee_stars, total_stars = _calculate_sendgifts_pricing(subtotal_stars)
+    fee_stars, total_stars = _calculate_sendgifts_pricing(subtotal_stars, user_id=user_id)
     gift_label = str(wiz.get("gift_label", "🧸 Teddy (15⭐)"))
     comment = str(wiz.get("comment") or "").strip()
 
@@ -1905,11 +1919,12 @@ def _sendgifts_payment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboa
         if comment
         else "<i>Not required (no comment)</i>"
     )
-    fee_line = (
-        f"• <b>Service Fee ({SENDGIFT_FEE_PERCENT}%):</b> +{fee_stars} ⭐\n"
-        if fee_stars > 0
-        else f"• <b>Service Fee:</b> 0 ⭐ (free under {SENDGIFT_FEE_THRESHOLD_STARS}⭐)\n"
-    )
+    if fee_stars > 0:
+        fee_line = f"• <b>Service Fee ({SENDGIFT_FEE_PERCENT}%):</b> +{fee_stars} ⭐\n"
+    elif _is_bot_owner(user_id):
+        fee_line = "• <b>Service Fee:</b> 0 ⭐ (owner exempt)\n"
+    else:
+        fee_line = f"• <b>Service Fee:</b> 0 ⭐ (free under {SENDGIFT_FEE_THRESHOLD_STARS}⭐)\n"
     text = (
         f"⭐ <b>Step 6/6 — Stars Required &amp; Payment</b>\n\n"
         f"• <b>Gift:</b> {html.escape(gift_label)} ({cost}⭐ each)\n"
@@ -2345,7 +2360,7 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
             return
         wiz["comment"] = ""
         wiz["step"] = "ready"
-        text, markup = _sendgifts_payment_prompt(wiz)
+        text, markup = _sendgifts_payment_prompt(wiz, user_id=user_id)
         await callback.message.edit_text(text, reply_markup=markup)
         await callback.answer()
         return
@@ -2359,7 +2374,7 @@ async def cb_sendgifts_wizard(callback: CallbackQuery) -> None:
         gifts_each = int(wiz.get("gifts_per_recipient", 1))
         cost = int(wiz.get("gift_cost", 15))
         subtotal_stars = rec_count * gifts_each * cost
-        fee_stars, total_stars = _calculate_sendgifts_pricing(subtotal_stars)
+        fee_stars, total_stars = _calculate_sendgifts_pricing(subtotal_stars, user_id=user_id)
         gift_label = str(wiz.get("gift_label", "🧸 Teddy (15⭐)"))
         explicit_gift_id = wiz.get("gift_id")
 
@@ -2640,7 +2655,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 "" if raw.lower() in {"none", "no", "-"} else raw[:MAX_GIFT_COMMENT_LEN]
             )
             wiz_sg["step"] = "ready"
-            text, markup = _sendgifts_payment_prompt(wiz_sg)
+            text, markup = _sendgifts_payment_prompt(wiz_sg, user_id=user_id)
             await _reply_tracked(message, text, reply_markup=markup)
             return
         return
@@ -2682,7 +2697,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 "" if raw.lower() in {"none", "no", "-"} else raw[:MAX_GIFT_COMMENT_LEN]
             )
             wiz_ad["step"] = "ready"
-            text, markup = _airdrop_payment_prompt(wiz_ad)
+            text, markup = _airdrop_payment_prompt(wiz_ad, user_id=user_id)
             await _reply_tracked(message, text, reply_markup=markup)
             return
         return
@@ -2856,19 +2871,22 @@ def _airdrop_comment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboard
     return text, markup
 
 
-def _airdrop_payment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboardMarkup]:
+def _airdrop_payment_prompt(
+    wiz: dict[str, object], user_id: int | None = None
+) -> tuple[str, InlineKeyboardMarkup]:
     slots = int(wiz.get("total_slots", 5))
     cost = int(wiz.get("gift_cost", 15))
     subtotal = slots * cost
-    fee, total = _calculate_sendgifts_pricing(subtotal)
+    fee, total = _calculate_sendgifts_pricing(subtotal, user_id=user_id)
     gift_label = html.escape(str(wiz.get("gift_label", "🧸 Teddy (15⭐)")))
     comment = str(wiz.get("comment") or "").strip()
     comment_line = f"<code>{html.escape(comment)}</code>" if comment else "<i>(none)</i>"
-    fee_line = (
-        f"• <b>Service Fee (10%):</b> <b>{fee}⭐</b>\n"
-        if fee > 0
-        else "• <b>Service Fee:</b> <b>0⭐</b> <i>(free under 100⭐)</i>\n"
-    )
+    if fee > 0:
+        fee_line = f"• <b>Service Fee ({SENDGIFT_FEE_PERCENT}%):</b> <b>{fee}⭐</b>\n"
+    elif _is_bot_owner(user_id):
+        fee_line = "• <b>Service Fee:</b> <b>0⭐</b> <i>(owner exempt)</i>\n"
+    else:
+        fee_line = "• <b>Service Fee:</b> <b>0⭐</b> <i>(free under 100⭐)</i>\n"
     text = (
         f"💳 <b>Airdrop Step 4/4 — Review &amp; Pay</b>\n\n"
         f"• <b>Claim Slots:</b> <b>{slots}</b> unique users\n"
@@ -3072,7 +3090,7 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             return
         wiz["comment"] = ""
         wiz["step"] = "ready"
-        text, markup = _airdrop_payment_prompt(wiz)
+        text, markup = _airdrop_payment_prompt(wiz, user_id=user_id)
         await callback.message.edit_text(text, reply_markup=markup)
         await callback.answer()
         return
@@ -3081,7 +3099,7 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         slots = max(1, min(MAX_SENDGIFT_RECIPIENTS, int(wiz.get("total_slots", 10))))
         cost = max(1, min(MAX_GIFT_STARS, int(wiz.get("gift_cost", 15))))
         subtotal = slots * cost
-        fee, total = _calculate_sendgifts_pricing(subtotal)
+        fee, total = _calculate_sendgifts_pricing(subtotal, user_id=user_id)
         gift_label = str(wiz.get("gift_label", "🧸 Teddy (15⭐)"))
         explicit_gift_id = wiz.get("gift_id")
 
