@@ -3456,8 +3456,12 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
+    ChosenInlineResult,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
     KeyboardButton,
     KeyboardButtonRequestUsers,
     LabeledPrice,
@@ -3471,7 +3475,7 @@ from aiogram.types import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database.models import Group, GroupSettings
+from database.models import GiftAirdrop, GiftAirdropClaim, Group, GroupSettings
 from database.repositories import GuardianRepository
 from modules.giveaway.daily_stars import (
     GIFT_PRESETS,
@@ -3535,6 +3539,7 @@ GIVEAWAY_WIZARD: dict[int, dict[str, object]] = {}
 SEND_GIFTS_WIZARD: dict[int, dict[str, object]] = {}
 # {user_id: state_dict}
 AIRDROP_WIZARD: dict[int, dict[str, object]] = {}
+AIRDROP_POST_WIZARD: dict[int, str] = {}
 # {payload: order_dict}
 PENDING_SEND_GIFTS: dict[str, dict[str, object]] = {}
 # {payload: order_dict}
@@ -3629,6 +3634,8 @@ async def _cancel_all_for_user(
         had_wizard = True
     if AIRDROP_WIZARD.pop(user_id, None) is not None:
         had_wizard = True
+    if AIRDROP_POST_WIZARD.pop(user_id, None) is not None:
+        had_wizard = True
 
     cancelled_orders, inv_msg_ids = _cancel_user_pending_orders(user_id)
     to_delete.extend(inv_msg_ids)
@@ -3647,6 +3654,8 @@ def _clear_other_wizards(user_id: int, keep: str | None = None) -> None:
         SEND_GIFTS_WIZARD.pop(user_id, None)
     if keep != "airdrop":
         AIRDROP_WIZARD.pop(user_id, None)
+    if keep != "airdrop_post":
+        AIRDROP_POST_WIZARD.pop(user_id, None)
 
 
 def _prune_stale_orders() -> None:
@@ -4673,7 +4682,7 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
             return
 
         code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
-        await repo.create_gift_airdrop(
+        drop = await repo.create_gift_airdrop(
             code=code,
             creator_id=payer_id,
             creator_username=payer_uname,
@@ -4699,25 +4708,48 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
             charge_id=payment.telegram_payment_charge_id,
         )
 
-        me = await message.bot.get_me()
-        bot_uname = me.username or "elitemoderationbot"
-        claim_url = f"https://t.me/{bot_uname}?start=drop_{code}"
-        share_text = quote(
-            f"🎁 Claim a free {gift_label}! First {total_slots} people to tap Start win:"
+        # Send the clean new airdrop Claim card (with optional Post to Group & inline share buttons)
+        card_text, claim_markup = _build_airdrop_card(drop, [])
+        sent_card = await message.answer(card_text, reply_markup=claim_markup)
+        await repo.set_airdrop_card_target(
+            drop.id,
+            card_chat_id=sent_card.chat.id,
+            card_message_id=sent_card.message_id,
         )
-        share_url = f"https://t.me/share/url?url={quote(claim_url)}&text={share_text}"
-        markup = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="📢 Share Airdrop Link", url=share_url)],
+
+        # Offer one-tap posting into any group the owner manages so the bot edits it live there
+        owned_groups = await _get_owned_groups(message.bot, session, payer_id) if payer_id else []
+        post_rows: list[list[InlineKeyboardButton]] = []
+        for grp, _ in owned_groups[:4]:
+            short_name = (grp.title or "Group")[:24]
+            post_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"📢 Post to {short_name}",
+                        callback_data=f"adpost:{code}:{grp.group_id}",
+                    )
+                ]
+            )
+        post_rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📢 Post to Channel",
+                    callback_data=f"adchan:{code}",
+                )
+            ]
+        )
+        post_rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📢 Post Anywhere (Inline)",
+                    switch_inline_query=f"drop_{code}",
+                )
             ]
         )
         await message.reply(
-            f"🚀 <b>Gift Airdrop Ready!</b>\\n\\n"
-            f"• <b>Gift:</b> {html.escape(gift_label)}\\n"
-            f"• <b>Slots:</b> <b>{total_slots}</b> unique claims\\n"
-            f"• <b>Link:</b> <code>{html.escape(claim_url)}</code>\\n\\n"
-            f"<i>Share this link in any group or channel. The first {total_slots} people who tap Start receive the gift automatically!</i>",
-            reply_markup=markup,
+            f"✅ <b>Airdrop Created!</b> Tap a button below to post the live <b>Claim</b> card "
+            f"to a channel or group (the bot updates it automatically with winners once all <b>{total_slots}</b> claim).",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=post_rows),
         )
         return
 
@@ -5941,6 +5973,9 @@ async def handle_sendgifts_users_shared(message: Message, session: AsyncSession)
 async def handle_sendgifts_forwarded(message: Message, session: AsyncSession) -> None:
     if not message.from_user or not message.forward_origin:
         return
+    if AIRDROP_POST_WIZARD.get(message.from_user.id):
+        await handle_private_wizard_text(message, session)
+        return
     wiz_sg = SEND_GIFTS_WIZARD.get(message.from_user.id)
     if not wiz_sg or wiz_sg.get("step") != "targets":
         return
@@ -6005,9 +6040,100 @@ async def handle_sendgifts_contact(message: Message, session: AsyncSession) -> N
 
 @router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"))
 async def handle_private_wizard_text(message: Message, session: AsyncSession) -> None:
-    if not message.from_user or not message.text:
+    if not message.from_user:
         return
     user_id = message.from_user.id
+
+    # 0. /airdrop Post to Channel target input (accepts forwarded channel post, @username, or -100... ID)
+    pending_drop_code = AIRDROP_POST_WIZARD.get(user_id)
+    if pending_drop_code:
+        target_ref: int | str | None = None
+        origin = getattr(message, "forward_origin", None)
+        if isinstance(origin, MessageOriginChannel) and origin.chat:
+            target_ref = origin.chat.id
+        elif message.text:
+            cand = message.text.strip()
+            if cand.startswith("https://t.me/") or cand.startswith("http://t.me/") or cand.startswith("t.me/"):
+                slug = cand.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
+                if slug and not slug.startswith("+") and not slug.startswith("joinchat") and "/" not in slug:
+                    target_ref = f"@{slug}"
+            elif cand.startswith("@") and len(cand) > 1:
+                target_ref = cand.split()[0]
+            elif cand.lstrip("-").isdigit():
+                target_ref = int(cand)
+
+        if target_ref is None:
+            await _reply_tracked(
+                message,
+                "Please send the channel's <code>@username</code>, channel ID (like <code>-100...</code>), "
+                "or <b>forward</b> any post from that channel. (Or type /cancel)",
+            )
+            return
+
+        repo = GuardianRepository(session)
+        drop = await repo.get_gift_airdrop_by_code(pending_drop_code)
+        if drop is None or drop.creator_id != user_id:
+            AIRDROP_POST_WIZARD.pop(user_id, None)
+            await message.reply("⚠️ That airdrop could not be found.")
+            return
+
+        try:
+            chat = await message.bot.get_chat(target_ref)
+        except TelegramAPIError as exc:
+            await _reply_tracked(
+                message,
+                f"⚠️ Could not find that channel ({html.escape(str(exc)[:100])}). "
+                "Make sure I'm added as an admin in the channel first!",
+            )
+            return
+
+        try:
+            member = await message.bot.get_chat_member(chat.id, user_id)
+            if member.status not in {"creator", "administrator"}:
+                await _reply_tracked(
+                    message,
+                    "⚠️ You must be an admin or owner of that channel to post there.",
+                )
+                return
+        except TelegramAPIError as exc:
+            await _reply_tracked(
+                message,
+                f"⚠️ Could not verify your admin status ({html.escape(str(exc)[:100])}). "
+                "Add me as an admin in that channel first.",
+            )
+            return
+
+        claims = await repo.list_airdrop_claims(drop.id)
+        text, markup = _build_airdrop_card(drop, claims)
+        try:
+            posted = await message.bot.send_message(
+                chat_id=chat.id,
+                text=text,
+                reply_markup=markup,
+            )
+        except TelegramAPIError as exc:
+            await _reply_tracked(
+                message,
+                f"⚠️ Could not post in <b>{html.escape(chat.title or str(target_ref))}</b> "
+                f"({html.escape(str(exc)[:120])}). Make sure I have <b>Post Messages</b> permission!",
+            )
+            return
+
+        await repo.set_airdrop_card_target(
+            drop.id,
+            card_chat_id=posted.chat.id,
+            card_message_id=posted.message_id,
+        )
+        AIRDROP_POST_WIZARD.pop(user_id, None)
+        ch_name = f"@{html.escape(chat.username)}" if getattr(chat, "username", None) else html.escape(chat.title or "your channel")
+        await message.reply(
+            f"✅ Posted the live <b>Claim</b> card for <b>{html.escape(drop.gift_label)}</b> in <b>{ch_name}</b>!\\n"
+            f"<i>It will automatically update to show all {drop.total_slots} winners once claimed.</i>"
+        )
+        return
+
+    if not message.text:
+        return
     raw = message.text.strip()
 
     # 1. /sendgifts wizard
@@ -6604,73 +6730,359 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-async def claim_airdrop_deep_link(
-    message: Message, session: AsyncSession, code: str
+def _format_claimant(claim: GiftAirdropClaim) -> str:
+    if claim.username:
+        return f"@{html.escape(claim.username)}"
+    name = html.escape((claim.first_name or f"User {claim.user_id}")[:40])
+    return f'<a href="tg://user?id={claim.user_id}">{name}</a>'
+
+
+def _build_airdrop_card(
+    drop: GiftAirdrop, claims: list[GiftAirdropClaim]
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    gift_html = html.escape(drop.gift_label)
+    total = int(drop.total_slots)
+    claimed = max(int(drop.claimed_slots), len(claims))
+    completed = (not drop.is_active) or claimed >= total
+
+    if completed:
+        lines = [
+            f"🎉 All <b>{total}</b> gifts claimed!",
+            f"\\n🎁 <b>Gift:</b> {gift_html}",
+        ]
+        if claims:
+            lines.append("<b>Claimed by:</b>")
+            for idx, c in enumerate(claims, start=1):
+                lines.append(f"{idx}. {_format_claimant(c)}")
+        else:
+            lines.append(f"<i>Claimed: {claimed}/{total}</i>")
+        return "\\n".join(lines), None
+
+    left = max(0, total - claimed)
+    person_word = "person" if total == 1 else "persons"
+    lines = [
+        f"🎁 First <b>{total}</b> {person_word} who claim will get the <b>{gift_html}</b>!",
+        f"\\n<i>Claimed: {claimed}/{total} · {left} left</i>",
+    ]
+    if claims:
+        lines.append("\\n<b>Claimed so far:</b>")
+        for idx, c in enumerate(claims, start=1):
+            lines.append(f"{idx}. {_format_claimant(c)}")
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎁 Claim",
+                    callback_data=f"adclaim:{drop.code}",
+                )
+            ]
+        ]
+    )
+    return "\\n".join(lines), markup
+
+
+async def _sync_airdrop_card(
+    bot: Bot,
+    drop: GiftAirdrop,
+    claims: list[GiftAirdropClaim],
+    *,
+    fallback_chat_id: int | None = None,
+    fallback_message_id: int | None = None,
+    fallback_inline_id: str | None = None,
 ) -> None:
-    if not message.from_user:
-        return
+    text, markup = _build_airdrop_card(drop, claims)
+    edited_targets: set[tuple[int, int]] = set()
+    edited_inline: set[str] = set()
+
+    for inline_id in (drop.inline_message_id, fallback_inline_id):
+        if inline_id and inline_id not in edited_inline:
+            edited_inline.add(inline_id)
+            try:
+                await bot.edit_message_text(
+                    text=text,
+                    inline_message_id=inline_id,
+                    reply_markup=markup,
+                )
+            except TelegramAPIError:
+                pass
+
+    for cid, mid in (
+        (drop.card_chat_id, drop.card_message_id),
+        (fallback_chat_id, fallback_message_id),
+    ):
+        if cid is not None and mid is not None and (cid, mid) not in edited_targets:
+            edited_targets.add((cid, mid))
+            try:
+                await bot.edit_message_text(
+                    text=text,
+                    chat_id=cid,
+                    message_id=mid,
+                    reply_markup=markup,
+                )
+            except TelegramAPIError:
+                pass
+
+
+async def _process_airdrop_claim(
+    bot: Bot,
+    session: AsyncSession,
+    code: str,
+    user_id: int,
+    username: str | None,
+    first_name: str | None,
+    *,
+    fallback_chat_id: int | None = None,
+    fallback_message_id: int | None = None,
+    fallback_inline_id: str | None = None,
+) -> tuple[str, str]:
+    """Shared atomic claim logic for both inline Claim buttons and DM deep links.
+
+    Returns (status, user_facing_message_html).
+    """
     repo = GuardianRepository(session)
     drop = await repo.get_gift_airdrop_by_code(code)
     if drop is None:
-        await message.reply("⚠️ This airdrop link is invalid or does not exist.")
-        return
+        return "not_found", "⚠️ This airdrop is invalid or no longer exists."
 
     if not drop.is_active or drop.claimed_slots >= drop.total_slots:
-        await message.reply(
-            f"🏁 This airdrop for <b>{html.escape(drop.gift_label)}</b> has ended "
-            f"(<b>{drop.claimed_slots}/{drop.total_slots}</b> claimed)."
+        claims = await repo.list_airdrop_claims(drop.id)
+        await _sync_airdrop_card(
+            bot,
+            drop,
+            claims,
+            fallback_chat_id=fallback_chat_id,
+            fallback_message_id=fallback_message_id,
+            fallback_inline_id=fallback_inline_id,
         )
-        return
+        return (
+            "ended",
+            f"🏁 All <b>{drop.total_slots}</b> gifts for <b>{html.escape(drop.gift_label)}</b> have already been claimed!",
+        )
 
     status, claimed, total = await repo.try_claim_airdrop_slot(
-        drop.id, message.from_user.id, message.from_user.username
+        drop.id, user_id, username, first_name=first_name
     )
     if status == "already_claimed":
-        await message.reply(
-            f"✅ You already claimed your <b>{html.escape(drop.gift_label)}</b> from this airdrop "
-            f"(<b>{claimed}/{total}</b> claimed)."
+        return (
+            "already_claimed",
+            f"✅ You already claimed your <b>{html.escape(drop.gift_label)}</b> from this airdrop ({claimed}/{total}).",
         )
-        return
     if status != "ok":
-        await message.reply(
-            f"🏁 All <b>{total}</b> gifts in this airdrop have already been claimed!"
+        return (
+            "ended",
+            f"🏁 All <b>{total}</b> gifts in this airdrop have already been claimed!",
         )
-        return
 
     gift_id = await pick_available_gift_id(
-        message.bot,
+        bot,
         drop.gift_cost,
         drop.gift_id,
         preferred_emoji=preferred_emoji_from_label(drop.gift_label),
     )
     if not gift_id:
-        await repo.rollback_airdrop_claim(drop.id, message.from_user.id)
-        await message.reply(
-            "⚠️ That gift is temporarily unavailable in Telegram's catalog. Please try again shortly."
+        await repo.rollback_airdrop_claim(drop.id, user_id)
+        return (
+            "error",
+            "⚠️ That gift is temporarily unavailable in Telegram's catalog. Please try again shortly.",
         )
-        return
 
     try:
         await send_gift_with_retry(
-            message.bot,
-            user_id=message.from_user.id,
+            bot,
+            user_id=user_id,
             gift_id=gift_id,
             comment=drop.comment or "",
         )
     except TelegramAPIError as exc:
-        await repo.rollback_airdrop_claim(drop.id, message.from_user.id)
-        logger.warning("Airdrop send_gift failed for %s: %s", message.from_user.id, exc)
-        await message.reply(
-            f"⚠️ Could not deliver your gift right now ({html.escape(str(exc))}). Your slot was released—try tapping the link again."
+        await repo.rollback_airdrop_claim(drop.id, user_id)
+        err_l = str(exc).lower()
+        logger.warning("Airdrop send_gift failed for %s: %s", user_id, exc)
+        if "user not found" in err_l or "can't initiate" in err_l or "bot was blocked" in err_l:
+            try:
+                me = await bot.get_me()
+                bot_ref = f"@{me.username}" if me.username else "this bot"
+            except TelegramAPIError:
+                bot_ref = "this bot"
+            return (
+                "start_required",
+                f"⚠️ Open {bot_ref} in DM and tap Start first so Telegram can deliver your gift! Your slot was released.",
+            )
+        return (
+            "error",
+            f"⚠️ Could not deliver your gift right now ({html.escape(str(exc)[:100])}). Your slot was released.",
         )
+
+    # Refresh drop + ordered claims and update the posted card (shows winners once all N claim)
+    drop = await repo.get_gift_airdrop_by_code(code) or drop
+    claims = await repo.list_airdrop_claims(drop.id)
+    await _sync_airdrop_card(
+        bot,
+        drop,
+        claims,
+        fallback_chat_id=fallback_chat_id,
+        fallback_message_id=fallback_message_id,
+        fallback_inline_id=fallback_inline_id,
+    )
+    left = max(0, total - claimed)
+    return (
+        "ok",
+        f"🎉 You claimed {drop.gift_label}! Check your Telegram profile gifts. ({left}/{total} left)",
+    )
+
+
+@router.callback_query(F.data.startswith("adclaim:"))
+async def cb_airdrop_claim(callback: CallbackQuery, session: AsyncSession) -> None:
+    code = (callback.data or "").split(":", 1)[1].strip()
+    user = callback.from_user
+    status, msg = await _process_airdrop_claim(
+        callback.bot,
+        session,
+        code,
+        user.id,
+        user.username,
+        user.first_name,
+        fallback_chat_id=callback.message.chat.id if callback.message else None,
+        fallback_message_id=callback.message.message_id if callback.message else None,
+        fallback_inline_id=callback.inline_message_id,
+    )
+    plain = re.sub(r"<[^>]+>", "", html.unescape(msg))
+    await callback.answer(plain[:195], show_alert=True)
+
+
+@router.callback_query(F.data.startswith("adpost:"))
+async def cb_airdrop_post_to_group(callback: CallbackQuery, session: AsyncSession) -> None:
+    parts = (callback.data or "").split(":", 2)
+    if len(parts) < 3:
+        await callback.answer("Invalid group selection.", show_alert=True)
+        return
+    code = parts[1].strip()
+    try:
+        group_id = int(parts[2])
+    except ValueError:
+        await callback.answer("Invalid group ID.", show_alert=True)
         return
 
-    left = max(0, total - claimed)
-    await message.reply(
-        f"🎉 <b>You claimed {html.escape(drop.gift_label)}!</b>\\n"
-        f"Check your Telegram profile gifts.\\n"
-        f"<i>Remaining slots: {left}/{total}</i>"
+    repo = GuardianRepository(session)
+    drop = await repo.get_gift_airdrop_by_code(code)
+    if drop is None:
+        await callback.answer("Airdrop not found.", show_alert=True)
+        return
+    if callback.from_user.id != drop.creator_id:
+        await callback.answer("Only the creator can post this airdrop.", show_alert=True)
+        return
+
+    claims = await repo.list_airdrop_claims(drop.id)
+    text, markup = _build_airdrop_card(drop, claims)
+    try:
+        posted = await callback.bot.send_message(
+            chat_id=group_id,
+            text=text,
+            reply_markup=markup,
+        )
+    except TelegramAPIError as exc:
+        await callback.answer(f"Could not post to group: {str(exc)[:120]}", show_alert=True)
+        return
+
+    await repo.set_airdrop_card_target(
+        drop.id,
+        card_chat_id=posted.chat.id,
+        card_message_id=posted.message_id,
     )
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                f"✅ Posted the live <b>Claim</b> card for <b>{html.escape(drop.gift_label)}</b> "
+                f"in <b>{html.escape(posted.chat.title or 'the group')}</b>!\\n"
+                f"<i>It will automatically update to show the winners once all {drop.total_slots} claim.</i>"
+            )
+        except TelegramAPIError:
+            pass
+    await callback.answer("Airdrop posted!")
+
+
+@router.callback_query(F.data.startswith("adchan:"))
+async def cb_airdrop_post_to_channel(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer("Open bot DM to post to a channel.", show_alert=True)
+        return
+    code = (callback.data or "").split(":", 1)[1].strip()
+    repo = GuardianRepository(session)
+    drop = await repo.get_gift_airdrop_by_code(code)
+    if drop is None:
+        await callback.answer("Airdrop not found.", show_alert=True)
+        return
+    if callback.from_user.id != drop.creator_id:
+        await callback.answer("Only the creator can post this airdrop.", show_alert=True)
+        return
+
+    _clear_other_wizards(callback.from_user.id, keep="airdrop_post")
+    AIRDROP_POST_WIZARD[callback.from_user.id] = code
+    sent = await callback.message.answer(
+        f"📢 <b>Post Airdrop to Channel</b>\\n\\n"
+        f"Send your channel's <code>@username</code> (or ID like <code>-100...</code>), "
+        f"or <b>forward</b> any post from your channel here.\\n\\n"
+        f"<i>Make sure I'm added as an admin in the channel with Post Messages permission.</i>\\n"
+        f"<i>Type /cancel to stop.</i>"
+    )
+    _track_msg(callback.from_user.id, sent.message_id)
+    await callback.answer()
+
+
+@router.inline_query(F.query.startswith("drop_"))
+async def inline_airdrop_query(inline_query: InlineQuery, session: AsyncSession) -> None:
+    code = (inline_query.query or "")[5:].strip()
+    repo = GuardianRepository(session)
+    drop = await repo.get_gift_airdrop_by_code(code)
+    if drop is None or drop.creator_id != inline_query.from_user.id:
+        await inline_query.answer([], cache_time=1, is_personal=True)
+        return
+    claims = await repo.list_airdrop_claims(drop.id)
+    card_text, markup = _build_airdrop_card(drop, claims)
+    result = InlineQueryResultArticle(
+        id=f"drop_{drop.code}",
+        title=f"🎁 Post Airdrop: {drop.total_slots}× {drop.gift_label}",
+        description="First people who tap Claim receive the gift automatically!",
+        input_message_content=InputTextMessageContent(
+            message_text=card_text,
+            parse_mode="HTML",
+        ),
+        reply_markup=markup,
+    )
+    await inline_query.answer([result], cache_time=1, is_personal=True)
+
+
+@router.chosen_inline_result(F.result_id.startswith("drop_"))
+async def on_airdrop_inline_chosen(chosen: ChosenInlineResult, session: AsyncSession) -> None:
+    if not chosen.inline_message_id:
+        return
+    code = (chosen.result_id or "")[5:].strip()
+    repo = GuardianRepository(session)
+    drop = await repo.get_gift_airdrop_by_code(code)
+    if drop is None or drop.creator_id != chosen.from_user.id:
+        return
+    await repo.set_airdrop_card_target(
+        drop.id, inline_message_id=chosen.inline_message_id
+    )
+
+
+async def claim_airdrop_deep_link(
+    message: Message, session: AsyncSession, code: str
+) -> None:
+    if not message.from_user:
+        return
+    status, reply_html = await _process_airdrop_claim(
+        message.bot,
+        session,
+        code,
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.first_name,
+    )
+    if status == "ok":
+        await message.reply(f"<b>{html.escape(reply_html)}</b>")
+    else:
+        await message.reply(reply_html)
 
 
 async def launch_start_action(

@@ -361,6 +361,33 @@ async def main() -> None:
                         f'ALTER TABLE group_settings ADD COLUMN "{col_name}" {col_ddl}'
                     )
 
+            existing_ad_cols = {
+                str(c[1])
+                for c in sync_conn.exec_driver_sql(
+                    'PRAGMA table_info("gift_airdrops")'
+                ).fetchall()
+            }
+            for col_name, col_ddl in {
+                "card_chat_id": "BIGINT",
+                "card_message_id": "BIGINT",
+                "inline_message_id": "VARCHAR(128)",
+            }.items():
+                if existing_ad_cols and col_name not in existing_ad_cols:
+                    sync_conn.exec_driver_sql(
+                        f'ALTER TABLE gift_airdrops ADD COLUMN "{col_name}" {col_ddl}'
+                    )
+
+            existing_adc_cols = {
+                str(c[1])
+                for c in sync_conn.exec_driver_sql(
+                    'PRAGMA table_info("gift_airdrop_claims")'
+                ).fetchall()
+            }
+            if existing_adc_cols and "first_name" not in existing_adc_cols:
+                sync_conn.exec_driver_sql(
+                    'ALTER TABLE gift_airdrop_claims ADD COLUMN "first_name" VARCHAR(64)'
+                )
+
             # Reset old aggressive all-ON defaults on unconfigured groups that have zero admin logs
             sync_conn.exec_driver_sql(
                 """

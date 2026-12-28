@@ -348,6 +348,9 @@ class GiftAirdrop(Base):
     total_stars: Mapped[int] = mapped_column(Integer, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     charge_id: Mapped[str | None] = mapped_column(String(128))
+    card_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    card_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    inline_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -366,6 +369,7 @@ class GiftAirdropClaim(Base):
     )
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     username: Mapped[str | None] = mapped_column(String(64))
+    first_name: Mapped[str | None] = mapped_column(String(64))
     claimed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -1069,8 +1073,38 @@ class GuardianRepository:
         )
         return list((await self.session.execute(stmt)).scalars().all())
 
+    async def set_airdrop_card_target(
+        self,
+        airdrop_id: int,
+        *,
+        card_chat_id: int | None = None,
+        card_message_id: int | None = None,
+        inline_message_id: str | None = None,
+    ) -> None:
+        drop = await self.session.get(GiftAirdrop, airdrop_id)
+        if drop is None:
+            return
+        if card_chat_id is not None and card_message_id is not None:
+            drop.card_chat_id = card_chat_id
+            drop.card_message_id = card_message_id
+        if inline_message_id is not None:
+            drop.inline_message_id = inline_message_id[:128]
+        await self.session.flush()
+
+    async def list_airdrop_claims(self, airdrop_id: int) -> list[GiftAirdropClaim]:
+        stmt = (
+            select(GiftAirdropClaim)
+            .where(GiftAirdropClaim.airdrop_id == airdrop_id)
+            .order_by(GiftAirdropClaim.claimed_at.asc(), GiftAirdropClaim.id.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
     async def try_claim_airdrop_slot(
-        self, airdrop_id: int, user_id: int, username: str | None = None
+        self,
+        airdrop_id: int,
+        user_id: int,
+        username: str | None = None,
+        first_name: str | None = None,
     ) -> tuple[str, int, int]:
         """Atomically reserves one airdrop slot. Returns (status, claimed_slots, total_slots)."""
         drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
@@ -1111,6 +1145,7 @@ class GuardianRepository:
                         airdrop_id=airdrop_id,
                         user_id=user_id,
                         username=username[:64] if username else None,
+                        first_name=first_name[:64] if first_name else None,
                     )
                 )
                 await self.session.flush()
