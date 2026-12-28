@@ -67,6 +67,8 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="promote", description="Promote member to admin (optional title)"),
     BotCommand(command="demote", description="Demote admin back to regular member"),
     BotCommand(command="purge", description="Delete messages from replied message"),
+    BotCommand(command="pin", description="Pin replied message (/pin or /pin loud)"),
+    BotCommand(command="unpin", description="Unpin replied, latest, or all messages"),
     BotCommand(command="antilink", description="Toggle URL and invite blocking"),
     BotCommand(command="antiflood", description="Toggle flood protection"),
     BotCommand(command="setflood", description="Set flood mute limit (e.g. /setflood 10)"),
@@ -86,11 +88,11 @@ PRIVATE_COMMANDS = [
     BotCommand(command="pickgc", description="Select connected group/channel"),
     BotCommand(command="giveaway", description="Giveaway hub: live race, daily & airdrop"),
     BotCommand(command="daily", description="Daily top-chatter giveaway & balance"),
-    BotCommand(command="airdrop", description="Create promo Star gift drop link"),
+    BotCommand(command="airdrop", description="Timed raffle gift airdrop (2-15m)"),
     BotCommand(command="endgiveaway", description="Stop active live event"),
     BotCommand(command="sendgifts", description="Send Telegram Star gifts (up to 100⭐)"),
     BotCommand(command="cancel", description="Cancel active setup and payment button"),
-    BotCommand(command="dashboard", description="Owner: Groups, People, Logs & Payments"),
+    BotCommand(command="dashboard", description="Owner: Groups, Live, People, Logs & Payments"),
     BotCommand(command="id", description="Get your Telegram user ID"),
 ]
 
@@ -134,26 +136,37 @@ async def run_sweeper(
 
 
 async def run_giveaway_ticker(bot: Bot, stop_event: asyncio.Event) -> None:
-    """Resolves active King-of-the-Hill giveaway winners every second."""
+    """Resolves active live giveaways and due timed airdrop raffles every second."""
     while not stop_event.is_set():
         try:
             await giveaway_service.process_finished(bot)
         except Exception:
             logger.exception("Giveaway ticker error")
+        try:
+            await giveaway.process_due_airdrop_raffles(bot)
+        except Exception:
+            logger.exception("Airdrop raffle ticker error")
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=1.0)
 
 
 async def start_health_server(
-    redis: Redis, host: str, port: int
+    redis: Redis | None, host: str, port: int
 ) -> web.AppRunner:
     async def healthz(_: web.Request) -> web.Response:
+        if redis is None:
+            return web.json_response(
+                {"status": "ok", "service": "tg_guardian", "redis": "disabled"}
+            )
         try:
             await redis.ping()
-            return web.json_response({"status": "ok", "service": "tg_guardian"})
+            return web.json_response(
+                {"status": "ok", "service": "tg_guardian", "redis": "ok"}
+            )
         except Exception:
             return web.json_response(
-                {"status": "degraded", "service": "tg_guardian"}, status=503
+                {"status": "degraded", "service": "tg_guardian", "redis": "error"},
+                status=503,
             )
 
     app = web.Application()
@@ -260,6 +273,17 @@ async def main() -> None:
                         f'ALTER TABLE group_settings ADD COLUMN "{col_name}" {col_ddl}'
                     )
 
+            existing_user_cols = {
+                str(c[1])
+                for c in sync_conn.exec_driver_sql(
+                    'PRAGMA table_info("users")'
+                ).fetchall()
+            }
+            if existing_user_cols and "airdrop_alerts_muted" not in existing_user_cols:
+                sync_conn.exec_driver_sql(
+                    'ALTER TABLE users ADD COLUMN "airdrop_alerts_muted" BOOLEAN NOT NULL DEFAULT 0'
+                )
+
             existing_ad_cols = {
                 str(c[1])
                 for c in sync_conn.exec_driver_sql(
@@ -270,6 +294,12 @@ async def main() -> None:
                 "card_chat_id": "BIGINT",
                 "card_message_id": "BIGINT",
                 "inline_message_id": "VARCHAR(128)",
+                "duration_sec": "INTEGER NOT NULL DEFAULT 300",
+                "ends_at": "DATETIME",
+                "required_chat_id": "BIGINT",
+                "required_chat_title": "VARCHAR(255)",
+                "required_chat_url": "VARCHAR(255)",
+                "broadcast_sent": "BOOLEAN NOT NULL DEFAULT 0",
             }.items():
                 if existing_ad_cols and col_name not in existing_ad_cols:
                     sync_conn.exec_driver_sql(
@@ -282,10 +312,14 @@ async def main() -> None:
                     'PRAGMA table_info("gift_airdrop_claims")'
                 ).fetchall()
             }
-            if existing_adc_cols and "first_name" not in existing_adc_cols:
-                sync_conn.exec_driver_sql(
-                    'ALTER TABLE gift_airdrop_claims ADD COLUMN "first_name" VARCHAR(64)'
-                )
+            for col_name, col_ddl in {
+                "first_name": "VARCHAR(64)",
+                "is_winner": "BOOLEAN NOT NULL DEFAULT 0",
+            }.items():
+                if existing_adc_cols and col_name not in existing_adc_cols:
+                    sync_conn.exec_driver_sql(
+                        f'ALTER TABLE gift_airdrop_claims ADD COLUMN "{col_name}" {col_ddl}'
+                    )
 
             # Reset old aggressive all-ON defaults on unconfigured groups that have zero admin logs
             sync_conn.exec_driver_sql(
@@ -318,6 +352,41 @@ async def main() -> None:
         async with engine.begin() as conn:
             await conn.run_sync(_ensure_sqlite_schema)
         logger.info("SQLite schema ready (Bot-Hosting single-container mode)")
+    else:
+        def _ensure_postgres_schema(sync_conn) -> None:
+            Base.metadata.create_all(sync_conn)
+            pg_migrations = [
+                'ALTER TABLE users ADD COLUMN IF NOT EXISTS "airdrop_alerts_muted" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "chat_locked" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "locked_types" VARCHAR(255) NOT NULL DEFAULT \'\'',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "english_only_enabled" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "summary_cooldown_sec" INTEGER NOT NULL DEFAULT 60',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "star_balance" INTEGER NOT NULL DEFAULT 0',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_giveaway_enabled" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_top_n" INTEGER NOT NULL DEFAULT 5',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_gift_label" VARCHAR(64) NOT NULL DEFAULT \'Teddy Bear (15⭐)\'',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_gift_id" VARCHAR(64)',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_gift_cost" INTEGER NOT NULL DEFAULT 15',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_gift_comment" VARCHAR(256) NOT NULL DEFAULT \'\'',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_last_payout_day" VARCHAR(16)',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "card_chat_id" BIGINT',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "card_message_id" BIGINT',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "inline_message_id" VARCHAR(128)',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "duration_sec" INTEGER NOT NULL DEFAULT 300',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "ends_at" TIMESTAMPTZ',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_id" BIGINT',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_title" VARCHAR(255)',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_url" VARCHAR(255)',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "broadcast_sent" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "first_name" VARCHAR(64)',
+                'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "is_winner" BOOLEAN NOT NULL DEFAULT FALSE',
+            ]
+            for stmt in pg_migrations:
+                sync_conn.exec_driver_sql(stmt)
+
+        async with engine.begin() as conn:
+            await conn.run_sync(_ensure_postgres_schema)
+        logger.info("PostgreSQL schema ready")
 
     redis: Redis | None = None
     if cfg.redis_url.strip():
@@ -356,13 +425,12 @@ async def main() -> None:
         with suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
 
-    health_runner = None
-    if redis is not None:
-        health_runner = await start_health_server(redis, cfg.health_host, cfg.health_port)
+    health_runner = await start_health_server(redis, cfg.health_host, cfg.health_port)
     sweeper_task = asyncio.create_task(
         run_sweeper(bot, redis, cfg.scheduler_interval_sec, stop_event)
     )
     giveaway_task = asyncio.create_task(run_giveaway_ticker(bot, stop_event))
+    giveaway.schedule_stale_broadcast_cleanup(bot)
     await configure_bot_commands(bot)
 
     logger.info("Elite Moderation (@elitemoderationbot) starting long polling...")
@@ -386,6 +454,7 @@ async def main() -> None:
             await sweeper_task
         with suppress(asyncio.CancelledError):
             await giveaway_task
+        await giveaway.cancel_background_tasks()
         await cancel_pending_auto_deletes()
         if health_runner is not None:
             await health_runner.cleanup()

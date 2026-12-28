@@ -13,6 +13,7 @@ from database.models import (
     CaptchaSession,
     DailyChatCount,
     GiftAirdrop,
+    GiftAirdropBroadcast,
     GiftAirdropClaim,
     Group,
     GroupSettings,
@@ -577,8 +578,14 @@ class GuardianRepository:
         subtotal_stars: int,
         fee_stars: int,
         total_stars: int,
+        duration_sec: int = 300,
+        ends_at: datetime | None = None,
+        required_chat_id: int | None = None,
+        required_chat_title: str | None = None,
+        required_chat_url: str | None = None,
         charge_id: str | None = None,
     ) -> GiftAirdrop:
+        now = datetime.now(timezone.utc)
         drop = GiftAirdrop(
             code=code[:32],
             creator_id=creator_id,
@@ -593,7 +600,14 @@ class GuardianRepository:
             fee_stars=max(0, int(fee_stars)),
             total_stars=max(0, int(total_stars)),
             is_active=True,
+            duration_sec=max(60, int(duration_sec)),
+            ends_at=ends_at,
+            required_chat_id=required_chat_id,
+            required_chat_title=required_chat_title[:255] if required_chat_title else None,
+            required_chat_url=required_chat_url[:255] if required_chat_url else None,
+            broadcast_sent=False,
             charge_id=charge_id[:128] if charge_id else None,
+            created_at=now,
         )
         self.session.add(drop)
         await self.session.flush()
@@ -613,6 +627,176 @@ class GuardianRepository:
             .limit(max(1, min(limit, 30)))
         )
         return list((await self.session.execute(stmt)).scalars().all())
+
+    async def list_active_airdrops(self) -> list[GiftAirdrop]:
+        stmt = (
+            select(GiftAirdrop)
+            .where(GiftAirdrop.is_active.is_(True))
+            .order_by(GiftAirdrop.ends_at.asc(), GiftAirdrop.id.desc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def list_due_airdrops(self, now: datetime) -> list[GiftAirdrop]:
+        stmt = (
+            select(GiftAirdrop)
+            .where(
+                GiftAirdrop.is_active.is_(True),
+                GiftAirdrop.ends_at.is_not(None),
+                GiftAirdrop.ends_at <= now,
+            )
+            .order_by(GiftAirdrop.ends_at.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def close_airdrop_for_draw(self, airdrop_id: int) -> bool:
+        """Atomically marks an active airdrop closed so a raffle draw runs strictly once."""
+        res = await self.session.execute(
+            update(GiftAirdrop)
+            .where(
+                GiftAirdrop.id == airdrop_id,
+                GiftAirdrop.is_active.is_(True),
+            )
+            .values(is_active=False)
+        )
+        await self.session.flush()
+        return (res.rowcount or 0) > 0
+
+    async def set_airdrop_required_chat(
+        self,
+        airdrop_id: int,
+        *,
+        required_chat_id: int | None,
+        required_chat_title: str | None = None,
+        required_chat_url: str | None = None,
+    ) -> None:
+        drop = await self.session.get(GiftAirdrop, airdrop_id)
+        if drop is None:
+            return
+        drop.required_chat_id = required_chat_id
+        drop.required_chat_title = required_chat_title[:255] if required_chat_title else None
+        drop.required_chat_url = required_chat_url[:255] if required_chat_url else None
+        await self.session.flush()
+
+    async def mark_airdrop_broadcast_sent(self, airdrop_id: int) -> bool:
+        res = await self.session.execute(
+            update(GiftAirdrop)
+            .where(
+                GiftAirdrop.id == airdrop_id,
+                GiftAirdrop.broadcast_sent.is_(False),
+            )
+            .values(broadcast_sent=True)
+        )
+        await self.session.flush()
+        return (res.rowcount or 0) > 0
+
+    async def add_airdrop_broadcast_messages(
+        self, airdrop_id: int, targets: list[tuple[int, int]]
+    ) -> None:
+        if not targets:
+            return
+        self.session.add_all(
+            [
+                GiftAirdropBroadcast(
+                    airdrop_id=airdrop_id,
+                    chat_id=int(cid),
+                    message_id=int(mid),
+                )
+                for cid, mid in targets
+            ]
+        )
+        await self.session.flush()
+
+    async def list_airdrop_broadcast_messages(
+        self, airdrop_id: int
+    ) -> list[tuple[int, int]]:
+        stmt = select(
+            GiftAirdropBroadcast.chat_id, GiftAirdropBroadcast.message_id
+        ).where(GiftAirdropBroadcast.airdrop_id == airdrop_id)
+        rows = (await self.session.execute(stmt)).all()
+        return [(int(cid), int(mid)) for cid, mid in rows]
+
+    async def list_stale_ended_airdrop_broadcasts(
+        self, ended_before: datetime
+    ) -> dict[int, list[tuple[int, int]]]:
+        """Returns {airdrop_id: [(chat_id, message_id), ...]} for ended airdrops whose cleanup was interrupted."""
+        stmt = (
+            select(
+                GiftAirdropBroadcast.airdrop_id,
+                GiftAirdropBroadcast.chat_id,
+                GiftAirdropBroadcast.message_id,
+            )
+            .join(GiftAirdrop, GiftAirdrop.id == GiftAirdropBroadcast.airdrop_id)
+            .where(
+                GiftAirdrop.is_active.is_(False),
+                GiftAirdrop.ends_at.is_not(None),
+                GiftAirdrop.ends_at <= ended_before,
+            )
+        )
+        grouped: dict[int, list[tuple[int, int]]] = {}
+        for aid, cid, mid in (await self.session.execute(stmt)).all():
+            grouped.setdefault(int(aid), []).append((int(cid), int(mid)))
+        return grouped
+
+    async def clear_airdrop_broadcast_messages(self, airdrop_id: int) -> None:
+        await self.session.execute(
+            delete(GiftAirdropBroadcast).where(
+                GiftAirdropBroadcast.airdrop_id == airdrop_id
+            )
+        )
+        await self.session.flush()
+
+    async def mark_airdrop_winners(
+        self, airdrop_id: int, winner_user_ids: list[int]
+    ) -> None:
+        if not winner_user_ids:
+            return
+        await self.session.execute(
+            update(GiftAirdropClaim)
+            .where(
+                GiftAirdropClaim.airdrop_id == airdrop_id,
+                GiftAirdropClaim.user_id.in_(winner_user_ids),
+            )
+            .values(is_winner=True)
+        )
+        await self.session.flush()
+
+    async def count_recent_airdrop_broadcasts(self, since: datetime) -> int:
+        stmt = select(func.count(GiftAirdrop.id)).where(
+            GiftAirdrop.broadcast_sent.is_(True),
+            GiftAirdrop.created_at >= since,
+        )
+        return int((await self.session.execute(stmt)).scalar_one() or 0)
+
+    async def set_user_airdrop_alerts_muted(self, user_id: int, muted: bool) -> None:
+        await self.session.execute(
+            update(User)
+            .where(User.user_id == user_id)
+            .values(airdrop_alerts_muted=bool(muted))
+        )
+        await self.session.flush()
+
+    async def list_broadcast_user_ids(
+        self,
+        exclude_user_id: int | None = None,
+        limit: int = 5000,
+        respect_mute: bool = True,
+    ) -> list[int]:
+        stmt = select(User.user_id).where(User.is_bot.is_(False))
+        if respect_mute:
+            stmt = stmt.where(User.airdrop_alerts_muted.is_(False))
+        if exclude_user_id is not None:
+            stmt = stmt.where(User.user_id != exclude_user_id)
+        stmt = stmt.order_by(User.last_seen_at.desc()).limit(max(1, min(limit, 10000)))
+        return [int(uid) for uid in (await self.session.execute(stmt)).scalars().all()]
+
+    async def list_active_daily_giveaways(self) -> list[tuple[Group, GroupSettings]]:
+        stmt = (
+            select(Group, GroupSettings)
+            .join(GroupSettings, Group.group_id == GroupSettings.group_id)
+            .where(GroupSettings.daily_giveaway_enabled.is_(True))
+            .order_by(Group.title.asc())
+        )
+        return list((await self.session.execute(stmt)).all())
 
     async def set_airdrop_card_target(
         self,
@@ -648,6 +832,48 @@ class GuardianRepository:
             GiftAirdropClaim.user_id == user_id,
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def enter_airdrop_raffle(
+        self,
+        airdrop_id: int,
+        user_id: int,
+        username: str | None = None,
+        first_name: str | None = None,
+    ) -> tuple[str, int]:
+        """Records 1 raffle entry per user atomically. Returns (status, total_entries)."""
+        drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
+        if drop is None:
+            return "not_found", 0
+        if not drop.is_active:
+            return "ended", int(drop.claimed_slots)
+        existing = await self.get_airdrop_claim(airdrop_id, user_id)
+        if existing is not None:
+            return "already_entered", int(drop.claimed_slots)
+
+        try:
+            async with self.session.begin_nested():
+                self.session.add(
+                    GiftAirdropClaim(
+                        airdrop_id=airdrop_id,
+                        user_id=user_id,
+                        username=username[:64] if username else None,
+                        first_name=first_name[:64] if first_name else None,
+                        is_winner=False,
+                    )
+                )
+                await self.session.flush()
+        except IntegrityError:
+            drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
+            return "already_entered", int(drop.claimed_slots) if drop else 0
+
+        await self.session.execute(
+            update(GiftAirdrop)
+            .where(GiftAirdrop.id == airdrop_id)
+            .values(claimed_slots=GiftAirdrop.claimed_slots + 1)
+        )
+        await self.session.flush()
+        drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
+        return "ok", int(drop.claimed_slots) if drop else 0
 
     async def try_claim_airdrop_slot(
         self,

@@ -1145,6 +1145,87 @@ async def cmd_purge(message: Message, is_admin: bool) -> None:
         pass
 
 
+@router.message(Command("pin"))
+async def cmd_pin(message: Message, is_admin: bool) -> None:
+    if message.chat.type == "private":
+        await message.reply("Use /pin inside a Telegram group.")
+        return
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    if not message.reply_to_message:
+        await _reply_admin_auto_delete(
+            message,
+            "Reply to the message you want to pin.\n"
+            "Usage: <code>/pin</code> (silent) or <code>/pin loud</code> (notify everyone).",
+        )
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+    notify = arg in {"loud", "notify", "ping"}
+    try:
+        await message.bot.pin_chat_message(
+            chat_id=message.chat.id,
+            message_id=message.reply_to_message.message_id,
+            disable_notification=not notify,
+        )
+    except TelegramAPIError as exc:
+        await _reply_admin_auto_delete(
+            message,
+            f"⚠️ Could not pin message: {html.escape(str(exc)[:120])}\n"
+            "Verify @elitemoderationbot has the <b>Pin Messages</b> permission.",
+        )
+        return
+    suffix = " (notified everyone)" if notify else " (silently)"
+    await _reply_admin_auto_delete(message, f"📌 Pinned that message{suffix}.")
+
+
+@router.message(Command("unpin"))
+async def cmd_unpin(message: Message, is_admin: bool) -> None:
+    if message.chat.type == "private":
+        await message.reply("Use /unpin inside a Telegram group.")
+        return
+    if not is_admin:
+        await message.reply("Administrator permissions required.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+
+    if arg == "all":
+        try:
+            await message.bot.unpin_all_chat_messages(chat_id=message.chat.id)
+        except TelegramAPIError as exc:
+            await _reply_admin_auto_delete(
+                message,
+                f"⚠️ Could not unpin all messages: {html.escape(str(exc)[:120])}\n"
+                "Verify @elitemoderationbot has the <b>Pin Messages</b> permission.",
+            )
+            return
+        await _reply_admin_auto_delete(message, "📌 Unpinned all messages.")
+        return
+
+    target_msg_id = (
+        message.reply_to_message.message_id if message.reply_to_message else None
+    )
+    try:
+        if target_msg_id is not None:
+            await message.bot.unpin_chat_message(
+                chat_id=message.chat.id,
+                message_id=target_msg_id,
+            )
+        else:
+            await message.bot.unpin_chat_message(chat_id=message.chat.id)
+    except TelegramAPIError as exc:
+        await _reply_admin_auto_delete(
+            message,
+            f"⚠️ Could not unpin message: {html.escape(str(exc)[:120])}\n"
+            "Verify @elitemoderationbot has the <b>Pin Messages</b> permission.",
+        )
+        return
+    label = "that message" if target_msg_id is not None else "the latest pinned message"
+    await _reply_admin_auto_delete(message, f"📌 Unpinned {label}.")
+
+
 async def _challenge_new_member(
     bot: Bot,
     chat_id: int,

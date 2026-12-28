@@ -74,7 +74,6 @@ CMD ["python", "bot.py"]
         condition: service_healthy
       redis:
         condition: service_healthy
-    read_only: true
     tmpfs:
       - /tmp
 

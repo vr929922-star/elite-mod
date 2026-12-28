@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import time
 from datetime import datetime, timezone
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -29,6 +30,22 @@ def _fmt_ts(dt: datetime | None) -> str:
     return dt.astimezone(timezone.utc).strftime("%m-%d %H:%M UTC")
 
 
+def _fmt_remaining(ends_at: datetime | None) -> str:
+    if ends_at is None:
+        return "—"
+    target = ends_at if ends_at.tzinfo is not None else ends_at.replace(tzinfo=timezone.utc)
+    rem = int((target.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds())
+    if rem <= 0:
+        return "Drawing..."
+    mins, secs = divmod(rem, 60)
+    if mins >= 60:
+        hrs, mins = divmod(mins, 60)
+        return f"{hrs}h {mins}m"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
 def _dashboard_nav_keyboard(active_tab: str = "groups", groups_rows=None) -> InlineKeyboardMarkup:
     def _lbl(key: str, text: str) -> str:
         return f"• {text} •" if active_tab == key else text
@@ -36,10 +53,13 @@ def _dashboard_nav_keyboard(active_tab: str = "groups", groups_rows=None) -> Inl
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(text=_lbl("groups", "🛡 Groups"), callback_data="owner:tab:groups"),
-            InlineKeyboardButton(text=_lbl("people", "👤 People"), callback_data="owner:tab:people"),
+            InlineKeyboardButton(text=_lbl("giveaways", "🎁 Live"), callback_data="owner:tab:giveaways"),
         ],
         [
+            InlineKeyboardButton(text=_lbl("people", "👤 People"), callback_data="owner:tab:people"),
             InlineKeyboardButton(text=_lbl("logs", "📋 Logs"), callback_data="owner:tab:logs"),
+        ],
+        [
             InlineKeyboardButton(text=_lbl("payments", "💰 Payments"), callback_data="owner:tab:payments"),
         ],
     ]
@@ -168,7 +188,67 @@ async def _render_payments_tab(repo: GuardianRepository) -> tuple[str, InlineKey
     return "\n".join(lines), _dashboard_nav_keyboard("payments")
 
 
+async def _render_giveaways_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
+    active_airdrops = await repo.list_active_airdrops()
+    active_daily = await repo.list_active_daily_giveaways()
+    active_events = [ev for ev in giveaway_service._events.values() if ev.active]
+
+    total_active = len(active_airdrops) + len(active_events) + len(active_daily)
+    lines = [
+        "🎁 <b>Owner Dashboard — Live Giveaways</b>",
+        f"Active Now: <b>{total_active}</b> "
+        f"(<b>{len(active_airdrops)}</b> Raffles · <b>{len(active_events)}</b> Live Events · <b>{len(active_daily)}</b> Daily)",
+    ]
+
+    lines.append("\n<b>🎟 Active Timed Raffle Airdrops:</b>")
+    if not active_airdrops:
+        lines.append("<i>None active right now.</i>")
+    else:
+        for idx, d in enumerate(active_airdrops, start=1):
+            req = (
+                html.escape(d.required_chat_title or str(d.required_chat_id))
+                if d.required_chat_id
+                else "Open"
+            )
+            lines.append(
+                f"{idx}. <code>{html.escape(d.code)}</code> — {html.escape(d.gift_label)}\n"
+                f"   • Entries: <b>{d.claimed_slots}</b> · Winners: <b>{d.total_slots}</b> · Left: <b>{_fmt_remaining(d.ends_at)}</b>\n"
+                f"   • Gate: {req}"
+            )
+
+    lines.append("\n<b>🏁 Active Live Group Events:</b>")
+    if not active_events:
+        lines.append("<i>None active right now.</i>")
+    else:
+        now_ts = time.time()
+        for idx, ev in enumerate(active_events, start=1):
+            mode_label = "Staying Still" if ev.mode == "still" else "Chat Race"
+            rem = max(0, int(ev.ends_at - now_ts)) if ev.ends_at else 0
+            mins, secs = divmod(rem, 60)
+            left_txt = f"{mins}m {secs}s" if mins else f"{secs}s"
+            lines.append(
+                f"{idx}. <b>{mode_label}</b> (<code>{ev.group_id}</code>)\n"
+                f"   • Prize: {html.escape(str(ev.prize))} · Left: <b>{left_txt}</b>"
+            )
+
+    lines.append("\n<b>📅 Active Daily Giveaways:</b>")
+    if not active_daily:
+        lines.append("<i>None active right now.</i>")
+    else:
+        for idx, (grp, cfg) in enumerate(active_daily, start=1):
+            gname = html.escape((grp.title or str(grp.group_id))[:28])
+            sched = html.escape((cfg.daily_last_payout_day or "Today").removeprefix("r:"))
+            lines.append(
+                f"{idx}. <b>{gname}</b> (<code>{grp.group_id}</code>)\n"
+                f"   • {html.escape(cfg.daily_gift_label)} × Top {cfg.daily_top_n} · Vault: {cfg.star_balance}⭐ · Day: {sched}"
+            )
+
+    return "\n".join(lines), _dashboard_nav_keyboard("giveaways")
+
+
 async def _render_tab(repo: GuardianRepository, tab: str) -> tuple[str, InlineKeyboardMarkup]:
+    if tab == "giveaways":
+        return await _render_giveaways_tab(repo)
     if tab == "people":
         return await _render_people_tab(repo)
     if tab == "logs":
@@ -220,7 +300,7 @@ async def cb_owner_tab(callback: CallbackQuery, session: AsyncSession) -> None:
         await callback.answer("Access denied. Bot owner only.", show_alert=True)
         return
     tab = (callback.data or "").split(":", 2)[2]
-    if tab not in {"groups", "people", "logs", "payments"}:
+    if tab not in {"groups", "giveaways", "people", "logs", "payments"}:
         tab = "groups"
     repo = GuardianRepository(session)
     text, markup = await _render_tab(repo, tab)

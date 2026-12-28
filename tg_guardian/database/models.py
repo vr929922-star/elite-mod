@@ -35,6 +35,7 @@ class User(Base):
     first_name: Mapped[str] = mapped_column(String(128), nullable=False)
     last_name: Mapped[str | None] = mapped_column(String(128))
     is_bot: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    airdrop_alerts_muted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     first_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -339,6 +340,12 @@ class GiftAirdrop(Base):
     fee_stars: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_stars: Mapped[int] = mapped_column(Integer, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    duration_sec: Mapped[int] = mapped_column(Integer, default=300, nullable=False)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    required_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    required_chat_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    required_chat_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    broadcast_sent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     charge_id: Mapped[str | None] = mapped_column(String(128))
     card_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     card_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -362,7 +369,26 @@ class GiftAirdropClaim(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     username: Mapped[str | None] = mapped_column(String(64))
     first_name: Mapped[str | None] = mapped_column(String(64))
+    is_winner: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     claimed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class GiftAirdropBroadcast(Base):
+    __tablename__ = "gift_airdrop_broadcasts"
+    __table_args__ = (
+        Index("ix_airdrop_broadcasts_airdrop", "airdrop_id"),
+    )
+
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
+    airdrop_id: Mapped[int] = mapped_column(
+        PKInt, ForeignKey("gift_airdrops.id", ondelete="CASCADE"), nullable=False
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
 

@@ -123,10 +123,10 @@ def _dm_help_text() -> str:
         "/pickgc — Select connected group/channel\n"
         "/giveaway — Live Staying Still or Chat Race event\n"
         "/daily — Daily top-chatter giveaway &amp; balance\n"
-        "/airdrop — Promo gift drop link (first N claims)\n"
+        "/airdrop — Timed raffle airdrop (2–15 min) with Join gate\n"
         "/endgiveaway — Stop active live event\n\n"
         "<b>Bot Owner</b>\n"
-        "/dashboard — Groups, People, Logs &amp; Payments\n\n"
+        "/dashboard — Groups, Live Giveaways, People, Logs &amp; Payments\n\n"
         "<b>General</b>\n"
         "/start /help /cancel /id"
     )
@@ -170,6 +170,15 @@ async def cmd_start(
     message: Message, session: AsyncSession, is_admin: bool = False
 ) -> None:
     if message.chat.type == "private":
+        if message.from_user and not message.from_user.is_bot:
+            u = message.from_user
+            await GuardianRepository(session).upsert_user(
+                user_id=u.id,
+                first_name=u.first_name or f"User {u.id}",
+                username=u.username,
+                last_name=u.last_name,
+                is_bot=False,
+            )
         parts = (message.text or "").split(maxsplit=1)
         raw_payload = parts[1].strip() if len(parts) > 1 else ""
         payload = raw_payload.lower()
@@ -211,6 +220,15 @@ async def cb_start_menu(callback: CallbackQuery, session: AsyncSession) -> None:
     if not callback.message or callback.message.chat.type != "private":
         await callback.answer("Open bot DM to use this menu.", show_alert=True)
         return
+    if callback.from_user and not callback.from_user.is_bot:
+        u = callback.from_user
+        await GuardianRepository(session).upsert_user(
+            user_id=u.id,
+            first_name=u.first_name or f"User {u.id}",
+            username=u.username,
+            last_name=u.last_name,
+            is_bot=False,
+        )
     action = (callback.data or "").split(":", 1)[1]
     if action == "close":
         try:
@@ -249,7 +267,7 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
         "<b>General</b>\n"
         "/start /help /id /info /admins /rules /summary /report\n\n"
         "<b>Moderation (Admins)</b>\n"
-        "/ban /dban /unban /mute /dmute /unmute /kick /promote /demote /warn /dwarn /warns /resetwarns /purge\n\n"
+        "/ban /dban /unban /mute /dmute /unmute /kick /promote /demote /warn /dwarn /warns /resetwarns /purge /pin /unpin\n\n"
         "<b>Protection (Admins)</b>\n"
         "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /locks /filters",
         is_admin=is_admin,

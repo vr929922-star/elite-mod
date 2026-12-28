@@ -168,6 +168,8 @@ GROUP_ADMIN_COMMANDS = [
     BotCommand(command="promote", description="Promote member to admin (optional title)"),
     BotCommand(command="demote", description="Demote admin back to regular member"),
     BotCommand(command="purge", description="Delete messages from replied message"),
+    BotCommand(command="pin", description="Pin replied message (/pin or /pin loud)"),
+    BotCommand(command="unpin", description="Unpin replied, latest, or all messages"),
     BotCommand(command="antilink", description="Toggle URL and invite blocking"),
     BotCommand(command="antiflood", description="Toggle flood protection"),
     BotCommand(command="setflood", description="Set flood mute limit (e.g. /setflood 10)"),
@@ -187,11 +189,11 @@ PRIVATE_COMMANDS = [
     BotCommand(command="pickgc", description="Select connected group/channel"),
     BotCommand(command="giveaway", description="Giveaway hub: live race, daily & airdrop"),
     BotCommand(command="daily", description="Daily top-chatter giveaway & balance"),
-    BotCommand(command="airdrop", description="Create promo Star gift drop link"),
+    BotCommand(command="airdrop", description="Timed raffle gift airdrop (2-15m)"),
     BotCommand(command="endgiveaway", description="Stop active live event"),
     BotCommand(command="sendgifts", description="Send Telegram Star gifts (up to 100⭐)"),
     BotCommand(command="cancel", description="Cancel active setup and payment button"),
-    BotCommand(command="dashboard", description="Owner: Groups, People, Logs & Payments"),
+    BotCommand(command="dashboard", description="Owner: Groups, Live, People, Logs & Payments"),
     BotCommand(command="id", description="Get your Telegram user ID"),
 ]
 
@@ -235,26 +237,37 @@ async def run_sweeper(
 
 
 async def run_giveaway_ticker(bot: Bot, stop_event: asyncio.Event) -> None:
-    """Resolves active King-of-the-Hill giveaway winners every second."""
+    """Resolves active live giveaways and due timed airdrop raffles every second."""
     while not stop_event.is_set():
         try:
             await giveaway_service.process_finished(bot)
         except Exception:
             logger.exception("Giveaway ticker error")
+        try:
+            await giveaway.process_due_airdrop_raffles(bot)
+        except Exception:
+            logger.exception("Airdrop raffle ticker error")
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=1.0)
 
 
 async def start_health_server(
-    redis: Redis, host: str, port: int
+    redis: Redis | None, host: str, port: int
 ) -> web.AppRunner:
     async def healthz(_: web.Request) -> web.Response:
+        if redis is None:
+            return web.json_response(
+                {"status": "ok", "service": "tg_guardian", "redis": "disabled"}
+            )
         try:
             await redis.ping()
-            return web.json_response({"status": "ok", "service": "tg_guardian"})
+            return web.json_response(
+                {"status": "ok", "service": "tg_guardian", "redis": "ok"}
+            )
         except Exception:
             return web.json_response(
-                {"status": "degraded", "service": "tg_guardian"}, status=503
+                {"status": "degraded", "service": "tg_guardian", "redis": "error"},
+                status=503,
             )
 
     app = web.Application()
@@ -361,6 +374,17 @@ async def main() -> None:
                         f'ALTER TABLE group_settings ADD COLUMN "{col_name}" {col_ddl}'
                     )
 
+            existing_user_cols = {
+                str(c[1])
+                for c in sync_conn.exec_driver_sql(
+                    'PRAGMA table_info("users")'
+                ).fetchall()
+            }
+            if existing_user_cols and "airdrop_alerts_muted" not in existing_user_cols:
+                sync_conn.exec_driver_sql(
+                    'ALTER TABLE users ADD COLUMN "airdrop_alerts_muted" BOOLEAN NOT NULL DEFAULT 0'
+                )
+
             existing_ad_cols = {
                 str(c[1])
                 for c in sync_conn.exec_driver_sql(
@@ -371,6 +395,12 @@ async def main() -> None:
                 "card_chat_id": "BIGINT",
                 "card_message_id": "BIGINT",
                 "inline_message_id": "VARCHAR(128)",
+                "duration_sec": "INTEGER NOT NULL DEFAULT 300",
+                "ends_at": "DATETIME",
+                "required_chat_id": "BIGINT",
+                "required_chat_title": "VARCHAR(255)",
+                "required_chat_url": "VARCHAR(255)",
+                "broadcast_sent": "BOOLEAN NOT NULL DEFAULT 0",
             }.items():
                 if existing_ad_cols and col_name not in existing_ad_cols:
                     sync_conn.exec_driver_sql(
@@ -383,10 +413,14 @@ async def main() -> None:
                     'PRAGMA table_info("gift_airdrop_claims")'
                 ).fetchall()
             }
-            if existing_adc_cols and "first_name" not in existing_adc_cols:
-                sync_conn.exec_driver_sql(
-                    'ALTER TABLE gift_airdrop_claims ADD COLUMN "first_name" VARCHAR(64)'
-                )
+            for col_name, col_ddl in {
+                "first_name": "VARCHAR(64)",
+                "is_winner": "BOOLEAN NOT NULL DEFAULT 0",
+            }.items():
+                if existing_adc_cols and col_name not in existing_adc_cols:
+                    sync_conn.exec_driver_sql(
+                        f'ALTER TABLE gift_airdrop_claims ADD COLUMN "{col_name}" {col_ddl}'
+                    )
 
             # Reset old aggressive all-ON defaults on unconfigured groups that have zero admin logs
             sync_conn.exec_driver_sql(
@@ -419,6 +453,41 @@ async def main() -> None:
         async with engine.begin() as conn:
             await conn.run_sync(_ensure_sqlite_schema)
         logger.info("SQLite schema ready (Bot-Hosting single-container mode)")
+    else:
+        def _ensure_postgres_schema(sync_conn) -> None:
+            Base.metadata.create_all(sync_conn)
+            pg_migrations = [
+                'ALTER TABLE users ADD COLUMN IF NOT EXISTS "airdrop_alerts_muted" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "chat_locked" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "locked_types" VARCHAR(255) NOT NULL DEFAULT \\'\\'',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "english_only_enabled" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "summary_cooldown_sec" INTEGER NOT NULL DEFAULT 60',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "star_balance" INTEGER NOT NULL DEFAULT 0',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_giveaway_enabled" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_top_n" INTEGER NOT NULL DEFAULT 5',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_gift_label" VARCHAR(64) NOT NULL DEFAULT \\'Teddy Bear (15⭐)\\'',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_gift_id" VARCHAR(64)',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_gift_cost" INTEGER NOT NULL DEFAULT 15',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_gift_comment" VARCHAR(256) NOT NULL DEFAULT \\'\\'',
+                'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_last_payout_day" VARCHAR(16)',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "card_chat_id" BIGINT',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "card_message_id" BIGINT',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "inline_message_id" VARCHAR(128)',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "duration_sec" INTEGER NOT NULL DEFAULT 300',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "ends_at" TIMESTAMPTZ',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_id" BIGINT',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_title" VARCHAR(255)',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_url" VARCHAR(255)',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "broadcast_sent" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "first_name" VARCHAR(64)',
+                'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "is_winner" BOOLEAN NOT NULL DEFAULT FALSE',
+            ]
+            for stmt in pg_migrations:
+                sync_conn.exec_driver_sql(stmt)
+
+        async with engine.begin() as conn:
+            await conn.run_sync(_ensure_postgres_schema)
+        logger.info("PostgreSQL schema ready")
 
     redis: Redis | None = None
     if cfg.redis_url.strip():
@@ -457,13 +526,12 @@ async def main() -> None:
         with suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
 
-    health_runner = None
-    if redis is not None:
-        health_runner = await start_health_server(redis, cfg.health_host, cfg.health_port)
+    health_runner = await start_health_server(redis, cfg.health_host, cfg.health_port)
     sweeper_task = asyncio.create_task(
         run_sweeper(bot, redis, cfg.scheduler_interval_sec, stop_event)
     )
     giveaway_task = asyncio.create_task(run_giveaway_ticker(bot, stop_event))
+    giveaway.schedule_stale_broadcast_cleanup(bot)
     await configure_bot_commands(bot)
 
     logger.info("Elite Moderation (@elitemoderationbot) starting long polling...")
@@ -487,6 +555,7 @@ async def main() -> None:
             await sweeper_task
         with suppress(asyncio.CancelledError):
             await giveaway_task
+        await giveaway.cancel_background_tasks()
         await cancel_pending_auto_deletes()
         if health_runner is not None:
             await health_runner.cleanup()
@@ -535,7 +604,7 @@ BOT_TOKEN=123456789:REPLACE_WITH_YOUR_REAL_BOT_TOKEN
 # Comma-separated numeric Telegram user IDs of the bot owner(s) for /dashboard
 SUPER_ADMIN_IDS=
 
-# Fadehost default (zero extra setup): SQLite async file
+# Fadehost / single-container default (zero extra setup): SQLite async file
 DATABASE_URL=sqlite+aiosqlite:///./tg_guardian.db
 # Optional external PostgreSQL override:
 # DATABASE_URL=postgresql+asyncpg://guardian:CHANGE_STRONG_PASSWORD@HOST:5432/tg_guardian
@@ -543,7 +612,7 @@ DB_POOL_SIZE=10
 DB_MAX_OVERFLOW=20
 DB_ECHO=false
 
-# Redis (leave empty on Fadehost single-container hosting to use MemoryStorage)
+# Redis (leave empty on single-container hosting to use MemoryStorage)
 REDIS_URL=
 # Optional external Redis override:
 # REDIS_URL=redis://127.0.0.1:6379/0
@@ -559,11 +628,15 @@ DEFAULT_FLOOD_WINDOW_SEC=5
 DEFAULT_RAID_THRESHOLD=8
 DEFAULT_RAID_WINDOW_SEC=10
 
-# Optional AI summary (/summary) — get a free key at https://aistudio.google.com/apikey
+# Optional AI summary (/summary) — Groq, OpenRouter, Gemini, or built-in offline fallback
+GROQ_API_KEY=
+GROQ_MODEL=llama-3.3-70b-versatile
+OPENROUTER_API_KEY=
+OPENROUTER_MODEL=meta-llama/llama-3.3-70b-instruct:free
 GEMINI_API_KEY=
 GEMINI_MODEL=gemini-helium
 
-# Logging & optional loopback health endpoint (only bound when REDIS_URL is set)
+# Logging & loopback /healthz endpoint
 LOG_LEVEL=INFO
 HEALTH_HOST=127.0.0.1
 HEALTH_PORT=8081
@@ -625,10 +698,10 @@ Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiog
 **Zero AI Moderation.** Every enforcement rule (bans, warns, mutes, filters, links, flood, raids) is transparent, deterministic, fast, and isolated per group. Admins and owners are exempt from all moderation restrictions. AI is only used optionally for \`/summary\` when \`GEMINI_API_KEY\` is set.
 
 ## Core Modules
-- **Owner Dashboard (\`/dashboard\`)**: Bot-owner-only dashboard with **Groups** (Lock/Unlock), **People**, **Logs**, and **Payments** (including fees, refunds, and active airdrops).
-- **Giveaways & Star Gifts (\`/sendgifts\`, \`/pickgc\`, \`/giveaway\`, \`/daily\`, \`/airdrop\`, \`/endgiveaway\`)**: Send Star gifts (up to 100⭐), run live events or \`/daily\` top-chatter giveaways with integrated Star balance, or create shareable \`/airdrop\` promo drop links that automatically deliver gifts to the first N users who tap Start.
+- **Owner Dashboard (\`/dashboard\`)**: Bot-owner-only dashboard with **Groups** (Lock/Unlock), **Live** (active giveaways & timed airdrops), **People**, **Logs**, and **Payments** (including fees, refunds, and active airdrops).
+- **Giveaways, Pins & Star Gifts (\`/sendgifts\`, \`/pickgc\`, \`/giveaway\`, \`/daily\`, \`/airdrop\`, \`/endgiveaway\`, \`/pin\`, \`/unpin\`)**: Send Star gifts (up to 100⭐), run live events or \`/daily\` top-chatter giveaways (auto-pinning race starts), pin/unpin messages for group admins, or create timed luck-based \`/airdrop\` raffles (2–15 min) with Must-Join checks and auto-expiring bot broadcasts.
 - **Moderation & Auto-Clean**: \`/warn\`, \`/dwarn\`, \`/warns\`, \`/mute\`, \`/dmute\`, \`/unmute\`, \`/ban\`, \`/dban\`, \`/unban\`, \`/kick\`, \`/promote\`, \`/demote\`, \`/info\`, and \`/id\` work by reply, \`@username\`, or numeric user ID, displaying explicit reasons alongside warnings/bans and a one-tap \`Remove warn (admin only)\` button; admin/bot command messages auto-delete after 2 minutes.
-- **AI Chat Summary (\`/summary\`)**: Recaps missed group messages via Gemini (\`GEMINI_API_KEY\` in \`.env\`, model \`gemini-helium\`) with shared cooldown flood protection.
+- **AI Chat Summary (\`/summary\`)**: Recaps missed group messages via Gemini/Groq/OpenRouter with shared cooldown flood protection and offline fallback.
 - **Anti-Spam / Anti-Flood (\`/setflood\`) / Anti-Link / Word Filters / Anti-Raid / CAPTCHA (\`/captcha on|off\`)**.
 - **Warnings & Punishments**: Escalates to automatic **ban** when warnings hit the configured limit (\`warn_limit = 3\` default), clears warnings on ban, and parses durations (\`10m\`, \`2h\`, \`3d\`).
 - **Logging**: Dedicated moderation log channel recording user ID, username, group ID, action, reason, admin, and UTC timestamp.
@@ -639,14 +712,13 @@ Deterministic, multi-group Telegram moderation bot built with Python 3.12+, Aiog
    - **Startup File / Main Script**: \`bot.py\`
    - **Requirements File**: \`requirements.txt\` (or install automatically on boot)
 3. Copy \`.env.example\` to \`.env\` and set \`BOT_TOKEN\`. Leave \`DATABASE_URL=sqlite+aiosqlite:///./tg_guardian.db\` and \`REDIS_URL=\` empty for instant zero-service startup on Fadehost (or plug in external PostgreSQL/Redis URLs later).
-4. Press **Start** — tables are created automatically on first run.
+4. Press **Start** — SQLite/PostgreSQL tables and migrations are initialized automatically on boot.
 
 ## Optional: Local Docker
 \`\`\`bash
 cp .env.example .env
-# Edit BOT_TOKEN and DATABASE_URL password
+# Edit BOT_TOKEN, POSTGRES_PASSWORD, and DATABASE_URL (and REDIS_URL=redis://redis:6379/0)
 docker compose up -d --build
-docker compose exec bot alembic upgrade head
 \`\`\`
 
 ## Optional: VPS / Oracle Cloud (Systemd)
@@ -655,7 +727,7 @@ sudo apt update && sudo apt install -y python3.12 python3.12-venv postgresql red
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-alembic upgrade head
+# Database schema is initialized automatically on first launch
 pytest -q
 sudo cp systemd/tg-guardian.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now tg-guardian
