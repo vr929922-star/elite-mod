@@ -248,13 +248,12 @@ async def _render_tab(repo: GuardianRepository, tab: str) -> tuple[str, InlineKe
     return _render_groups_tab(rows)
 
 
-def _broadcast_audience_keyboard(user_count: int, group_count: int) -> InlineKeyboardMarkup:
-    total = user_count + group_count
+def _broadcast_audience_keyboard(dm_count: int, all_count: int, group_count: int) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                text=f"👤 Bot Users ({user_count})",
-                callback_data="owner:bcast:users",
+                text=f"👤 DM Starters ({dm_count})",
+                callback_data="owner:bcast:dm_users",
             ),
             InlineKeyboardButton(
                 text=f"👥 Groups ({group_count})",
@@ -263,9 +262,13 @@ def _broadcast_audience_keyboard(user_count: int, group_count: int) -> InlineKey
         ],
         [
             InlineKeyboardButton(
-                text=f"🌐 Users & Groups ({total})",
+                text=f"🌐 All Users ({all_count})",
+                callback_data="owner:bcast:users",
+            ),
+            InlineKeyboardButton(
+                text=f"📢 Both ({dm_count + group_count})",
                 callback_data="owner:bcast:both",
-            )
+            ),
         ],
         [
             InlineKeyboardButton(text="✏️ Change Message", callback_data="owner:bcast:recompose"),
@@ -280,10 +283,17 @@ async def _prompt_broadcast_audience(
     owner_id: int,
     draft: dict[str, object],
 ) -> tuple[str, InlineKeyboardMarkup]:
-    user_ids = await repo.list_broadcast_user_ids(
+    dm_user_ids = await repo.list_broadcast_user_ids(
         exclude_user_id=owner_id,
         limit=10000,
         respect_mute=False,
+        dm_only=True,
+    )
+    all_user_ids = await repo.list_broadcast_user_ids(
+        exclude_user_id=owner_id,
+        limit=10000,
+        respect_mute=False,
+        dm_only=False,
     )
     groups = await repo.list_groups_with_settings()
     OWNER_BROADCAST_WIZARD[owner_id] = {
@@ -291,23 +301,32 @@ async def _prompt_broadcast_audience(
         "step": "confirm",
     }
     preview = str(draft.get("preview") or "Attached message ready")
-    return (
+    dm_count = len(dm_user_ids)
+    all_count = len(all_user_ids)
+    grp_count = len(groups)
+    text = (
         "📣 <b>Confirm Owner Broadcast</b>\n\n"
         f"<b>Preview:</b> {html.escape(preview[:240])}\n\n"
-        f"Choose who should receive this update:\n"
-        f"• <b>Bot Users:</b> {len(user_ids)}\n"
-        f"• <b>Connected Groups:</b> {len(groups)}",
-        _broadcast_audience_keyboard(len(user_ids), len(groups)),
+        "Choose target audience:\n"
+        f"• <b>Bot DM Users:</b> {dm_count} <i>(Members who opened /start in private — 100% reachable)</i>\n"
+        f"• <b>All Group Members:</b> {all_count} <i>(Includes group chatters; Telegram blocks DMs if they never opened bot DM)</i>\n"
+        f"• <b>Connected Groups:</b> {grp_count} <i>(Broadcasts directly inside group chats)</i>"
     )
+    return text, _broadcast_audience_keyboard(dm_count, all_count, grp_count)
 
 
 async def _deliver_broadcast(
     bot,
     chat_ids: list[int],
     draft: dict[str, object],
-) -> tuple[int, int]:
+) -> tuple[int, int, dict[str, int]]:
     sent = 0
     failed = 0
+    breakdown = {
+        "never_opened": 0,
+        "blocked": 0,
+        "other": 0,
+    }
     mode = draft.get("mode", "copy")
     text_body = str(draft.get("text", ""))
     from_chat_id = draft.get("from_chat_id")
@@ -331,12 +350,20 @@ async def _deliver_broadcast(
                     await asyncio.sleep(min(float(exc.retry_after) + 0.5, 15.0))
                     continue
                 failed += 1
-            except TelegramAPIError:
+                breakdown["other"] += 1
+            except TelegramAPIError as exc:
                 failed += 1
+                err_l = str(exc).lower()
+                if "can't initiate" in err_l or "chat not found" in err_l:
+                    breakdown["never_opened"] += 1
+                elif "blocked" in err_l or "user is deactivated" in err_l:
+                    breakdown["blocked"] += 1
+                else:
+                    breakdown["other"] += 1
                 break
         await asyncio.sleep(0.04)
 
-    return sent, failed
+    return sent, failed, breakdown
 
 
 async def _run_broadcast_job(
@@ -347,14 +374,26 @@ async def _run_broadcast_job(
     chat_ids: list[int],
     draft: dict[str, object],
 ) -> None:
-    sent, failed = await _deliver_broadcast(bot, chat_ids, draft)
-    summary = (
-        "✅ <b>Broadcast Complete!</b>\n\n"
-        f"• <b>Audience:</b> {html.escape(audience_label)}\n"
-        f"• <b>Targeted:</b> {len(chat_ids)}\n"
-        f"• <b>Delivered:</b> <b>{sent}</b>\n"
-        f"• <b>Failed / Blocked:</b> {failed}"
-    )
+    sent, failed, breakdown = await _deliver_broadcast(bot, chat_ids, draft)
+    summary_lines = [
+        "✅ <b>Broadcast Complete!</b>\n",
+        f"• <b>Audience:</b> {html.escape(audience_label)}",
+        f"• <b>Targeted:</b> {len(chat_ids)}",
+        f"• <b>Delivered:</b> <b>{sent}</b>",
+    ]
+    if breakdown["never_opened"]:
+        summary_lines.append(
+            f"• <b>Never Opened Bot DM:</b> {breakdown['never_opened']}\n"
+            f"  <i>(Telegram API rule: bots cannot DM users who haven't tapped /start in private)</i>"
+        )
+    if breakdown["blocked"]:
+        summary_lines.append(f"• <b>Blocked Bot:</b> {breakdown['blocked']}")
+    if breakdown["other"]:
+        summary_lines.append(f"• <b>Other Delivery Errors:</b> {breakdown['other']}")
+    if not failed:
+        summary_lines.append("• <b>Result:</b> 100% Delivered")
+
+    summary = "\n".join(summary_lines)
     try:
         await bot.edit_message_text(
             chat_id=owner_chat_id,
@@ -536,7 +575,7 @@ async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) 
         await callback.answer()
         return
 
-    if action not in {"users", "groups", "both"}:
+    if action not in {"dm_users", "users", "groups", "both"}:
         await callback.answer()
         return
 
@@ -549,11 +588,23 @@ async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) 
     targets: list[int] = []
     seen: set[int] = set()
 
-    if action in {"users", "both"}:
+    if action == "dm_users":
         user_ids = await repo.list_broadcast_user_ids(
             exclude_user_id=owner_id,
             limit=10000,
             respect_mute=False,
+            dm_only=True,
+        )
+        for uid in user_ids:
+            if uid not in seen:
+                seen.add(uid)
+                targets.append(uid)
+    elif action in {"users", "both"}:
+        user_ids = await repo.list_broadcast_user_ids(
+            exclude_user_id=owner_id,
+            limit=10000,
+            respect_mute=False,
+            dm_only=False,
         )
         for uid in user_ids:
             if uid not in seen:
@@ -568,7 +619,8 @@ async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) 
                 targets.append(grp.group_id)
 
     audience_label = {
-        "users": "Bot Users",
+        "dm_users": "Bot DM Users (100% Reachable)",
+        "users": "All Bot Users",
         "groups": "Connected Groups",
         "both": "Users & Connected Groups",
     }[action]

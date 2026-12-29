@@ -258,24 +258,25 @@ def test_owner_broadcast_permissions_and_delivery(monkeypatch) -> None:
         )
         await owner_mod.cmd_owner_broadcast(owner_msg, MagicMock())
         assert owner_mod.OWNER_BROADCAST_WIZARD[999]["step"] == "confirm"
-        assert "Bot Users:</b> 2" in owner_msg.reply.call_args.args[0]
+        assert "Bot DM Users:</b> 2" in owner_msg.reply.call_args.args[0]
 
         # Delivery paces and counts successes & failures
         bot = MagicMock()
         async def _send(chat_id, text):
             if chat_id == 202:
                 from aiogram.exceptions import TelegramAPIError
-                raise TelegramAPIError("blocked")
+                raise TelegramAPIError("Forbidden: bot was blocked by the user")
             return None
 
         bot.send_message = AsyncMock(side_effect=_send)
-        sent, failed = await owner_mod._deliver_broadcast(
+        sent, failed, breakdown = await owner_mod._deliver_broadcast(
             bot,
             [201, 202, -1001],
             {"mode": "text", "text": "New 24h race update!"},
         )
         assert sent == 2
         assert failed == 1
+        assert breakdown["blocked"] == 1
         assert owner_mod.clear_owner_broadcast(999) is True
 
     asyncio.run(_run())

@@ -176,6 +176,7 @@ async def _ensure_dm_user(session: AsyncSession | None, user) -> None:
         first_name=getattr(user, "first_name", None) or f"User {user.id}",
         username=getattr(user, "username", None),
         last_name=getattr(user, "last_name", None),
+        has_dm=True,
     )
 
 

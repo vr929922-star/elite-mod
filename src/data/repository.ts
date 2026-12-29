@@ -25,6 +25,8 @@ export const schemaTables: SchemaTable[] = [
       { name: 'first_name', type: 'VARCHAR(128)', nullable: false, note: 'Display first name' },
       { name: 'last_name', type: 'VARCHAR(128)', nullable: true, note: 'Optional last name' },
       { name: 'is_bot', type: 'BOOLEAN', nullable: false, defaultValue: 'false', note: 'Bot account flag' },
+      { name: 'has_dm', type: 'BOOLEAN', nullable: false, defaultValue: 'false', note: 'True if user has started private DM with the bot' },
+      { name: 'airdrop_alerts_muted', type: 'BOOLEAN', nullable: false, defaultValue: 'false', note: 'Alert preferences flag' },
       { name: 'first_seen_at', type: 'TIMESTAMPTZ', nullable: false, defaultValue: 'now()', note: 'Initial interaction timestamp' },
       { name: 'last_seen_at', type: 'TIMESTAMPTZ', nullable: false, defaultValue: 'now()', note: 'Updated on activity' },
     ],

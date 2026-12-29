@@ -39,25 +39,31 @@ class GuardianRepository:
         username: str | None = None,
         last_name: str | None = None,
         is_bot: bool = False,
+        has_dm: bool | None = None,
     ) -> None:
         now = datetime.now(timezone.utc)
-        stmt = self._upsert_stmt(User).values(
-            user_id=user_id,
-            username=username[:64] if username else None,
-            first_name=first_name[:128],
-            last_name=last_name[:128] if last_name else None,
-            is_bot=is_bot,
-            first_seen_at=now,
-            last_seen_at=now,
-        )
+        values: dict[str, object] = {
+            "user_id": user_id,
+            "username": username[:64] if username else None,
+            "first_name": first_name[:128],
+            "last_name": last_name[:128] if last_name else None,
+            "is_bot": is_bot,
+            "has_dm": bool(has_dm) if has_dm is not None else False,
+            "first_seen_at": now,
+            "last_seen_at": now,
+        }
+        stmt = self._upsert_stmt(User).values(**values)
+        update_set: dict[str, object] = {
+            "username": stmt.excluded.username,
+            "first_name": stmt.excluded.first_name,
+            "last_name": stmt.excluded.last_name,
+            "last_seen_at": now,
+        }
+        if has_dm is not None:
+            update_set["has_dm"] = bool(has_dm)
         stmt = stmt.on_conflict_do_update(
             index_elements=[User.user_id],
-            set_={
-                "username": stmt.excluded.username,
-                "first_name": stmt.excluded.first_name,
-                "last_name": stmt.excluded.last_name,
-                "last_seen_at": now,
-            },
+            set_=update_set,
         )
         await self.session.execute(stmt)
 
@@ -609,13 +615,28 @@ class GuardianRepository:
         )
         await self.session.flush()
 
+    async def set_user_has_dm(self, user_id: int, has_dm: bool = True) -> None:
+        await self.session.execute(
+            update(User).where(User.user_id == user_id).values(has_dm=bool(has_dm))
+        )
+        await self.session.flush()
+
+    async def count_dm_users(self) -> int:
+        res = await self.session.execute(
+            select(func.count(User.user_id)).where(User.is_bot.is_(False), User.has_dm.is_(True))
+        )
+        return int(res.scalar_one() or 0)
+
     async def list_broadcast_user_ids(
         self,
         exclude_user_id: int | None = None,
         limit: int = 5000,
         respect_mute: bool = True,
+        dm_only: bool = False,
     ) -> list[int]:
         stmt = select(User.user_id).where(User.is_bot.is_(False))
+        if dm_only:
+            stmt = stmt.where(User.has_dm.is_(True))
         if respect_mute:
             stmt = stmt.where(User.airdrop_alerts_muted.is_(False))
         if exclude_user_id is not None:

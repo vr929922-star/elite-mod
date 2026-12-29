@@ -183,6 +183,7 @@ async def cmd_start(
                 username=u.username,
                 last_name=u.last_name,
                 is_bot=False,
+                has_dm=True,
             )
         parts = (message.text or "").split(maxsplit=1)
         raw_payload = parts[1].strip() if len(parts) > 1 else ""
@@ -237,6 +238,7 @@ async def cb_start_menu(callback: CallbackQuery, session: AsyncSession) -> None:
             username=u.username,
             last_name=u.last_name,
             is_bot=False,
+            has_dm=True,
         )
     action = (callback.data or "").split(":", 1)[1]
     if action == "close":

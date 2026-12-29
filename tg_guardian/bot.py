@@ -233,6 +233,10 @@ async def main() -> None:
                 sync_conn.exec_driver_sql(
                     'ALTER TABLE users ADD COLUMN "airdrop_alerts_muted" BOOLEAN NOT NULL DEFAULT 0'
                 )
+            if existing_user_cols and "has_dm" not in existing_user_cols:
+                sync_conn.exec_driver_sql(
+                    'ALTER TABLE users ADD COLUMN "has_dm" BOOLEAN NOT NULL DEFAULT 0'
+                )
 
             existing_ad_cols = {
                 str(c[1])
@@ -280,6 +284,7 @@ async def main() -> None:
             Base.metadata.create_all(sync_conn)
             pg_migrations = [
                 'ALTER TABLE users ADD COLUMN IF NOT EXISTS "airdrop_alerts_muted" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE users ADD COLUMN IF NOT EXISTS "has_dm" BOOLEAN NOT NULL DEFAULT FALSE',
                 'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "star_balance" INTEGER NOT NULL DEFAULT 0',
                 'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_giveaway_enabled" BOOLEAN NOT NULL DEFAULT FALSE',
                 'ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS "daily_top_n" INTEGER NOT NULL DEFAULT 5',

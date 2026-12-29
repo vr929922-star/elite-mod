@@ -23,6 +23,7 @@ def upgrade() -> None:
         sa.Column("first_name", sa.String(128), nullable=False),
         sa.Column("last_name", sa.String(128), nullable=True),
         sa.Column("is_bot", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("has_dm", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("airdrop_alerts_muted", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("first_seen_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.Column("last_seen_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),

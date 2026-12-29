@@ -34,6 +34,7 @@ class User(Base):
     first_name: Mapped[str] = mapped_column(String(128), nullable=False)
     last_name: Mapped[str | None] = mapped_column(String(128))
     is_bot: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    has_dm: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     airdrop_alerts_muted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     first_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
