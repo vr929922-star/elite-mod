@@ -40,6 +40,7 @@ GROUP_COMMANDS = [
     BotCommand(command="dailyrace", description="Show active 24h daily race Top 10 card"),
     BotCommand(command="leaderboard", description="Show group Top 10 chatters card"),
     BotCommand(command="rank", description="Show member rank card (or reply/tag)"),
+    BotCommand(command="stats", description="Show your Host Stats PNG card"),
     BotCommand(command="start", description="Show giveaway bot info"),
     BotCommand(command="help", description="Show giveaway commands"),
     BotCommand(command="id", description="Get chat or user ID"),
@@ -47,11 +48,13 @@ GROUP_COMMANDS = [
 
 PRIVATE_COMMANDS = [
     BotCommand(command="start", description="Open Gifts & Giveaways menu"),
+    BotCommand(command="stats", description="View your Host Stats PNG card"),
     BotCommand(command="help", description="Open command reference"),
     BotCommand(command="pickgc", description="Select connected group/channel"),
     BotCommand(command="giveaway", description="Hold Still or Chat Race giveaway"),
     BotCommand(command="daily", description="24-hour top-chatter race & Star vault"),
     BotCommand(command="airdrop", description="Timed raffle gift airdrop (custom time)"),
+    BotCommand(command="endairdrop", description="End active airdrop & draw winners now"),
     BotCommand(command="endgiveaway", description="Stop active live event"),
     BotCommand(command="sendgifts", description="Send Telegram Star gifts (up to 100⭐)"),
     BotCommand(command="cancel", description="Cancel active setup and payment button"),

@@ -737,3 +737,58 @@ class GuardianRepository:
         await self.session.flush()
         drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
         return "ok", int(drop.claimed_slots) if drop else 0
+
+    async def get_user_host_stats(self, user_id: int) -> dict[str, int]:
+        """Aggregates DB-backed giveaway/airdrop/race hosting counts and Stars spent for a user."""
+        airdrop_stmt = select(
+            func.count(GiftAirdrop.id),
+            func.coalesce(func.sum(GiftAirdrop.claimed_slots), 0),
+        ).where(GiftAirdrop.creator_id == user_id)
+        ad_row = (await self.session.execute(airdrop_stmt)).one()
+        airdrops_hosted = int(ad_row[0] or 0)
+        total_entries = int(ad_row[1] or 0)
+
+        active_stmt = select(func.count(GiftAirdrop.id)).where(
+            GiftAirdrop.creator_id == user_id,
+            GiftAirdrop.is_active.is_(True),
+        )
+        active_airdrops = int((await self.session.execute(active_stmt)).scalar() or 0)
+
+        pay_stmt = (
+            select(
+                StarPayment.payment_type,
+                func.count(StarPayment.id),
+                func.coalesce(func.sum(StarPayment.total_stars), 0),
+            )
+            .where(
+                StarPayment.user_id == user_id,
+                StarPayment.status == "paid",
+            )
+            .group_by(StarPayment.payment_type)
+        )
+        pay_rows = (await self.session.execute(pay_stmt)).all()
+        by_type: dict[str, tuple[int, int]] = {}
+        total_stars_spent = 0
+        for ptype, cnt, stars in pay_rows:
+            c_int = int(cnt or 0)
+            s_int = int(stars or 0)
+            by_type[str(ptype)] = (c_int, s_int)
+            total_stars_spent += s_int
+
+        airdrop_orders, airdrop_stars = by_type.get("airdrop", (0, 0))
+        sendgifts_orders, sendgifts_stars = by_type.get("sendgifts", (0, 0))
+        daily_deposits, daily_stars = by_type.get("daily_deposit", (0, 0))
+
+        return {
+            "airdrops_hosted": airdrops_hosted,
+            "active_airdrops": active_airdrops,
+            "total_airdrop_entries": total_entries,
+            "airdrop_orders": airdrop_orders,
+            "airdrop_stars": airdrop_stars,
+            "daily_deposits": daily_deposits,
+            "daily_stars": daily_stars,
+            "sendgifts_orders": sendgifts_orders,
+            "sendgifts_stars": sendgifts_stars,
+            "total_stars_spent": total_stars_spent,
+        }
+

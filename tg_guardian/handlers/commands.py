@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import time
 from pathlib import Path
@@ -13,6 +14,9 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
     Message,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +36,7 @@ from utils.rank_cards import (
     render_group_leaderboard_png,
     render_member_rank_card_png,
     render_no_active_daily_race_png,
+    render_user_stats_card_png,
 )
 
 logger = logging.getLogger("elitemoderationbot.commands")
@@ -118,6 +123,9 @@ def _build_start_keyboard(
         ],
         [
             InlineKeyboardButton(text="📌 Pick Group", callback_data="start:pickgc"),
+            InlineKeyboardButton(text="🏆 Stats", callback_data="start:stats"),
+        ],
+        [
             InlineKeyboardButton(text="💬 Commands", callback_data="start:help"),
         ],
     ]
@@ -147,7 +155,9 @@ def _dm_help_text() -> str:
         "<b>@elitemoderationbot — Gifts &amp; Giveaways</b>\n\n"
         "<b>Star Gifts (Anyone — DM)</b>\n"
         "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\n"
-        "/airdrop — Timed raffle airdrop (custom timer) with optional Join gate\n\n"
+        "/airdrop — Timed raffle airdrop (custom timer) with optional Join gate\n"
+        "/endairdrop — End an active airdrop right away &amp; draw winners\n"
+        "/stats — Your PNG Host Stats card (airdrops, races, gifts &amp; stars)\n\n"
         "<b>Group Giveaways (Group Owners — DM)</b>\n"
         "/pickgc — Select connected group/channel\n"
         "/giveaway — Live Hold Still or Chat Race giveaway\n"
@@ -156,7 +166,8 @@ def _dm_help_text() -> str:
         "<b>In Any Group</b>\n"
         "/dailyrace — Top 10 Daily Race PNG card (or inactive status)\n"
         "/leaderboard — Top 10 group chatters PNG card\n"
-        "/rank — Member Rank Card PNG (yours or replied/tagged member)\n\n"
+        "/rank — Member Rank Card PNG (yours or replied/tagged member)\n"
+        "/stats — Your PNG Host Stats card\n\n"
         "<b>Bot Owner</b>\n"
         "/dashboard — Live Giveaways, Groups, People &amp; Payments\n"
         "/broadcast — Send an update to all users or connected groups\n\n"
@@ -237,6 +248,9 @@ async def cmd_start(
 
             await start_pickgc_flow(message, session)
             return
+        if payload == "stats":
+            await _send_user_stats_card(message, session, message.from_user)
+            return
         await _send_start_card(message, message.from_user.id if message.from_user else None)
         return
 
@@ -287,6 +301,10 @@ async def cb_start_menu(callback: CallbackQuery, session: AsyncSession) -> None:
         )
         await callback.answer()
         return
+    if action == "stats":
+        await _send_user_stats_card(callback.message, session, callback.from_user)
+        await callback.answer()
+        return
     if action in {"sendgifts", "airdrop", "giveaway", "daily", "pickgc"}:
         from handlers.giveaway import launch_start_action
 
@@ -307,10 +325,12 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
         "/dailyrace — Top 10 Daily Race PNG card\n"
         "/leaderboard — Top 10 Group Leaderboard PNG card\n"
         "/rank — Member Rank Card PNG (or reply/tag a member)\n"
+        "/stats — Your PNG Host Stats card\n"
         "/start /help /id — Show giveaway info or chat/user IDs\n\n"
         "<b>In Bot DM (Owners &amp; Members)</b>\n"
         "/sendgifts — Send Telegram Star gifts (up to 100⭐)\n"
         "/airdrop — Launch a timed raffle airdrop (custom time)\n"
+        "/endairdrop — End an active airdrop right away\n"
         "/giveaway — Start Hold Still or Chat Race giveaway\n"
         "/daily — Start 24-hour top-chatter giveaway\n"
         "/pickgc — Pick a connected group · /endgiveaway — Stop live event",
@@ -540,3 +560,114 @@ async def cmd_rank(message: Message, session: AsyncSession) -> None:
         "rank_card.png",
         f"Rank: {rank_label} of {total_members} · Messages: {msg_count}",
     )
+
+
+async def _send_user_stats_card(
+    target_message: Message,
+    session: AsyncSession,
+    user,
+) -> None:
+    if not user:
+        await target_message.reply("Could not identify your Telegram account.")
+        return
+    repo = GuardianRepository(session)
+    stats = await repo.get_user_host_stats(int(user.id))
+    avatar_bytes = await fetch_user_avatar_bytes(target_message.bot, int(user.id))
+    display_name = getattr(user, "first_name", None) or f"User {user.id}"
+    username = getattr(user, "username", None)
+    fallback = (
+        f"📊 <b>Host Stats — {html.escape(display_name)}</b>\n"
+        f"• <b>Stars Spent:</b> {stats['total_stars_spent']:,}⭐\n"
+        f"• <b>Airdrops Hosted:</b> {stats['airdrops_hosted']:,} "
+        f"({stats['active_airdrops']} active · {stats['total_airdrop_entries']:,} entries)\n"
+        f"• <b>Daily Races Funded:</b> {stats['daily_deposits']:,} ({stats['daily_stars']:,}⭐)\n"
+        f"• <b>Direct Gift Orders:</b> {stats['sendgifts_orders']:,} ({stats['sendgifts_stars']:,}⭐)"
+    )
+    await _send_card_photo(
+        target_message,
+        lambda: render_user_stats_card_png(
+            user_id=int(user.id),
+            first_name=display_name,
+            username=username,
+            total_stars_spent=stats["total_stars_spent"],
+            airdrops_hosted=stats["airdrops_hosted"],
+            active_airdrops=stats["active_airdrops"],
+            total_airdrop_entries=stats["total_airdrop_entries"],
+            daily_deposits=stats["daily_deposits"],
+            daily_stars=stats["daily_stars"],
+            sendgifts_orders=stats["sendgifts_orders"],
+            sendgifts_stars=stats["sendgifts_stars"],
+            avatar_bytes=avatar_bytes,
+        ),
+        "host_stats.png",
+        fallback,
+    )
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message, session: AsyncSession) -> None:
+    if not message.from_user:
+        return
+    if message.chat.type == "private" and not message.from_user.is_bot:
+        u = message.from_user
+        await GuardianRepository(session).upsert_user(
+            user_id=u.id,
+            first_name=u.first_name or f"User {u.id}",
+            username=u.username,
+            last_name=u.last_name,
+            is_bot=False,
+            has_dm=True,
+        )
+    await _send_user_stats_card(message, session, message.from_user)
+
+
+@router.inline_query(lambda iq: (iq.query or "").strip().lower() in {"", "stats", "my stats", "mystats"})
+async def inline_stats_query(inline_query: InlineQuery, session: AsyncSession) -> None:
+    user = inline_query.from_user
+    if not user:
+        await inline_query.answer([], cache_time=5, is_personal=True)
+        return
+    repo = GuardianRepository(session)
+    stats = await repo.get_user_host_stats(int(user.id))
+    bot_username = await _get_bot_username(inline_query.bot)
+    uname_txt = f"@{user.username}" if user.username else (user.first_name or f"User {user.id}")
+    summary = (
+        f"🏆 <b>Host Stats — {html.escape(uname_txt)}</b>\n\n"
+        f"• ⭐ <b>Total Stars Spent:</b> <b>{stats['total_stars_spent']:,}⭐</b>\n"
+        f"• 🎁 <b>Airdrops Hosted:</b> <b>{stats['airdrops_hosted']:,}</b> "
+        f"<i>({stats['total_airdrop_entries']:,} entries)</i>\n"
+        f"• 🏁 <b>Daily Races Funded:</b> <b>{stats['daily_deposits']:,}</b> "
+        f"<i>({stats['daily_stars']:,}⭐)</i>\n"
+        f"• ✨ <b>Direct Gift Orders:</b> <b>{stats['sendgifts_orders']:,}</b> "
+        f"<i>({stats['sendgifts_stars']:,}⭐)</i>"
+    )
+    markup = (
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📊 Open My PNG Stats Card",
+                        url=f"https://t.me/{bot_username}?start=stats",
+                    )
+                ]
+            ]
+        )
+        if bot_username
+        else None
+    )
+    result = InlineQueryResultArticle(
+        id=f"stats_{user.id}",
+        title=f"🏆 My Host Stats — {stats['total_stars_spent']:,}⭐ spent",
+        description=(
+            f"Airdrops: {stats['airdrops_hosted']} · "
+            f"Races: {stats['daily_deposits']} · "
+            f"Gifts: {stats['sendgifts_orders']}"
+        ),
+        input_message_content=InputTextMessageContent(
+            message_text=summary,
+            parse_mode="HTML",
+        ),
+        reply_markup=markup,
+    )
+    await inline_query.answer([result], cache_time=5, is_personal=True)
+

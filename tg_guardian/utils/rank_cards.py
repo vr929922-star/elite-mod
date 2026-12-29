@@ -805,3 +805,167 @@ def render_group_leaderboard_png(
         highlight_top_n=3,
         empty_message="No group chat activity recorded yet.",
     )
+
+
+def _draw_star_badge(size: int = 66) -> Image.Image:
+    s = 2
+    over = Image.new("RGBA", (size * s, size * s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(over)
+    cx = cy = (size * s) / 2
+    import math
+
+    pts = []
+    outer_r = size * s * 0.44
+    inner_r = size * s * 0.20
+    for i in range(10):
+        angle = math.radians(-90 + i * 36)
+        r = outer_r if i % 2 == 0 else inner_r
+        pts.append((cx + math.cos(angle) * r, cy + math.sin(angle) * r))
+    d.polygon(pts, fill=(*CRIMSON_TOP, 255))
+    return over.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _draw_gift_badge_icon(size: int = 66) -> Image.Image:
+    s = 2
+    over = Image.new("RGBA", (size * s, size * s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(over)
+    pad = int(12 * s)
+    w = size * s
+    # Gift box base
+    d.rounded_rectangle(
+        (pad, int(w * 0.40), w - pad, w - pad),
+        radius=8 * s,
+        fill=(*CRIMSON_TOP, 255),
+    )
+    # Lid
+    d.rounded_rectangle(
+        (pad - 4 * s, int(w * 0.27), w - pad + 4 * s, int(w * 0.44)),
+        radius=6 * s,
+        fill=(*CRIMSON_BOTTOM, 255),
+    )
+    # Vertical & horizontal ribbons
+    mid = w // 2
+    rw = 5 * s
+    d.rectangle((mid - rw, int(w * 0.27), mid + rw, w - pad), fill=(255, 255, 255, 235))
+    # Bow loops
+    d.ellipse((mid - 16 * s, int(w * 0.14), mid + 1 * s, int(w * 0.30)), outline=(*CRIMSON_TOP, 255), width=4 * s)
+    d.ellipse((mid - 1 * s, int(w * 0.14), mid + 16 * s, int(w * 0.30)), outline=(*CRIMSON_TOP, 255), width=4 * s)
+    return over.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def render_user_stats_card_png(
+    *,
+    user_id: int,
+    first_name: str,
+    username: str | None,
+    total_stars_spent: int,
+    airdrops_hosted: int,
+    active_airdrops: int,
+    total_airdrop_entries: int,
+    daily_deposits: int,
+    daily_stars: int,
+    sendgifts_orders: int,
+    sendgifts_stars: int,
+    avatar_bytes: bytes | None = None,
+) -> bytes:
+    """Renders the minimalist Host Stats Card PNG in the Graphite & Ivory + Crimson theme."""
+    if Image is None:
+        raise RuntimeError("Pillow is required to render stats cards")
+
+    w, h = 1280, 568
+    canvas = _new_graphite_canvas(w, h)
+    _draw_header(
+        canvas,
+        "Host",
+        "Stats",
+        None,
+        "Elite Gifts",
+        show_logo=True,
+        show_title=True,
+        margin_x=49,
+        top_y=39,
+        logo_size=48,
+    )
+
+    # Main Profile Hero Card (matches Rank Card proportions)
+    _draw_rounded_card(canvas, (49, 113, 1231, 355), radius=30)
+    display_name = _clean_text(first_name, f"User {user_id}")
+    avatar = _make_circular_avatar(avatar_bytes, display_name, 168)
+    canvas.paste(avatar, (87, 150), avatar)
+
+    draw = ImageDraw.Draw(canvas)
+    name_font = _font(54, bold=True)
+    handle_font = _font(28, bold=False)
+    safe_name = _fit_text(draw, display_name, name_font, 560)
+    handle_text = (
+        f"@{username.strip().lstrip('@')}"
+        if username and username.strip()
+        else f"User ID {user_id}"
+    )
+    safe_handle = _fit_text(draw, handle_text, handle_font, 560)
+    draw.text((294, 174), safe_name, font=name_font, fill=TEXT_DARK)
+    draw.text((294, 246), safe_handle, font=handle_font, fill=TEXT_MUTED)
+
+    # Right Crimson Hero Tile: Total Stars Spent
+    stars_val = max(0, int(total_stars_spent))
+    stars_str = f"{stars_val:,}"
+    tile_w = 304
+    stars_box = _make_crimson_gradient((tile_w, 180), radius=32)
+    sb_draw = ImageDraw.Draw(stars_box)
+    lbl_font = _font(21, bold=True)
+    val_size = 58 if len(stars_str) <= 5 else (48 if len(stars_str) <= 7 else 38)
+    val_font = _font(val_size, bold=True)
+    _draw_centered_text(sb_draw, tile_w / 2, 50, "Stars Spent", lbl_font, TEXT_WHITE_SOFT)
+    _draw_centered_text(sb_draw, tile_w / 2, 114, stars_str, val_font, TEXT_WHITE)
+    canvas.paste(stars_box, (1231 - 39 - tile_w, 144), stars_box)
+
+    # Bottom 3-Column Clean Ivory Stat Cards
+    gap = 20
+    left = 49
+    total_w = 1231 - left
+    card_w = (total_w - gap * 2) // 3
+    y1, y2 = 376, 531
+
+    tiles = [
+        (
+            "Airdrops Hosted",
+            f"{max(0, int(airdrops_hosted)):,}",
+            f"{active_airdrops} active · {total_airdrop_entries:,} entries"
+            if active_airdrops > 0
+            else f"{total_airdrop_entries:,} total entries",
+            _draw_gift_badge_icon(64),
+        ),
+        (
+            "Daily Races",
+            f"{max(0, int(daily_deposits)):,}",
+            f"{max(0, int(daily_stars)):,} stars funded",
+            _draw_trophy_badge(64),
+        ),
+        (
+            "Direct Gifts",
+            f"{max(0, int(sendgifts_orders)):,}",
+            f"{max(0, int(sendgifts_stars)):,} stars sent",
+            _draw_star_badge(64),
+        ),
+    ]
+
+    stat_lbl_font = _font(20, bold=False)
+    stat_num_font = _font(42, bold=True)
+    stat_sub_font = _font(19, bold=False)
+
+    for idx, (label, big_val, sub_txt, icon_img) in enumerate(tiles):
+        cx1 = left + idx * (card_w + gap)
+        cx2 = cx1 + card_w
+        _draw_rounded_card(canvas, (cx1, y1, cx2, y2), radius=26)
+        canvas.paste(icon_img, (cx1 + 26, y1 + 45), icon_img)
+        draw = ImageDraw.Draw(canvas)
+        tx = cx1 + 106
+        max_tw = (cx2 - 22) - tx
+        draw.text((tx, y1 + 30), label, font=stat_lbl_font, fill=TEXT_MUTED)
+        draw.text((tx, y1 + 58), _fit_text(draw, big_val, stat_num_font, max_tw), font=stat_num_font, fill=TEXT_DARK)
+        draw.text((tx, y1 + 108), _fit_text(draw, sub_txt, stat_sub_font, max_tw), font=stat_sub_font, fill=TEXT_MUTED)
+
+    out = io.BytesIO()
+    canvas.convert("RGB").save(out, format="PNG", optimize=True)
+    return out.getvalue()
+

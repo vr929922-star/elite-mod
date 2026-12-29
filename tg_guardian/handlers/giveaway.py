@@ -23,6 +23,7 @@ from aiogram.types import (
     KeyboardButton,
     KeyboardButtonRequestUsers,
     LabeledPrice,
+    LinkPreviewOptions,
     Message,
     MessageOriginChannel,
     MessageOriginChat,
@@ -71,6 +72,7 @@ MAX_SENDGIFT_PER_USER = 20
 SENDGIFT_FEE_THRESHOLD_STARS = 100
 SENDGIFT_FEE_PERCENT = 10
 PENDING_ORDER_TTL_SEC = 86400
+_NO_LINK_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 
 def _is_bot_owner(user_id: int | None) -> bool:
@@ -3819,7 +3821,7 @@ async def _broadcast_airdrop_task(bot: Bot, airdrop_id: int) -> None:
                     chat_id=uid,
                     text=text,
                     reply_markup=markup,
-                    disable_web_page_preview=True,
+                    link_preview_options=_NO_LINK_PREVIEW,
                 )
                 if uid > 0:
                     dm_reachable.append(uid)
@@ -3891,7 +3893,7 @@ async def _cleanup_airdrop_broadcast_messages(
                         message_id=mid,
                         text=winners_html,
                         reply_markup=None,
-                        disable_web_page_preview=True,
+                        link_preview_options=_NO_LINK_PREVIEW,
                     )
                     edited_or_alive = True
                     break
@@ -4612,7 +4614,7 @@ async def _finalize_airdrop_post(
                     message_id=m,
                     text=t,
                     reply_markup=None,
-                    disable_web_page_preview=True,
+                    link_preview_options=_NO_LINK_PREVIEW,
                 )
             )
             edited_targets.add((cid, mid))
@@ -4640,7 +4642,7 @@ async def _finalize_airdrop_post(
                         chat_id=c,
                         text=t,
                         reply_to_message_id=r,
-                        disable_web_page_preview=True,
+                        link_preview_options=_NO_LINK_PREVIEW,
                     )
                 )
             except TelegramAPIError:
@@ -4650,7 +4652,7 @@ async def _finalize_airdrop_post(
                             lambda c=primary_chat_id, t=chunk: bot.send_message(
                                 chat_id=c,
                                 text=t,
-                                disable_web_page_preview=True,
+                                link_preview_options=_NO_LINK_PREVIEW,
                             )
                         )
                     except TelegramAPIError as exc2:
@@ -4666,7 +4668,7 @@ async def _finalize_airdrop_post(
                     lambda c=fallback_chat_id, t=chunk: bot.send_message(
                         chat_id=c,
                         text=t,
-                        disable_web_page_preview=True,
+                        link_preview_options=_NO_LINK_PREVIEW,
                     )
                 )
             except TelegramAPIError:
@@ -4683,7 +4685,7 @@ async def _finalize_airdrop_post(
                     text=t,
                     inline_message_id=iid,
                     reply_markup=None,
-                    disable_web_page_preview=True,
+                    link_preview_options=_NO_LINK_PREVIEW,
                 )
             )
         except TelegramAPIError as exc:
@@ -4696,7 +4698,7 @@ async def _finalize_airdrop_post(
                     lambda t=chunk: bot.send_message(
                         chat_id=drop.creator_id,
                         text=t,
-                        disable_web_page_preview=True,
+                        link_preview_options=_NO_LINK_PREVIEW,
                     )
                 )
             except TelegramAPIError:
@@ -4928,7 +4930,7 @@ async def _execute_airdrop_raffle_draw(
                 await bot.send_message(
                     chat_id=entrant.user_id,
                     text=dm_text,
-                    disable_web_page_preview=True,
+                    link_preview_options=_NO_LINK_PREVIEW,
                 )
                 break
             except TelegramRetryAfter as exc:
@@ -4994,7 +4996,7 @@ async def _edit_airdrop_card_target(
                     message_id=drop.card_message_id,
                     text=text,
                     reply_markup=markup,
-                    disable_web_page_preview=True,
+                    link_preview_options=_NO_LINK_PREVIEW,
                 )
                 updated = True
                 break
@@ -5014,7 +5016,7 @@ async def _edit_airdrop_card_target(
                     text=text,
                     inline_message_id=drop.inline_message_id,
                     reply_markup=markup,
-                    disable_web_page_preview=True,
+                    link_preview_options=_NO_LINK_PREVIEW,
                 )
                 updated = True
                 break
@@ -5472,5 +5474,147 @@ async def launch_start_action(
         _track_msg(user_id, sent.message_id)
         await callback.answer()
         return
+
+
+async def _trigger_airdrop_end_now(
+    bot: Bot,
+    session: AsyncSession,
+    drop: GiftAirdrop,
+) -> tuple[bool, str]:
+    """Atomically closes an active airdrop and launches the winner draw immediately."""
+    if drop.code in _DRAW_RUNNING_CODES:
+        return False, "⏳ That airdrop is already drawing winners right now!"
+    repo = GuardianRepository(session)
+    closed = await repo.close_airdrop_for_draw(drop.id)
+    await session.commit()
+    if not closed:
+        return False, "🏁 That airdrop has already ended."
+    _AIRDROP_CLOSED_CODES.add(drop.code)
+    _AIRDROP_LAST_CARD_REFRESH.pop(drop.code, None)
+    _AIRDROP_LAST_RENDERED.pop(drop.code, None)
+    _DRAW_RUNNING_CODES.add(drop.code)
+    _track_bg_task(_run_airdrop_draw_job(bot, drop.id, drop.code), is_draw=True)
+    return (
+        True,
+        f"🏁 <b>Ending airdrop now!</b>\n\n"
+        f"• <b>Prize:</b> {drop.total_slots}× {html.escape(drop.gift_label)}\n"
+        f"• <b>Entries:</b> {drop.claimed_slots}\n"
+        f"• <b>Code:</b> <code>{html.escape(drop.code)}</code>\n\n"
+        f"<i>Drawing random winner(s), sending gifts, updating the post, and DMing all entrants...</i>",
+    )
+
+
+@router.message(Command("endairdrop"))
+async def cmd_endairdrop(message: Message, session: AsyncSession) -> None:
+    if not message.from_user:
+        return
+    if message.chat.type != "private":
+        await message.reply("🔒 Run <code>/endairdrop</code> in my private DM.")
+        return
+
+    user_id = message.from_user.id
+    is_owner = _is_bot_owner(user_id)
+    repo = GuardianRepository(session)
+    parts = (message.text or "").split(maxsplit=1)
+    code_arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if code_arg:
+        drop = await repo.get_gift_airdrop_by_code(code_arg)
+        if drop is None:
+            await message.reply(f"⚠️ No airdrop found with code <code>{html.escape(code_arg)}</code>.")
+            return
+        if drop.creator_id != user_id and not is_owner:
+            await message.reply("⛔ Only the airdrop creator (or bot owner) can end this airdrop.")
+            return
+        if not drop.is_active:
+            await message.reply("🏁 That airdrop has already ended.")
+            return
+        _, resp_html = await _trigger_airdrop_end_now(message.bot, session, drop)
+        await message.reply(resp_html)
+        return
+
+    active = await repo.list_active_airdrops()
+    manageable = [d for d in active if d.creator_id == user_id or is_owner]
+    if not manageable:
+        await message.reply("No active timed raffle airdrops found for you right now.")
+        return
+
+    if len(manageable) == 1:
+        d = manageable[0]
+        target_name = html.escape(d.required_chat_title or f"Code {d.code}")
+        await message.reply(
+            f"🏁 <b>End this airdrop right now?</b>\n\n"
+            f"• <b>Prize:</b> {d.total_slots}× {html.escape(d.gift_label)}\n"
+            f"• <b>Chat:</b> {target_name}\n"
+            f"• <b>Entries:</b> {d.claimed_slots}\n"
+            f"• <b>Code:</b> <code>{html.escape(d.code)}</code>\n\n"
+            f"<i>This will immediately close entries and draw the random winner(s).</i>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🏁 End & Draw Winners Now",
+                            callback_data=f"adend:go:{d.code}",
+                        )
+                    ],
+                    [InlineKeyboardButton(text="Cancel", callback_data="adend:cancel")],
+                ]
+            ),
+        )
+        return
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for d in manageable[:10]:
+        chat_short = (d.required_chat_title or d.code)[:18]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🏁 {d.total_slots}× · {chat_short} ({d.claimed_slots})",
+                    callback_data=f"adend:go:{d.code}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="Cancel", callback_data="adend:cancel")])
+    await message.reply(
+        "🏁 <b>Pick an active airdrop to end &amp; draw immediately:</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@router.callback_query(F.data.startswith("adend:"))
+async def cb_endairdrop_action(callback: CallbackQuery, session: AsyncSession) -> None:
+    parts = (callback.data or "").split(":", 2)
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "cancel":
+        if callback.message:
+            with suppress(TelegramAPIError):
+                await callback.message.edit_text("Cancelled — airdrop continues running.", reply_markup=None)
+        await callback.answer("Cancelled.")
+        return
+
+    if action != "go" or len(parts) < 3:
+        await callback.answer()
+        return
+
+    code = parts[2].strip()
+    user_id = callback.from_user.id
+    repo = GuardianRepository(session)
+    drop = await repo.get_gift_airdrop_by_code(code)
+    if drop is None:
+        await callback.answer("Airdrop not found.", show_alert=True)
+        return
+    if drop.creator_id != user_id and not _is_bot_owner(user_id):
+        await callback.answer("Only the creator or bot owner can end this airdrop.", show_alert=True)
+        return
+    if not drop.is_active:
+        await callback.answer("This airdrop has already ended.", show_alert=True)
+        return
+
+    ok, resp_html = await _trigger_airdrop_end_now(callback.bot, session, drop)
+    if callback.message:
+        with suppress(TelegramAPIError):
+            await callback.message.edit_text(resp_html, reply_markup=None)
+    await callback.answer("Drawing winners now!" if ok else "Already drawing.")
+
 
 

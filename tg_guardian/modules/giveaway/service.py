@@ -56,9 +56,14 @@ def _format_leader(username: str | None, first_name: str | None) -> str:
     return html.escape(first_name or "Member")
 
 
+def _tg_time_rel(ends_at: float, fallback: str) -> str:
+    return f'<tg-time unix="{int(ends_at)}" format="r">{html.escape(fallback)}</tg-time>'
+
+
 def render_banner(ev: GiveawayEvent, now: float | None = None) -> str:
     cur = now if now is not None else time.time()
     remaining = max(0, int(ev.ends_at - cur))
+    time_rel = _tg_time_rel(ev.ends_at, format_short(remaining))
 
     if ev.mode == "race":
         sorted_racers = sorted(
@@ -85,7 +90,7 @@ def render_banner(ev: GiveawayEvent, now: float | None = None) -> str:
             "🏁 <b>Chat Race LIVE!</b>\n"
             "──────────────────\n"
             f"🎁 <b>Prize:</b> {html.escape(ev.prize)}\n"
-            f"⏱ <b>Ends in:</b> <b>{format_short(remaining)}</b> (Total: {format_short(ev.duration_sec)})\n"
+            f"⏱ <b>Ends:</b> <b>{time_rel}</b> (Total: {format_short(ev.duration_sec)})\n"
             "💬 <b>Objective:</b> Send the most messages before timer expires!\n\n"
             f"<b>🏆 Current Standings:</b>\n{board_text}\n"
             "──────────────────\n"
@@ -97,12 +102,12 @@ def render_banner(ev: GiveawayEvent, now: float | None = None) -> str:
         leader_label = _format_leader(ev.leader_username, ev.leader_first_name)
         leader_line = (
             f"👑 <b>Current Leader:</b> {leader_label} · "
-            f"<b>{format_short(remaining)}</b> left"
+            f"ends <b>{time_rel}</b>"
         )
     else:
         leader_line = (
             f"👑 <b>Current Leader:</b> Waiting for first message... · "
-            f"<b>{format_short(remaining)}</b> left"
+            f"ends <b>{time_rel}</b>"
         )
     return (
         "⏳ <b>Staying Still LIVE!</b>\n"
