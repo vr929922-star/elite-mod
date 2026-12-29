@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -8,21 +8,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import (
-    AdminLog,
-    AllowedDomain,
-    CaptchaSession,
     DailyChatCount,
     GiftAirdrop,
     GiftAirdropBroadcast,
     GiftAirdropClaim,
     Group,
     GroupSettings,
-    ModerationAction,
-    RaidEvent,
     StarPayment,
     User,
-    Warning,
-    WordFilter,
 )
 
 
@@ -158,248 +151,6 @@ class GuardianRepository:
             group.is_active = is_active
             await self.session.flush()
 
-    async def update_setting(
-        self, group_id: int, admin_id: int, key: str, value: object
-    ) -> GroupSettings:
-        settings = await self.session.get(GroupSettings, group_id)
-        if settings is None:
-            raise ValueError(f"Group {group_id} is not registered")
-        if not hasattr(settings, key):
-            raise ValueError(f"Unknown setting key: {key}")
-
-        old_value = getattr(settings, key)
-        setattr(settings, key, value)
-        self.session.add(
-            AdminLog(
-                group_id=group_id,
-                admin_user_id=admin_id,
-                setting_key=key,
-                old_value=str(old_value) if old_value is not None else None,
-                new_value=str(value) if value is not None else None,
-            )
-        )
-        await self.session.flush()
-        return settings
-
-    async def add_warning(
-        self,
-        group_id: int,
-        user_id: int,
-        issued_by: int,
-        reason: str,
-        expiry_hours: int,
-    ) -> tuple[Warning, int]:
-        expires_at = datetime.now(timezone.utc) + timedelta(hours=expiry_hours)
-        warn = Warning(
-            group_id=group_id,
-            user_id=user_id,
-            issued_by=issued_by,
-            reason=reason[:512],
-            is_active=True,
-            expires_at=expires_at,
-        )
-        self.session.add(warn)
-        await self.session.flush()
-        count = await self.count_active_warnings(group_id, user_id)
-        return warn, count
-
-    async def count_active_warnings(self, group_id: int, user_id: int) -> int:
-        now = datetime.now(timezone.utc)
-        stmt = select(func.count(Warning.id)).where(
-            Warning.group_id == group_id,
-            Warning.user_id == user_id,
-            Warning.is_active.is_(True),
-            Warning.expires_at > now,
-        )
-        result = await self.session.execute(stmt)
-        return int(result.scalar_one() or 0)
-
-    async def list_active_warnings(self, group_id: int, user_id: int) -> list[Warning]:
-        now = datetime.now(timezone.utc)
-        stmt = (
-            select(Warning)
-            .where(
-                Warning.group_id == group_id,
-                Warning.user_id == user_id,
-                Warning.is_active.is_(True),
-                Warning.expires_at > now,
-            )
-            .order_by(Warning.created_at.asc())
-        )
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
-
-    async def reset_warnings(self, group_id: int, user_id: int) -> int:
-        stmt = (
-            update(Warning)
-            .where(
-                Warning.group_id == group_id,
-                Warning.user_id == user_id,
-                Warning.is_active.is_(True),
-            )
-            .values(is_active=False)
-        )
-        result = await self.session.execute(stmt)
-        return int(result.rowcount or 0)
-
-    async def deactivate_warning(self, group_id: int, warning_id: int) -> bool:
-        stmt = (
-            update(Warning)
-            .where(
-                Warning.group_id == group_id,
-                Warning.id == warning_id,
-                Warning.is_active.is_(True),
-            )
-            .values(is_active=False)
-        )
-        result = await self.session.execute(stmt)
-        return (result.rowcount or 0) > 0
-
-    async def list_word_filters(self, group_id: int) -> list[WordFilter]:
-        stmt = (
-            select(WordFilter)
-            .where(WordFilter.group_id == group_id)
-            .order_by(WordFilter.pattern.asc())
-        )
-        return list((await self.session.execute(stmt)).scalars().all())
-
-    async def add_word_filter(
-        self, group_id: int, pattern: str, action: str, added_by: int
-    ) -> WordFilter:
-        normalized = pattern.strip().lower()[:128]
-        now = datetime.now(timezone.utc)
-        stmt = self._upsert_stmt(WordFilter).values(
-            group_id=group_id,
-            pattern=normalized,
-            action=action,
-            added_by=added_by,
-            created_at=now,
-        )
-        stmt = stmt.on_conflict_do_update(
-            index_elements=[WordFilter.group_id, WordFilter.pattern],
-            set_={"action": action},
-        )
-        await self.session.execute(stmt)
-        res = await self.session.execute(
-            select(WordFilter)
-            .where(WordFilter.group_id == group_id, WordFilter.pattern == normalized)
-            .execution_options(populate_existing=True)
-        )
-        return res.scalar_one()
-
-    async def remove_word_filter(self, group_id: int, pattern: str) -> bool:
-        result = await self.session.execute(
-            delete(WordFilter).where(
-                WordFilter.group_id == group_id,
-                WordFilter.pattern == pattern.strip().lower(),
-            )
-        )
-        return (result.rowcount or 0) > 0
-
-    async def list_allowed_domains(self, group_id: int) -> list[str]:
-        stmt = (
-            select(AllowedDomain.domain)
-            .where(AllowedDomain.group_id == group_id)
-            .order_by(AllowedDomain.domain.asc())
-        )
-        return list((await self.session.execute(stmt)).scalars().all())
-
-    async def add_allowed_domain(self, group_id: int, domain: str, added_by: int) -> None:
-        normalized = domain.strip().lower().lstrip(".")[:253]
-        now = datetime.now(timezone.utc)
-        stmt = self._upsert_stmt(AllowedDomain).values(
-            group_id=group_id,
-            domain=normalized,
-            added_by=added_by,
-            created_at=now,
-        )
-        stmt = stmt.on_conflict_do_nothing(
-            index_elements=[AllowedDomain.group_id, AllowedDomain.domain]
-        )
-        await self.session.execute(stmt)
-
-    async def remove_allowed_domain(self, group_id: int, domain: str) -> bool:
-        normalized = domain.strip().lower().lstrip(".")
-        result = await self.session.execute(
-            delete(AllowedDomain).where(
-                AllowedDomain.group_id == group_id,
-                AllowedDomain.domain == normalized,
-            )
-        )
-        return (result.rowcount or 0) > 0
-
-    async def record_moderation_action(
-        self,
-        group_id: int,
-        target_user_id: int,
-        admin_user_id: int,
-        action: str,
-        reason: str,
-        module: str = "manual",
-        duration_sec: int | None = None,
-    ) -> ModerationAction:
-        entry = ModerationAction(
-            group_id=group_id,
-            target_user_id=target_user_id,
-            admin_user_id=admin_user_id,
-            action=action,
-            reason=reason[:512],
-            module=module,
-            duration_sec=duration_sec,
-        )
-        self.session.add(entry)
-        await self.session.flush()
-        return entry
-
-    async def record_raid_event(
-        self,
-        group_id: int,
-        join_count: int,
-        window_sec: int,
-        lockdown_until: datetime,
-        triggered_captcha: bool,
-    ) -> RaidEvent:
-        event = RaidEvent(
-            group_id=group_id,
-            join_count=join_count,
-            window_sec=window_sec,
-            lockdown_until=lockdown_until,
-            triggered_captcha=triggered_captcha,
-        )
-        self.session.add(event)
-        await self.session.flush()
-        return event
-
-    async def create_captcha_session(
-        self,
-        group_id: int,
-        user_id: int,
-        token: str,
-        timeout_sec: int,
-        prompt_message_id: int | None = None,
-    ) -> CaptchaSession:
-        await self.session.execute(
-            update(CaptchaSession)
-            .where(
-                CaptchaSession.group_id == group_id,
-                CaptchaSession.user_id == user_id,
-                CaptchaSession.status == "pending",
-            )
-            .values(status="superseded")
-        )
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=timeout_sec)
-        session = CaptchaSession(
-            group_id=group_id,
-            user_id=user_id,
-            token=token,
-            prompt_message_id=prompt_message_id,
-            status="pending",
-            expires_at=expires_at,
-        )
-        self.session.add(session)
-        await self.session.flush()
-        return session
-
     async def add_stars(self, group_id: int, amount: int) -> int:
         delta = max(0, int(amount))
         res = await self.session.execute(
@@ -476,6 +227,98 @@ class GuardianRepository:
         )
         return list((await self.session.execute(stmt)).scalars().all())
 
+    async def get_group_leaderboard(
+        self, group_id: int, limit: int = 10
+    ) -> tuple[list[dict[str, object]], int]:
+        """Returns (top_entries, total_ranked_members) across non-race UTC daily counters."""
+        capped = max(1, min(limit, 25))
+        total_expr = func.sum(DailyChatCount.message_count).label("total_msgs")
+        last_id_expr = func.max(DailyChatCount.id).label("last_id")
+        stmt = (
+            select(
+                DailyChatCount.user_id,
+                total_expr,
+                func.max(DailyChatCount.username).label("dc_username"),
+                func.max(DailyChatCount.first_name).label("dc_first_name"),
+                last_id_expr,
+            )
+            .where(
+                DailyChatCount.group_id == group_id,
+                ~DailyChatCount.day_key.startswith("t:"),
+            )
+            .group_by(DailyChatCount.user_id)
+            .order_by(total_expr.desc(), last_id_expr.asc())
+            .limit(capped)
+        )
+        rows = (await self.session.execute(stmt)).all()
+
+        total_stmt = select(func.count(func.distinct(DailyChatCount.user_id))).where(
+            DailyChatCount.group_id == group_id,
+            ~DailyChatCount.day_key.startswith("t:"),
+        )
+        total_members = int((await self.session.execute(total_stmt)).scalar_one() or 0)
+
+        user_ids = [int(r[0]) for r in rows]
+        users_by_id: dict[int, User] = {}
+        if user_ids:
+            u_rows = (
+                await self.session.execute(
+                    select(User).where(User.user_id.in_(user_ids))
+                )
+            ).scalars().all()
+            users_by_id = {int(u.user_id): u for u in u_rows}
+
+        entries: list[dict[str, object]] = []
+        for uid, msgs, dc_uname, dc_fname, _ in rows:
+            u = users_by_id.get(int(uid))
+            entries.append(
+                {
+                    "user_id": int(uid),
+                    "username": (u.username if u else dc_uname),
+                    "first_name": (u.first_name if u else dc_fname) or f"User {uid}",
+                    "message_count": int(msgs or 0),
+                }
+            )
+        return entries, max(total_members, len(entries))
+
+    async def get_member_group_standing(
+        self, group_id: int, user_id: int
+    ) -> tuple[int | None, int, int]:
+        """Returns (rank_1_based_or_none, messages_sent, total_ranked_members)."""
+        user_stmt = select(func.coalesce(func.sum(DailyChatCount.message_count), 0)).where(
+            DailyChatCount.group_id == group_id,
+            DailyChatCount.user_id == user_id,
+            ~DailyChatCount.day_key.startswith("t:"),
+        )
+        user_msgs = int((await self.session.execute(user_stmt)).scalar_one() or 0)
+
+        total_stmt = select(func.count(func.distinct(DailyChatCount.user_id))).where(
+            DailyChatCount.group_id == group_id,
+            ~DailyChatCount.day_key.startswith("t:"),
+        )
+        total_members = int((await self.session.execute(total_stmt)).scalar_one() or 0)
+        if user_msgs <= 0:
+            return None, 0, total_members
+
+        sub = (
+            select(
+                DailyChatCount.user_id.label("uid"),
+                func.sum(DailyChatCount.message_count).label("cnt"),
+            )
+            .where(
+                DailyChatCount.group_id == group_id,
+                ~DailyChatCount.day_key.startswith("t:"),
+            )
+            .group_by(DailyChatCount.user_id)
+            .subquery()
+        )
+        ahead_stmt = select(func.count()).select_from(sub).where(
+            (sub.c.cnt > user_msgs) | ((sub.c.cnt == user_msgs) & (sub.c.uid < user_id))
+        )
+        ahead = int((await self.session.execute(ahead_stmt)).scalar_one() or 0)
+        rank = ahead + 1
+        return rank, user_msgs, max(total_members, rank)
+
     async def count_users(self) -> int:
         res = await self.session.execute(select(func.count(User.user_id)))
         return int(res.scalar_one() or 0)
@@ -488,18 +331,6 @@ class GuardianRepository:
             .limit(max(1, min(limit, 50)))
         )
         return list((await self.session.execute(stmt)).scalars().all())
-
-    async def list_recent_moderation_logs(
-        self, limit: int = 15
-    ) -> list[tuple[ModerationAction, str | None]]:
-        stmt = (
-            select(ModerationAction, Group.title)
-            .outerjoin(Group, ModerationAction.group_id == Group.group_id)
-            .order_by(ModerationAction.created_at.desc(), ModerationAction.id.desc())
-            .limit(max(1, min(limit, 40)))
-        )
-        rows = (await self.session.execute(stmt)).all()
-        return [(action, title) for action, title in rows]
 
     async def record_star_payment(
         self,
@@ -570,6 +401,7 @@ class GuardianRepository:
         code: str,
         creator_id: int,
         creator_username: str | None,
+        host_name: str | None = None,
         gift_id: str | None,
         gift_label: str,
         gift_cost: int,
@@ -586,10 +418,12 @@ class GuardianRepository:
         charge_id: str | None = None,
     ) -> GiftAirdrop:
         now = datetime.now(timezone.utc)
+        clean_host = host_name.strip()[:64] if host_name and host_name.strip() else None
         drop = GiftAirdrop(
             code=code[:32],
             creator_id=creator_id,
             creator_username=creator_username[:64] if creator_username else None,
+            host_name=clean_host,
             gift_id=gift_id[:64] if gift_id else None,
             gift_label=gift_label[:64],
             gift_cost=max(1, int(gift_cost)),
@@ -600,7 +434,7 @@ class GuardianRepository:
             fee_stars=max(0, int(fee_stars)),
             total_stars=max(0, int(total_stars)),
             is_active=True,
-            duration_sec=max(60, int(duration_sec)),
+            duration_sec=max(30, int(duration_sec)),
             ends_at=ends_at,
             required_chat_id=required_chat_id,
             required_chat_title=required_chat_title[:255] if required_chat_title else None,
@@ -874,101 +708,3 @@ class GuardianRepository:
         await self.session.flush()
         drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
         return "ok", int(drop.claimed_slots) if drop else 0
-
-    async def try_claim_airdrop_slot(
-        self,
-        airdrop_id: int,
-        user_id: int,
-        username: str | None = None,
-        first_name: str | None = None,
-    ) -> tuple[str, int, int]:
-        """Atomically reserves one airdrop slot. Returns (status, claimed_slots, total_slots)."""
-        drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
-        if drop is None:
-            return "not_found", 0, 0
-        existing = (
-            await self.session.execute(
-                select(GiftAirdropClaim).where(
-                    GiftAirdropClaim.airdrop_id == airdrop_id,
-                    GiftAirdropClaim.user_id == user_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is not None:
-            return "already_claimed", int(drop.claimed_slots), int(drop.total_slots)
-
-        res = await self.session.execute(
-            update(GiftAirdrop)
-            .where(
-                GiftAirdrop.id == airdrop_id,
-                GiftAirdrop.is_active.is_(True),
-                GiftAirdrop.claimed_slots < GiftAirdrop.total_slots,
-            )
-            .values(claimed_slots=GiftAirdrop.claimed_slots + 1)
-        )
-        if (res.rowcount or 0) == 0:
-            drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
-            return (
-                "ended",
-                int(drop.claimed_slots) if drop else 0,
-                int(drop.total_slots) if drop else 0,
-            )
-
-        try:
-            async with self.session.begin_nested():
-                self.session.add(
-                    GiftAirdropClaim(
-                        airdrop_id=airdrop_id,
-                        user_id=user_id,
-                        username=username[:64] if username else None,
-                        first_name=first_name[:64] if first_name else None,
-                    )
-                )
-                await self.session.flush()
-        except IntegrityError:
-            await self.session.execute(
-                update(GiftAirdrop)
-                .where(
-                    GiftAirdrop.id == airdrop_id,
-                    GiftAirdrop.claimed_slots > 0,
-                )
-                .values(claimed_slots=GiftAirdrop.claimed_slots - 1)
-            )
-            drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
-            return (
-                "already_claimed",
-                int(drop.claimed_slots) if drop else 0,
-                int(drop.total_slots) if drop else 0,
-            )
-
-        drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
-        if drop and drop.claimed_slots >= drop.total_slots:
-            drop.is_active = False
-            await self.session.flush()
-        return (
-            "ok",
-            int(drop.claimed_slots) if drop else 0,
-            int(drop.total_slots) if drop else 0,
-        )
-
-    async def rollback_airdrop_claim(self, airdrop_id: int, user_id: int) -> None:
-        del_res = await self.session.execute(
-            delete(GiftAirdropClaim).where(
-                GiftAirdropClaim.airdrop_id == airdrop_id,
-                GiftAirdropClaim.user_id == user_id,
-            )
-        )
-        if (del_res.rowcount or 0) > 0:
-            await self.session.execute(
-                update(GiftAirdrop)
-                .where(
-                    GiftAirdrop.id == airdrop_id,
-                    GiftAirdrop.claimed_slots > 0,
-                )
-                .values(
-                    claimed_slots=GiftAirdrop.claimed_slots - 1,
-                    is_active=True,
-                )
-            )
-            await self.session.flush()
-

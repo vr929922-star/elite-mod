@@ -1,14 +1,3 @@
-export type NavView =
-  | 'overview'
-  | 'sandbox'
-  | 'settings'
-  | 'database'
-  | 'code'
-  | 'tests'
-  | 'deploy';
-
-export type PunishmentAction = 'warn' | 'mute' | 'kick' | 'ban' | 'delete';
-
 export type UserRole = 'owner' | 'admin' | 'trusted' | 'member';
 
 export interface SimUser {
@@ -24,80 +13,7 @@ export interface GroupSettings {
   groupTitle: string;
   groupUsername: string;
   memberCount: number;
-  logChannelId: string;
-  antiLinkEnabled: boolean;
-  antiLinkAction: PunishmentAction;
-  antiSpamEnabled: boolean;
-  antiSpamRepeatThreshold: number;
-  antiSpamMaxMentions: number;
-  antiSpamAction: PunishmentAction;
-  antiFloodEnabled: boolean;
-  antiFloodLimit: number;
-  antiFloodWindowSec: number;
-  antiFloodAction: PunishmentAction;
-  antiRaidEnabled: boolean;
-  antiRaidJoinThreshold: number;
-  antiRaidWindowSec: number;
-  antiRaidLockdownMinutes: number;
-  antiRaidEnableCaptcha: boolean;
-  summaryCooldownSec: number;
-  lockdownActive: boolean;
-  lockdownUntil: number | null;
-  chatLocked: boolean;
-  captchaEnabled: boolean;
-  captchaTimeoutSec: number;
-  warnThreshold: number;
-  warnExpiryHours: number;
-  warnOverflowAction: PunishmentAction;
-  muteDurationMinutes: number;
-  welcomeEnabled: boolean;
-  welcomeMessage: string;
-  goodbyeEnabled: boolean;
-  goodbyeMessage: string;
-  rulesText: string;
-  allowedDomains: string[];
-  wordFilters: { word: string; action: PunishmentAction }[];
-}
-
-export interface WarningRecord {
-  id: number;
-  groupId: number;
-  userId: number;
-  reason: string;
-  issuedBy: number;
-  issuedAt: number;
-  expiresAt: number;
-}
-
-export interface ActiveRestriction {
-  groupId: number;
-  userId: number;
-  type: 'mute' | 'ban';
-  reason: string;
-  until: number | null;
-}
-
-export interface CaptchaSession {
-  id: string;
-  groupId: number;
-  userId: number;
-  username: string;
-  token: string;
-  createdAt: number;
-  expiresAt: number;
-  status: 'pending' | 'verified' | 'expired';
-}
-
-export interface ModerationLogEntry {
-  id: number;
-  groupId: number;
-  userId: number;
-  username: string | null;
-  action: string;
-  reason: string;
-  adminId: number;
-  adminLabel: string;
-  timestamp: number;
+  starBalance: number;
 }
 
 export interface ChatMessage {
@@ -124,7 +40,7 @@ export interface ChatMessage {
 export interface GiveawayEvent {
   id: string;
   groupId: number;
-  mode?: 'still' | 'race';
+  mode: 'still' | 'race';
   prize: string;
   holdDurationSec: number;
   endsAt: number;
@@ -145,7 +61,9 @@ export interface DailyGiveawayConfig {
   giftCostStars: number;
   comment: string;
   configuredBy: number;
-  lastPayoutDay: string | null;
+  startedAt: number;
+  endsAt: number;
+  raceMarker: string;
 }
 
 export interface RepoFile {
@@ -180,14 +98,4 @@ export interface SchemaTable {
   columns: SchemaColumn[];
   indexes: string[];
   modelFile: string;
-}
-
-export interface TestCaseResult {
-  id: string;
-  suite: string;
-  name: string;
-  requirement: string;
-  passed: boolean;
-  durationMs: number;
-  detail: string;
 }

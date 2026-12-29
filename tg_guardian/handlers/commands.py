@@ -1,43 +1,43 @@
 from __future__ import annotations
 
-import html
+import asyncio
 import time
-from collections import defaultdict, deque
 from pathlib import Path
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
 )
-from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import get_settings
 from database.repositories import GuardianRepository
-from modules.summary.service import ChatSummaryService, SummaryAIError, SummaryEntry
+from modules.giveaway.daily_stars import (
+    format_race_remaining,
+    parse_race_end_ts,
+    utc_day_key,
+)
 from utils.auto_delete import schedule_auto_delete
+from utils.rank_cards import (
+    fetch_avatars_map,
+    fetch_user_avatar_bytes,
+    render_daily_race_top10_png,
+    render_group_leaderboard_png,
+    render_member_rank_card_png,
+    render_no_active_daily_race_png,
+)
 
 router = Router(name="commands")
 
 START_BANNER_PATH = Path(__file__).resolve().parent.parent / "assets" / "start_banner.mp4"
 _START_BANNER_FILE_ID: str | None = None
 _CACHED_BOT_USERNAME: str | None = None
-
-# Lightweight per-group message buffer for /summary (keeps last 200 messages in RAM)
-SUMMARY_BUFFERS: dict[int, deque[SummaryEntry]] = defaultdict(lambda: deque(maxlen=200))
-USER_LAST_SEEN: dict[tuple[int, int], float] = {}
-_summary_svc = ChatSummaryService()
-
-
-def record_summary_message(group_id: int, user_id: int, sender_name: str, text: str) -> None:
-    now = time.time()
-    SUMMARY_BUFFERS[group_id].append(SummaryEntry(sender_name=sender_name, text=text, timestamp=now))
-    USER_LAST_SEEN[(group_id, user_id)] = now
 
 
 async def _reply_cmd(message: Message, text: str, is_admin: bool = False) -> Message:
@@ -68,9 +68,9 @@ async def _get_bot_username(bot) -> str | None:
 
 def _build_start_caption() -> str:
     return (
-        "<b>Welcome to Elite Moderation</b>\n"
-        "Everything in one place for your group chat\n\n"
-        "<blockquote>⭐ <b>Star Gifts</b> · 🎁 <b>Giveaways</b> · 🛡 <b>Moderation</b>\n"
+        "<b>Welcome to Elite Gifts &amp; Giveaways</b>\n"
+        "Everything in one place for Telegram Star gifts &amp; group giveaways\n\n"
+        "<blockquote>⭐ <b>Star Gifts</b> · 🎁 <b>Raffle Airdrops</b> · 🏆 <b>24h Daily Races</b>\n"
         "Sponsored by @comworldwide</blockquote>\n\n"
         "<i>Please choose an option below</i>"
     )
@@ -86,7 +86,7 @@ def _build_start_keyboard(
         ],
         [
             InlineKeyboardButton(text="🚀 Live Giveaway", callback_data="start:giveaway"),
-            InlineKeyboardButton(text="⭐ Daily Giveaway", callback_data="start:daily"),
+            InlineKeyboardButton(text="⭐ Daily Race", callback_data="start:daily"),
         ],
         [
             InlineKeyboardButton(text="📌 Pick Group", callback_data="start:pickgc"),
@@ -97,7 +97,7 @@ def _build_start_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🛡 Add to a Group",
+                    text="🎁 Add to a Group",
                     url=f"https://t.me/{bot_username}?startgroup=true",
                 )
             ]
@@ -116,17 +116,22 @@ def _build_start_keyboard(
 
 def _dm_help_text() -> str:
     return (
-        "<b>@elitemoderationbot Commands</b>\n\n"
+        "<b>@elitemoderationbot — Gifts &amp; Giveaways</b>\n\n"
         "<b>Star Gifts (Anyone — DM)</b>\n"
-        "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\n\n"
-        "<b>Giveaways (DM)</b>\n"
+        "/sendgifts — Send Telegram Star gifts (up to 100⭐ per gift)\n"
+        "/airdrop — Timed raffle airdrop (custom timer) with optional Join gate\n\n"
+        "<b>Group Giveaways (Group Owners — DM)</b>\n"
         "/pickgc — Select connected group/channel\n"
-        "/giveaway — Live Staying Still or Chat Race event\n"
-        "/daily — Daily top-chatter giveaway &amp; balance\n"
-        "/airdrop — Timed raffle airdrop (2–15 min) with Join gate\n"
+        "/giveaway — Live Hold Still or Chat Race giveaway\n"
+        "/daily — 24-hour top-chatter giveaway &amp; Star vault\n"
         "/endgiveaway — Stop active live event\n\n"
+        "<b>In Any Group</b>\n"
+        "/dailyrace — Top 10 Daily Race PNG card (or inactive status)\n"
+        "/leaderboard — Top 10 group chatters PNG card\n"
+        "/rank — Member Rank Card PNG (yours or replied/tagged member)\n\n"
         "<b>Bot Owner</b>\n"
-        "/dashboard — Groups, Live Giveaways, People, Logs &amp; Payments\n\n"
+        "/dashboard — Live Giveaways, Groups, People &amp; Payments\n"
+        "/broadcast — Send an update to all users or connected groups\n\n"
         "<b>General</b>\n"
         "/start /help /cancel /id"
     )
@@ -206,11 +211,15 @@ async def cmd_start(
         await _send_start_card(message, message.from_user.id if message.from_user else None)
         return
 
+    bot_username = await _get_bot_username(message.bot)
+    dm_hint = (
+        f"Open @{bot_username} in DM to launch 24h daily races, timed airdrops, Hold Still games, or Star gifts."
+        if bot_username
+        else "Open my DM to launch 24h daily races, timed airdrops, Hold Still games, or Star gifts."
+    )
     await _reply_cmd(
         message,
-        "<b>Elite Moderation (@elitemoderationbot)</b>\n"
-        "Deterministic group moderation bot. Admins and owners are exempt from all restrictions.\n\n"
-        "Run /help for commands or /settings (admins) to configure protection.",
+        f"<b>Elite Gifts &amp; Giveaways</b>\n{dm_hint}\n\n<i>Admins and owners are excluded from chat giveaway wins.</i>",
         is_admin=is_admin,
     )
 
@@ -263,75 +272,20 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
         return
     await _reply_cmd(
         message,
-        "<b>@elitemoderationbot Group Commands</b>\n\n"
-        "<b>General</b>\n"
-        "/start /help /id /info /admins /rules /summary /report\n\n"
-        "<b>Moderation (Admins)</b>\n"
-        "/ban /dban /unban /mute /dmute /unmute /kick /promote /demote /warn /dwarn /warns /resetwarns /purge /pin /unpin\n\n"
-        "<b>Protection (Admins)</b>\n"
-        "/settings /setflood /antilink /antiflood /antispam /antiraid /captcha /setwarns /lock /unlock /locks /filters",
+        "<b>@elitemoderationbot — Gifts &amp; Giveaways</b>\n\n"
+        "<b>In Groups</b>\n"
+        "/dailyrace — Top 10 Daily Race PNG card\n"
+        "/leaderboard — Top 10 Group Leaderboard PNG card\n"
+        "/rank — Member Rank Card PNG (or reply/tag a member)\n"
+        "/start /help /id — Show giveaway info or chat/user IDs\n\n"
+        "<b>In Bot DM (Owners &amp; Members)</b>\n"
+        "/sendgifts — Send Telegram Star gifts (up to 100⭐)\n"
+        "/airdrop — Launch a timed raffle airdrop (custom time)\n"
+        "/giveaway — Start Hold Still or Chat Race giveaway\n"
+        "/daily — Start 24-hour top-chatter giveaway\n"
+        "/pickgc — Pick a connected group · /endgiveaway — Stop live event",
         is_admin=is_admin,
     )
-
-
-@router.message(Command("summary"))
-async def cmd_summary(
-    message: Message, session: AsyncSession, redis: Redis | None = None
-) -> None:
-    if message.chat.type == "private" or not message.from_user:
-        await message.reply("Use /summary inside a Telegram group.")
-        return
-    repo = GuardianRepository(session)
-    cfg = await repo.get_or_create_group_settings(
-        message.chat.id,
-        message.chat.title or "Group",
-        message.chat.username,
-        sync_username=True,
-    )
-    _summary_svc.redis = redis
-    existing_msg_id = await _summary_svc.acquire_cooldown(
-        message.chat.id, message.message_id, cfg.summary_cooldown_sec
-    )
-    if existing_msg_id is not None:
-        await message.reply(
-            f"A summary was already posted recently. Check above to avoid flooding ({cfg.summary_cooldown_sec}s cooldown).",
-            reply_to_message_id=existing_msg_id,
-        )
-        return
-    entries = list(SUMMARY_BUFFERS.get(message.chat.id, ()))
-    since_ts = USER_LAST_SEEN.get((message.chat.id, message.from_user.id), time.time() - 3600)
-    app_settings = get_settings()
-    try:
-        await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
-    except TelegramAPIError:
-        pass
-    async def _safe_send(reply_text: str) -> None:
-        try:
-            await message.reply(reply_text)
-        except TelegramAPIError as reply_exc:
-            if "not found" in str(reply_exc).lower():
-                await message.answer(reply_text)
-            else:
-                raise
-
-    try:
-        text = await _summary_svc.summarize_with_ai(
-            entries,
-            since_ts=since_ts,
-            api_key=app_settings.gemini_api_key.get_secret_value(),
-            model=app_settings.gemini_model,
-            until_ts=time.time(),
-            groq_api_key=app_settings.groq_api_key.get_secret_value(),
-            groq_model=app_settings.groq_model,
-            openrouter_api_key=app_settings.openrouter_api_key.get_secret_value(),
-            openrouter_model=app_settings.openrouter_model,
-        )
-    except SummaryAIError as exc:
-        await _summary_svc.release_cooldown(message.chat.id)
-        await _safe_send(str(exc))
-        return
-    await _safe_send(text)
-    USER_LAST_SEEN[(message.chat.id, message.from_user.id)] = time.time()
 
 
 async def _resolve_lookup_user(
@@ -372,18 +326,21 @@ async def _resolve_lookup_user(
                 except TelegramAPIError:
                     pass
             return None
-        if tok.lstrip("-").isdigit():
+        if tok.isdigit():
             uid = int(tok)
-            if message.chat.type in {"group", "supergroup"}:
-                try:
-                    member = await message.bot.get_chat_member(message.chat.id, uid)
-                    return member.user.id, member.user.first_name, member.user.username
-                except TelegramAPIError:
-                    pass
-            db_user = await repo.get_user_by_id(uid)
-            if db_user:
-                return db_user.user_id, db_user.first_name, db_user.username
-            return uid, f"User {uid}", None
+            if uid > 0:
+                if message.chat.type in {"group", "supergroup"}:
+                    try:
+                        member = await message.bot.get_chat_member(message.chat.id, uid)
+                        return member.user.id, member.user.first_name, member.user.username
+                    except TelegramAPIError:
+                        pass
+                db_user = await repo.get_user_by_id(uid)
+                if db_user:
+                    return db_user.user_id, db_user.first_name, db_user.username
+                return uid, f"User {uid}", None
+            return None
+        return None
     if message.from_user:
         return message.from_user.id, message.from_user.first_name, message.from_user.username
     return None
@@ -409,77 +366,134 @@ async def cmd_id(
     )
 
 
-@router.message(Command("info"))
-async def cmd_info(
-    message: Message, session: AsyncSession, is_admin: bool = False
-) -> None:
-    resolved = await _resolve_lookup_user(message, session)
-    if not resolved:
-        await _reply_cmd(
-            message,
-            "Could not find that user. Reply to their message or pass their numeric user ID.",
-            is_admin=is_admin,
-        )
+@router.message(Command("dailyrace"))
+async def cmd_dailyrace(message: Message, session: AsyncSession) -> None:
+    if message.chat.type not in {"group", "supergroup"}:
+        await message.reply("Run <code>/dailyrace</code> inside a group chat where the bot is added.")
         return
-    uid, fname, uname = resolved
+
     repo = GuardianRepository(session)
-    warn_count = await repo.count_active_warnings(message.chat.id, uid)
-    mention = (
-        f"@{html.escape(uname)}"
-        if uname
-        else f'<a href="tg://user?id={uid}">{html.escape(fname)}</a>'
-    )
-    handle = f"@{html.escape(uname)}" if uname else "None"
-    await _reply_cmd(
-        message,
-        f"<b>User Information</b>\n"
-        f"<b>User:</b> {mention}\n"
-        f"<b>Username:</b> {handle}\n"
-        f"<b>ID:</b> <code>{uid}</code>\n"
-        f"<b>Active Warnings:</b> {warn_count}",
-        is_admin=is_admin,
-    )
-
-
-@router.message(Command("admins"))
-async def cmd_admins(message: Message, is_admin: bool = False) -> None:
-    if message.chat.type == "private":
-        await message.reply("Use /admins inside a Telegram group.")
-        return
-    try:
-        admins = await message.bot.get_chat_administrators(message.chat.id)
-    except TelegramAPIError as exc:
-        await _reply_cmd(message, f"Could not fetch administrators: {html.escape(str(exc))}", is_admin=is_admin)
-        return
-    lines = ["<b>Group Administrators</b>"]
-    for member in admins:
-        user = member.user
-        role = "Owner" if member.status == "creator" else "Admin"
-        label = (
-            f"@{html.escape(user.username)}"
-            if user.username
-            else f'<a href="tg://user?id={user.id}">{html.escape(user.first_name)}</a>'
-        )
-        lines.append(f"• {label} — {role}")
-    await _reply_cmd(message, "\n".join(lines), is_admin=is_admin)
-
-
-@router.message(Command("rules"))
-async def cmd_rules(
-    message: Message, session: AsyncSession, is_admin: bool = False
-) -> None:
-    if message.chat.type == "private":
-        await message.reply("Use /rules inside a Telegram group.")
-        return
-    repo = GuardianRepository(session)
+    group_title = message.chat.title or "Group"
+    group_username = message.chat.username
     settings = await repo.get_or_create_group_settings(
         message.chat.id,
-        message.chat.title or "Group",
-        message.chat.username,
+        group_title,
+        group_username,
         sync_username=True,
     )
-    await _reply_cmd(
-        message,
-        f"<b>Group Rules</b>\n\n{html.escape(settings.rules_text)}",
-        is_admin=is_admin,
+
+    marker = (settings.daily_last_payout_day or "").strip()
+    is_active = bool(settings.daily_giveaway_enabled)
+    end_ts = parse_race_end_ts(marker)
+    if end_ts is not None and end_ts <= int(time.time()):
+        is_active = False
+
+    if not is_active:
+        png = await asyncio.to_thread(
+            render_no_active_daily_race_png,
+            group_title=group_title,
+            group_username=group_username,
+        )
+        await message.reply_photo(BufferedInputFile(png, filename="daily_race.png"))
+        return
+
+    if marker.startswith("t:"):
+        race_key = marker
+    elif marker.startswith("r:") and len(marker) > 2:
+        race_key = marker[2:]
+    else:
+        race_key = utc_day_key()
+
+    raw_rows = await repo.get_top_chatters(message.chat.id, race_key, limit=10)
+    entries = [
+        {
+            "user_id": int(r.user_id),
+            "username": r.username,
+            "first_name": r.first_name,
+            "message_count": int(r.message_count),
+        }
+        for r in raw_rows[:10]
+    ]
+    avatars = await fetch_avatars_map(message.bot, [int(e["user_id"]) for e in entries])
+    time_left = format_race_remaining(marker)
+    png = await asyncio.to_thread(
+        render_daily_race_top10_png,
+        group_title=group_title,
+        group_username=group_username,
+        gift_label=settings.daily_gift_label,
+        top_n=int(settings.daily_top_n or 5),
+        time_left_label=time_left,
+        entries=entries,
+        avatars=avatars,
     )
+    await message.reply_photo(BufferedInputFile(png, filename="daily_race.png"))
+
+
+@router.message(Command("leaderboard"))
+async def cmd_leaderboard(message: Message, session: AsyncSession) -> None:
+    if message.chat.type not in {"group", "supergroup"}:
+        await message.reply("Run <code>/leaderboard</code> inside a group chat where the bot is added.")
+        return
+
+    repo = GuardianRepository(session)
+    group_title = message.chat.title or "Group"
+    group_username = message.chat.username
+    await repo.get_or_create_group_settings(
+        message.chat.id,
+        group_title,
+        group_username,
+        sync_username=True,
+    )
+
+    entries, total_members = await repo.get_group_leaderboard(message.chat.id, limit=10)
+    avatars = await fetch_avatars_map(message.bot, [int(e["user_id"]) for e in entries])
+    png = await asyncio.to_thread(
+        render_group_leaderboard_png,
+        group_title=group_title,
+        group_username=group_username,
+        total_members=total_members,
+        entries=entries,
+        avatars=avatars,
+    )
+    await message.reply_photo(BufferedInputFile(png, filename="leaderboard.png"))
+
+
+@router.message(Command("rank"))
+async def cmd_rank(message: Message, session: AsyncSession) -> None:
+    if message.chat.type not in {"group", "supergroup"}:
+        await message.reply("Run <code>/rank</code> inside a group chat where the bot is added.")
+        return
+
+    resolved = await _resolve_lookup_user(message, session)
+    if not resolved:
+        await message.reply("Could not find that member in this group.")
+        return
+
+    target_id, first_name, username = resolved
+    repo = GuardianRepository(session)
+    group_title = message.chat.title or "Group"
+    group_username = message.chat.username
+    await repo.get_or_create_group_settings(
+        message.chat.id,
+        group_title,
+        group_username,
+        sync_username=True,
+    )
+
+    rank_pos, msg_count, total_members = await repo.get_member_group_standing(
+        message.chat.id, target_id
+    )
+    avatar_bytes = await fetch_user_avatar_bytes(message.bot, target_id)
+    png = await asyncio.to_thread(
+        render_member_rank_card_png,
+        group_title=group_title,
+        group_username=group_username,
+        user_id=target_id,
+        first_name=first_name or f"User {target_id}",
+        username=username,
+        rank=rank_pos,
+        messages_sent=msg_count,
+        total_members=total_members,
+        avatar_bytes=avatar_bytes,
+    )
+    await message.reply_photo(BufferedInputFile(png, filename="rank_card.png"))

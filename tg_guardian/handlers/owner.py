@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import html
+import logging
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from aiogram import F, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,7 +17,26 @@ from database.repositories import GuardianRepository
 from modules.giveaway.daily_stars import format_race_remaining
 from modules.giveaway.service import giveaway_service
 
+logger = logging.getLogger("elitemoderationbot.owner")
 router = Router(name="owner")
+
+# {owner_user_id: {"step": "compose"|"confirm", "mode": "copy"|"text", ...}}
+OWNER_BROADCAST_WIZARD: dict[int, dict[str, object]] = {}
+_BROADCAST_TASKS: set[asyncio.Task[object]] = set()
+
+
+def clear_owner_broadcast(user_id: int) -> bool:
+    return OWNER_BROADCAST_WIZARD.pop(user_id, None) is not None
+
+
+async def cancel_broadcast_tasks() -> None:
+    tasks = list(_BROADCAST_TASKS)
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        with suppress(asyncio.CancelledError):
+            await task
+    _BROADCAST_TASKS.clear()
 
 
 def _is_bot_owner(user_id: int | None) -> bool:
@@ -47,64 +69,56 @@ def _fmt_remaining(ends_at: datetime | None) -> str:
     return f"{secs}s"
 
 
-def _dashboard_nav_keyboard(active_tab: str = "groups", groups_rows=None) -> InlineKeyboardMarkup:
+def _dashboard_nav_keyboard(active_tab: str = "giveaways") -> InlineKeyboardMarkup:
     def _lbl(key: str, text: str) -> str:
         return f"• {text} •" if active_tab == key else text
 
     rows: list[list[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton(text=_lbl("groups", "🛡 Groups"), callback_data="owner:tab:groups"),
             InlineKeyboardButton(text=_lbl("giveaways", "🎁 Live"), callback_data="owner:tab:giveaways"),
+            InlineKeyboardButton(text=_lbl("groups", "👥 Groups"), callback_data="owner:tab:groups"),
         ],
         [
             InlineKeyboardButton(text=_lbl("people", "👤 People"), callback_data="owner:tab:people"),
-            InlineKeyboardButton(text=_lbl("logs", "📋 Logs"), callback_data="owner:tab:logs"),
-        ],
-        [
             InlineKeyboardButton(text=_lbl("payments", "💰 Payments"), callback_data="owner:tab:payments"),
         ],
+        [
+            InlineKeyboardButton(text="📣 Broadcast Update", callback_data="owner:broadcast"),
+            InlineKeyboardButton(text="🔄 Refresh", callback_data=f"owner:tab:{active_tab}"),
+        ],
     ]
-    if active_tab == "groups" and groups_rows:
-        for group, cfg in groups_rows[:6]:
-            short_title = (group.title or "Group")[:18]
-            lock_label = f"🔓 Unlock {short_title}" if cfg.chat_locked else f"🔒 Lock {short_title}"
-            rows.append(
-                [InlineKeyboardButton(text=lock_label, callback_data=f"owner:lock:{group.group_id}")]
-            )
-    rows.append([InlineKeyboardButton(text="🔄 Refresh", callback_data=f"owner:tab:{active_tab}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _render_groups_tab(rows) -> tuple[str, InlineKeyboardMarkup]:
     if not rows:
         text = (
-            "🛡 <b>Owner Dashboard — @elitemoderationbot</b>\n\n"
+            "👥 <b>Owner Dashboard — Connected Groups</b>\n\n"
             "No groups connected yet.\n"
-            "Add me as admin in a group to register it."
+            "Add me as admin in a group to host daily races and live giveaways."
         )
-        return text, _dashboard_nav_keyboard("groups", rows)
+        return text, _dashboard_nav_keyboard("groups")
 
     lines = [
-        "🛡 <b>Owner Dashboard — Groups</b>",
+        "👥 <b>Owner Dashboard — Connected Groups</b>",
         f"Total Groups: <b>{len(rows)}</b>\n",
     ]
     for idx, (group, cfg) in enumerate(rows, start=1):
-        if group.username:
-            handle_link = f"@{html.escape(group.username)}"
-        else:
-            handle_link = "Private Group"
+        handle_link = f"@{html.escape(group.username)}" if group.username else "Private Group"
         live = giveaway_service.get_active(group.group_id) is not None
-        status_parts = ["Locked" if cfg.chat_locked else "Open"]
+        status_parts: list[str] = []
         if live:
             status_parts.append("🎁 Live Event")
         if cfg.daily_giveaway_enabled:
-            status_parts.append("📅 Daily Active")
+            status_parts.append("📅 24h Daily Race")
+        if not status_parts:
+            status_parts.append("Idle")
         lines.append(
             f"{idx}. <b>{html.escape(group.title)}</b> ({handle_link})\n"
             f"   • <b>ID:</b> <code>{group.group_id}</code> · <b>Vault:</b> {cfg.star_balance}⭐\n"
-            f"   • <b>Status:</b> {' · '.join(status_parts)}"
+            f"   • <b>Activity:</b> {' · '.join(status_parts)}"
         )
-    return "\n".join(lines), _dashboard_nav_keyboard("groups", rows)
+    return "\n".join(lines), _dashboard_nav_keyboard("groups")
 
 
 async def _render_people_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
@@ -132,30 +146,6 @@ async def _render_people_tab(repo: GuardianRepository) -> tuple[str, InlineKeybo
     return "\n".join(lines), _dashboard_nav_keyboard("people")
 
 
-async def _render_logs_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
-    rows = await repo.list_recent_moderation_logs(limit=12)
-    if not rows:
-        text = (
-            "📋 <b>Owner Dashboard — Logs</b>\n\n"
-            "No moderation actions logged yet."
-        )
-        return text, _dashboard_nav_keyboard("logs")
-
-    lines = [
-        "📋 <b>Owner Dashboard — Logs</b>",
-        f"Latest <b>{len(rows)}</b> moderation action(s)\n",
-    ]
-    for idx, (entry, group_title) in enumerate(rows, start=1):
-        gname = html.escape((group_title or str(entry.group_id))[:24])
-        reason = html.escape((entry.reason or "—")[:64])
-        lines.append(
-            f"{idx}. <b>{html.escape(entry.action.upper())}</b> in <b>{gname}</b>\n"
-            f"   • Target: <code>{entry.target_user_id}</code> · By: <code>{entry.admin_user_id}</code>\n"
-            f"   • {reason} <i>({_fmt_ts(entry.created_at)})</i>"
-        )
-    return "\n".join(lines), _dashboard_nav_keyboard("logs")
-
-
 async def _render_payments_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
     paid_count, total_stars, total_fees, refunded_count = await repo.get_payment_totals()
     payments = await repo.list_recent_payments(limit=10)
@@ -172,7 +162,7 @@ async def _render_payments_tab(repo: GuardianRepository) -> tuple[str, InlineKey
             state = "Active" if d.is_active else "Ended"
             lines.append(
                 f"• <code>{html.escape(d.code)}</code> — {html.escape(d.gift_label)} "
-                f"({d.claimed_slots}/{d.total_slots} claimed · {state})"
+                f"({d.claimed_slots}/{d.total_slots} · {state})"
             )
 
     if not payments:
@@ -232,7 +222,7 @@ async def _render_giveaways_tab(repo: GuardianRepository) -> tuple[str, InlineKe
                 f"   • Prize: {html.escape(str(ev.prize))} · Left: <b>{left_txt}</b>"
             )
 
-    lines.append("\n<b>📅 Active Daily Giveaways:</b>")
+    lines.append("\n<b>📅 Active 24h Daily Races:</b>")
     if not active_daily:
         lines.append("<i>None active right now.</i>")
     else:
@@ -252,12 +242,213 @@ async def _render_tab(repo: GuardianRepository, tab: str) -> tuple[str, InlineKe
         return await _render_giveaways_tab(repo)
     if tab == "people":
         return await _render_people_tab(repo)
-    if tab == "logs":
-        return await _render_logs_tab(repo)
     if tab == "payments":
         return await _render_payments_tab(repo)
     rows = await repo.list_groups_with_settings()
     return _render_groups_tab(rows)
+
+
+def _broadcast_audience_keyboard(user_count: int, group_count: int) -> InlineKeyboardMarkup:
+    total = user_count + group_count
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"👤 Bot Users ({user_count})",
+                callback_data="owner:bcast:users",
+            ),
+            InlineKeyboardButton(
+                text=f"👥 Groups ({group_count})",
+                callback_data="owner:bcast:groups",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"🌐 Users & Groups ({total})",
+                callback_data="owner:bcast:both",
+            )
+        ],
+        [
+            InlineKeyboardButton(text="✏️ Change Message", callback_data="owner:bcast:recompose"),
+            InlineKeyboardButton(text="❌ Cancel", callback_data="owner:bcast:cancel"),
+        ],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _prompt_broadcast_audience(
+    repo: GuardianRepository,
+    owner_id: int,
+    draft: dict[str, object],
+) -> tuple[str, InlineKeyboardMarkup]:
+    user_ids = await repo.list_broadcast_user_ids(
+        exclude_user_id=owner_id,
+        limit=10000,
+        respect_mute=False,
+    )
+    groups = await repo.list_groups_with_settings()
+    OWNER_BROADCAST_WIZARD[owner_id] = {
+        **draft,
+        "step": "confirm",
+    }
+    preview = str(draft.get("preview") or "Attached message ready")
+    return (
+        "📣 <b>Confirm Owner Broadcast</b>\n\n"
+        f"<b>Preview:</b> {html.escape(preview[:240])}\n\n"
+        f"Choose who should receive this update:\n"
+        f"• <b>Bot Users:</b> {len(user_ids)}\n"
+        f"• <b>Connected Groups:</b> {len(groups)}",
+        _broadcast_audience_keyboard(len(user_ids), len(groups)),
+    )
+
+
+async def _deliver_broadcast(
+    bot,
+    chat_ids: list[int],
+    draft: dict[str, object],
+) -> tuple[int, int]:
+    sent = 0
+    failed = 0
+    mode = draft.get("mode", "copy")
+    text_body = str(draft.get("text", ""))
+    from_chat_id = draft.get("from_chat_id")
+    src_msg_id = draft.get("message_id")
+
+    for target_id in chat_ids:
+        for attempt in range(2):
+            try:
+                if mode == "text":
+                    await bot.send_message(chat_id=target_id, text=text_body)
+                else:
+                    await bot.copy_message(
+                        chat_id=target_id,
+                        from_chat_id=int(from_chat_id),  # type: ignore[arg-type]
+                        message_id=int(src_msg_id),  # type: ignore[arg-type]
+                    )
+                sent += 1
+                break
+            except TelegramRetryAfter as exc:
+                if attempt == 0:
+                    await asyncio.sleep(min(float(exc.retry_after) + 0.5, 15.0))
+                    continue
+                failed += 1
+            except TelegramAPIError:
+                failed += 1
+                break
+        await asyncio.sleep(0.04)
+
+    return sent, failed
+
+
+async def _run_broadcast_job(
+    bot,
+    owner_chat_id: int,
+    status_msg_id: int,
+    audience_label: str,
+    chat_ids: list[int],
+    draft: dict[str, object],
+) -> None:
+    sent, failed = await _deliver_broadcast(bot, chat_ids, draft)
+    summary = (
+        "✅ <b>Broadcast Complete!</b>\n\n"
+        f"• <b>Audience:</b> {html.escape(audience_label)}\n"
+        f"• <b>Targeted:</b> {len(chat_ids)}\n"
+        f"• <b>Delivered:</b> <b>{sent}</b>\n"
+        f"• <b>Failed / Blocked:</b> {failed}"
+    )
+    try:
+        await bot.edit_message_text(
+            chat_id=owner_chat_id,
+            message_id=status_msg_id,
+            text=summary,
+            reply_markup=None,
+        )
+    except TelegramAPIError:
+        try:
+            await bot.send_message(chat_id=owner_chat_id, text=summary)
+        except TelegramAPIError as exc:
+            logger.warning("Failed sending broadcast report to %s: %s", owner_chat_id, exc)
+
+
+@router.message(Command("broadcast"))
+async def cmd_owner_broadcast(message: Message, session: AsyncSession) -> None:
+    if not message.from_user or not _is_bot_owner(message.from_user.id):
+        await message.reply("Access denied. Bot owner only.")
+        return
+    if message.chat.type != "private":
+        await message.reply("🔒 Run <code>/broadcast</code> in my private DM so drafts stay private.")
+        return
+
+    owner_id = message.from_user.id
+    repo = GuardianRepository(session)
+    parts = (message.text or "").split(None, 1)
+    inline_text = parts[1].strip() if len(parts) > 1 else ""
+
+    if inline_text:
+        text, markup = await _prompt_broadcast_audience(
+            repo,
+            owner_id,
+            {
+                "mode": "text",
+                "text": html.escape(inline_text),
+                "preview": inline_text,
+            },
+        )
+        await message.reply(text, reply_markup=markup)
+        return
+
+    if message.reply_to_message:
+        rep = message.reply_to_message
+        preview = rep.text or rep.caption or "[Media / Forwarded update]"
+        text, markup = await _prompt_broadcast_audience(
+            repo,
+            owner_id,
+            {
+                "mode": "copy",
+                "from_chat_id": rep.chat.id,
+                "message_id": rep.message_id,
+                "preview": preview,
+            },
+        )
+        await message.reply(text, reply_markup=markup)
+        return
+
+    OWNER_BROADCAST_WIZARD[owner_id] = {"step": "compose"}
+    await message.reply(
+        "📣 <b>Owner Broadcast</b>\n\n"
+        "Send the update message you want to broadcast now.\n"
+        "<i>Supports text, photos, videos, GIFs, or captions — or type /cancel.</i>",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="❌ Cancel", callback_data="owner:bcast:cancel")]]
+        ),
+    )
+
+
+@router.message(
+    F.chat.type == "private",
+    lambda m: bool(
+        m.from_user
+        and m.from_user.id in OWNER_BROADCAST_WIZARD
+        and OWNER_BROADCAST_WIZARD[m.from_user.id].get("step") == "compose"
+        and not (m.text or "").lstrip().startswith("/")
+    ),
+)
+async def on_owner_broadcast_draft(message: Message, session: AsyncSession) -> None:
+    if not message.from_user or not _is_bot_owner(message.from_user.id):
+        return
+    owner_id = message.from_user.id
+    repo = GuardianRepository(session)
+    preview = message.text or message.caption or "[Media update]"
+    text, markup = await _prompt_broadcast_audience(
+        repo,
+        owner_id,
+        {
+            "mode": "copy",
+            "from_chat_id": message.chat.id,
+            "message_id": message.message_id,
+            "preview": preview,
+        },
+    )
+    await message.reply(text, reply_markup=markup)
 
 
 @router.message(Command("dashboard"))
@@ -266,7 +457,7 @@ async def cmd_owner_dashboard(message: Message, session: AsyncSession) -> None:
         await message.reply("Access denied. Bot owner only.")
         return
     repo = GuardianRepository(session)
-    text, markup = await _render_tab(repo, "groups")
+    text, markup = await _render_tab(repo, "giveaways")
     await message.reply(text, reply_markup=markup)
 
 
@@ -289,10 +480,134 @@ async def cb_owner_open(callback: CallbackQuery, session: AsyncSession) -> None:
         await callback.answer("Access denied. Bot owner only.", show_alert=True)
         return
     repo = GuardianRepository(session)
-    text, markup = await _render_tab(repo, "groups")
+    text, markup = await _render_tab(repo, "giveaways")
     if callback.message:
         await callback.message.answer(text, reply_markup=markup)
     await callback.answer()
+
+
+@router.callback_query(F.data == "owner:broadcast")
+async def cb_owner_broadcast(callback: CallbackQuery) -> None:
+    if not _is_bot_owner(callback.from_user.id):
+        await callback.answer("Access denied. Bot owner only.", show_alert=True)
+        return
+    OWNER_BROADCAST_WIZARD[callback.from_user.id] = {"step": "compose"}
+    if callback.message:
+        await callback.message.answer(
+            "📣 <b>Owner Broadcast</b>\n\n"
+            "Send the update message you want to broadcast now.\n"
+            "<i>Supports text, photos, videos, GIFs, or captions — or type /cancel.</i>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="❌ Cancel", callback_data="owner:bcast:cancel")]]
+            ),
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("owner:bcast:"))
+async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not _is_bot_owner(callback.from_user.id):
+        await callback.answer("Access denied. Bot owner only.", show_alert=True)
+        return
+    owner_id = callback.from_user.id
+    action = (callback.data or "").split(":", 2)[2]
+
+    if action == "cancel":
+        clear_owner_broadcast(owner_id)
+        if callback.message:
+            with suppress(TelegramAPIError):
+                await callback.message.edit_text("Broadcast cancelled.", reply_markup=None)
+        await callback.answer("Cancelled")
+        return
+
+    if action == "recompose":
+        OWNER_BROADCAST_WIZARD[owner_id] = {"step": "compose"}
+        if callback.message:
+            with suppress(TelegramAPIError):
+                await callback.message.edit_text(
+                    "📣 <b>Send your updated broadcast message now:</b>\n"
+                    "<i>Supports text, photos, videos, GIFs, or captions — or type /cancel.</i>",
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [InlineKeyboardButton(text="❌ Cancel", callback_data="owner:bcast:cancel")]
+                        ]
+                    ),
+                )
+        await callback.answer()
+        return
+
+    if action not in {"users", "groups", "both"}:
+        await callback.answer()
+        return
+
+    draft = OWNER_BROADCAST_WIZARD.pop(owner_id, None)
+    if not draft or draft.get("step") != "confirm":
+        await callback.answer("Broadcast draft expired. Run /broadcast again.", show_alert=True)
+        return
+
+    repo = GuardianRepository(session)
+    targets: list[int] = []
+    seen: set[int] = set()
+
+    if action in {"users", "both"}:
+        user_ids = await repo.list_broadcast_user_ids(
+            exclude_user_id=owner_id,
+            limit=10000,
+            respect_mute=False,
+        )
+        for uid in user_ids:
+            if uid not in seen:
+                seen.add(uid)
+                targets.append(uid)
+
+    if action in {"groups", "both"}:
+        groups = await repo.list_groups_with_settings()
+        for grp, _ in groups:
+            if grp.group_id not in seen:
+                seen.add(grp.group_id)
+                targets.append(grp.group_id)
+
+    audience_label = {
+        "users": "Bot Users",
+        "groups": "Connected Groups",
+        "both": "Users & Connected Groups",
+    }[action]
+
+    if not targets:
+        if callback.message:
+            with suppress(TelegramAPIError):
+                await callback.message.edit_text(
+                    f"No recipients found for <b>{audience_label}</b>.",
+                    reply_markup=None,
+                )
+        await callback.answer("No recipients")
+        return
+
+    if callback.message:
+        status_msg = callback.message
+        with suppress(TelegramAPIError):
+            await status_msg.edit_text(
+                f"⏳ <b>Broadcasting to {len(targets)} {audience_label}...</b>",
+                reply_markup=None,
+            )
+    else:
+        status_msg = await callback.bot.send_message(
+            owner_id, f"⏳ <b>Broadcasting to {len(targets)} {audience_label}...</b>"
+        )
+
+    await callback.answer("Sending broadcast...")
+    task = asyncio.create_task(
+        _run_broadcast_job(
+            callback.bot,
+            status_msg.chat.id,
+            status_msg.message_id,
+            audience_label,
+            targets,
+            draft,
+        )
+    )
+    _BROADCAST_TASKS.add(task)
+    task.add_done_callback(_BROADCAST_TASKS.discard)
 
 
 @router.callback_query(F.data.startswith("owner:tab:"))
@@ -301,32 +616,9 @@ async def cb_owner_tab(callback: CallbackQuery, session: AsyncSession) -> None:
         await callback.answer("Access denied. Bot owner only.", show_alert=True)
         return
     tab = (callback.data or "").split(":", 2)[2]
-    if tab not in {"groups", "giveaways", "people", "logs", "payments"}:
-        tab = "groups"
+    if tab not in {"giveaways", "groups", "people", "payments"}:
+        tab = "giveaways"
     repo = GuardianRepository(session)
     text, markup = await _render_tab(repo, tab)
     await _deliver_dashboard(callback, text, markup)
     await callback.answer()
-
-
-@router.callback_query(F.data.startswith("owner:lock:"))
-async def cb_owner_toggle_lock(callback: CallbackQuery, session: AsyncSession) -> None:
-    if not _is_bot_owner(callback.from_user.id):
-        await callback.answer("Access denied. Bot owner only.", show_alert=True)
-        return
-    try:
-        group_id = int((callback.data or "").split(":", 2)[2])
-    except (IndexError, ValueError):
-        await callback.answer("Invalid group ID.", show_alert=True)
-        return
-    repo = GuardianRepository(session)
-    rows = await repo.list_groups_with_settings()
-    target = next((cfg for g, cfg in rows if g.group_id == group_id), None)
-    if target is None:
-        await callback.answer("Group not found.", show_alert=True)
-        return
-    await repo.update_setting(group_id, callback.from_user.id, "chat_locked", not target.chat_locked)
-    updated_rows = await repo.list_groups_with_settings()
-    text, markup = _render_groups_tab(updated_rows)
-    await _deliver_dashboard(callback, text, markup)
-    await callback.answer("Updated lock status.")

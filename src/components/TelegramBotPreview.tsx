@@ -3,41 +3,46 @@ import {
   ArrowLeft,
   CheckCheck,
   EyeOff,
+  Gift,
   MoreVertical,
   Reply,
   Search,
   Send,
-  Shield,
-  Terminal,
   Users,
   X,
 } from 'lucide-react';
 import { BOT_COMMANDS } from '../data/botCommands';
 import { DEFAULT_GROUPS, SIM_USERS } from '../data/defaultGroups';
 import {
-  buildChatSummary,
-  checkFloodWindow,
-  checkRaidWindow,
-  determineWarningEscalation,
-  formatDuration,
-  inspectLinks,
-  inspectSpam,
-  isPrivilegedRole,
-  matchWordFilter,
-  parseDuration,
-  renderTemplate,
-} from '../engine/moderationEngine';
-import {
-  ActiveRestriction,
-  CaptchaSession,
   ChatMessage,
   DailyGiveawayConfig,
   GiveawayEvent,
   GroupSettings,
-  ModerationLogEntry,
-  PunishmentAction,
-  WarningRecord,
+  UserRole,
 } from '../types/guardian';
+import { downloadGuardianZip } from '../utils/exportZip';
+
+const DURATION_RE = /^(\d{1,4})([smhdw])$/i;
+const MULTIPLIERS: Record<string, number> = {
+  s: 1,
+  m: 60,
+  h: 3600,
+  d: 86400,
+  w: 604800,
+};
+
+function parseDuration(token: string): number | null {
+  const match = DURATION_RE.exec(token.trim());
+  if (!match) return null;
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  return amount * MULTIPLIERS[unit];
+}
+
+function isPrivilegedRole(role: UserRole): boolean {
+  return role === 'owner' || role === 'admin';
+}
 
 const STAR_GIFT_PRESETS: Record<string, { label: string; cost: number }> = {
   heart: { label: '❤️ Heart (15⭐)', cost: 15 },
@@ -65,20 +70,24 @@ function resolveGiftSpec(raw: string): { label: string; cost: number; error?: st
   }
   return { label: `${raw.trim() || 'Teddy'} (15⭐)`, cost: 15 };
 }
-import { downloadGuardianZip } from '../utils/exportZip';
 
 const BOT_ID = 777000111;
 const BOT_OWNER_ID = SIM_USERS[0].id;
-const BOT_NAME = 'Elite Moderation';
+const BOT_NAME = 'Elite Gifts & Giveaways';
 const BOT_USERNAME = 'elitemoderationbot';
 const EVENT_BANNER_URL = '/src/assets/images/elite_event_banner_1798362949438.jpg';
-const START_BANNER_URL = '/assets/aistudio/group_chat_banner_9b12dcb9.mp4';
+const START_BANNER_URL = '/assets/aistudio/giftbot_opening_f66f0a52.mp4';
 const BOT_DM_ID = 999000111;
-const LOG_CHANNEL_CHAT_ID = -1002190044112;
-const STORAGE_KEY = 'tg_guardian_groups_v1';
+const STORAGE_KEY = 'tg_guardian_groups_v2';
+const DAILY_RACE_DURATION_MS = 86_400_000;
 
 function formatCountdown(totalSec: number): string {
   const s = Math.max(0, Math.floor(totalSec));
+  if (s >= 3600) {
+    const hrs = Math.floor(s / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    return `${hrs}h ${mins}m`;
+  }
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return `${m}m ${rem}s`;
@@ -91,10 +100,54 @@ function formatCountdownLong(totalSec: number): string {
   return `${m} min ${rem} sec`;
 }
 
+function parseAirdropDuration(raw: string): number | null {
+  const tok = raw.trim();
+  if (!tok) return null;
+  let sec: number | null;
+  if (/^\d+$/.test(tok)) {
+    sec = Number(tok) * 60;
+  } else {
+    sec = parseDuration(tok);
+  }
+  if (sec === null || sec < 30 || sec > 7 * 86400) return null;
+  return sec;
+}
+
+function formatAirdropDuration(totalSec: number): string {
+  const sec = Math.max(0, Math.floor(totalSec));
+  if (sec >= 86400) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    return h > 0 ? `${d}d ${h}h` : `${d}d`;
+  }
+  if (sec >= 3600) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  if (sec >= 60 && sec % 60 === 0) {
+    return `${sec / 60} min`;
+  }
+  if (sec >= 60) {
+    const m = Math.floor(sec / 60);
+    const r = sec % 60;
+    return `${m}m ${r}s`;
+  }
+  return `${sec}s`;
+}
+
+function extractGiftEmoji(giftLabel: string): string {
+  const first = giftLabel.trim().split(/\s+/)[0] ?? '';
+  if (first && /[^\x00-\x7F]/.test(first)) return first;
+  return '🎁';
+}
+
 function buildLiveEventText(ev: GiveawayEvent, nowMs: number): string {
   const remaining = Math.max(0, Math.ceil((ev.endsAt - nowMs) / 1000));
   if (ev.mode === 'race') {
-    const racers = Object.values(ev.raceCounts || {}).sort((a, b) => b.count - a.count).slice(0, 5);
+    const racers = Object.values(ev.raceCounts || {})
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 5);
     const standings =
       racers.length > 0
         ? racers
@@ -138,10 +191,36 @@ interface InlineBtn {
   callbackData: string;
 }
 
+type PreviewCardData =
+  | {
+      kind: 'rank';
+      groupTag: string;
+      firstName: string;
+      username?: string;
+      rank: number | null;
+      messagesSent: number;
+      totalMembers: number;
+    }
+  | {
+      kind: 'dailyrace_empty';
+      groupTag: string;
+    }
+  | {
+      kind: 'top10';
+      variant: 'dailyrace' | 'leaderboard';
+      groupTag: string;
+      bannerTitle: string;
+      bannerBadge: string;
+      highlightTopN: number;
+      entries: { firstName: string; username?: string; count: number }[];
+      emptyText: string;
+    };
+
 interface RichMessage extends ChatMessage {
   isService?: boolean;
   ephemeral?: boolean;
   visibleToUserId?: number;
+  cardPreview?: PreviewCardData;
 }
 
 const GIVEAWAY_DM_COMMANDS = new Set([
@@ -173,13 +252,106 @@ interface SendGiftsWizardState {
   targets: string[];
 }
 
+interface AirdropDraft {
+  code: string;
+  creatorId: number;
+  hostName: string;
+  durationSec: number;
+  endsAt: number;
+  totalGifts: number;
+  giftLabel: string;
+  giftCost: number;
+  mustJoinChat: string | null;
+  broadcastEnabled: boolean;
+  cardMsgId?: number;
+  lastCardUpdateAt: number;
+  entrants: { id: number; username: string; firstName: string }[];
+  status: 'active' | 'finalized';
+}
+
+interface AirdropWizardState {
+  step: 'slots' | 'duration' | 'dur_custom' | 'gift' | 'host' | 'required_chat' | 'ready';
+  totalSlots: number;
+  durationSec: number;
+  giftLabel: string;
+  giftCost: number;
+  hostName: string;
+  mustJoinChat: string | null;
+}
+
+interface BroadcastWizardState {
+  step: 'compose' | 'confirm';
+  preview: string;
+}
+
+function buildAirdropCardText(drop: AirdropDraft, nowMs: number): string {
+  const badge = extractGiftEmoji(drop.giftLabel);
+  const remSec = Math.max(0, Math.ceil((drop.endsAt - nowMs) / 1000));
+  const timeLeft = remSec <= 0 ? 'Ending now' : formatAirdropDuration(remSec);
+  const condLine = drop.mustJoinChat ? `Join ${drop.mustJoinChat}` : 'Open to everyone';
+  return (
+    `**${drop.totalGifts}x ${badge} airdrop**\n\n` +
+    `Host - ${drop.hostName}\n\n` +
+    `Airdrop condition : ${condLine}\n\n` +
+    `Entries - ${drop.entrants.length}\n\n` +
+    `Airdrop ends in - ${timeLeft}\n\n` +
+    `Click the link below to join the airdrop 👇🏻`
+  );
+}
+
+function formatEndedItemName(giftLabel: string, count: number): string {
+  const clean =
+    giftLabel
+      .replace(/\([^)]*⭐[^)]*\)/g, '')
+      .replace(/^[^\w]+/, '')
+      .replace(/^\d+\s*⭐\s*/, '')
+      .trim()
+      .toUpperCase() || 'GIFT';
+  if (count === 1) return `1 ${clean}`;
+  return clean.endsWith("'S") ? `${count} ${clean}` : `${count} ${clean}'S`;
+}
+
+function buildAirdropEndedText(drop: AirdropDraft): string {
+  const itemTitle = formatEndedItemName(drop.giftLabel, drop.totalGifts);
+  const winners = drop.entrants.slice(0, drop.totalGifts);
+  const winnersLine =
+    winners.length > 0
+      ? winners.map((w) => (w.username ? `@${w.username}` : w.firstName)).join(', ')
+      : '_No eligible entries_';
+  return (
+    `Giveaway for **${itemTitle}** Ended!\n` +
+    `**Hosted By:** ${drop.hostName}\n` +
+    `**Entries:** ${drop.entrants.length}\n` +
+    `**Winners:** ${winnersLine}`
+  );
+}
+
+interface PaymentEntry {
+  id: number;
+  userId: number;
+  username: string;
+  type: 'sendgifts' | 'airdrop' | 'daily_deposit';
+  subtotalStars: number;
+  feeStars: number;
+  totalStars: number;
+  status: 'paid' | 'refunded';
+  timestamp: number;
+}
+
 function formatClock(ts: number): string {
   const d = new Date(ts);
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+function formatRaceTimeLeft(endsAt: number, nowMs: number): string {
+  const remSec = Math.max(0, Math.floor((endsAt - nowMs) / 1000));
+  if (remSec === 0) return 'Ending now';
+  const hrs = Math.floor(remSec / 3600);
+  const mins = Math.floor((remSec % 3600) / 60);
+  return hrs > 0 ? `${hrs}h ${mins}m left` : `${Math.max(1, mins)}m left`;
+}
+
 function renderFormattedLine(line: string, keyPrefix: string) {
-  // Safe formatting for **bold** and `code` tokens without raw HTML injection
   const tokens = line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return (
     <span key={keyPrefix}>
@@ -223,54 +395,12 @@ function MessageText({ text }: { text: string }) {
 function HelpButtons(): InlineBtn[][] {
   return [
     [
-      { label: 'Moderation', callbackData: 'help:mod' },
-      { label: 'Anti-Spam', callbackData: 'help:spam' },
+      { label: '⭐ 24h Daily Race', callbackData: 'help:daily' },
+      { label: '🎲 Airdrop Raffle', callbackData: 'help:airdrop' },
     ],
     [
-      { label: 'Anti-Link', callbackData: 'help:link' },
-      { label: 'Word Filters', callbackData: 'help:filters' },
-    ],
-    [
-      { label: 'Anti-Raid & CAPTCHA', callbackData: 'help:raid' },
-      { label: 'Warnings', callbackData: 'help:warns' },
-    ],
-    [
-      { label: 'Summary', callbackData: 'help:summary' },
-    ],
-  ];
-}
-
-function SettingsButtons(g: GroupSettings): InlineBtn[][] {
-  return [
-    [
-      {
-        label: `Anti-Link: ${g.antiLinkEnabled ? 'ON' : 'OFF'}`,
-        callbackData: `cfg:${g.groupId}:antiLinkEnabled`,
-      },
-      {
-        label: `Anti-Flood: ${g.antiFloodEnabled ? 'ON' : 'OFF'}`,
-        callbackData: `cfg:${g.groupId}:antiFloodEnabled`,
-      },
-    ],
-    [
-      {
-        label: `Anti-Spam: ${g.antiSpamEnabled ? 'ON' : 'OFF'}`,
-        callbackData: `cfg:${g.groupId}:antiSpamEnabled`,
-      },
-      {
-        label: `Anti-Raid: ${g.antiRaidEnabled ? 'ON' : 'OFF'}`,
-        callbackData: `cfg:${g.groupId}:antiRaidEnabled`,
-      },
-    ],
-    [
-      {
-        label: `CAPTCHA: ${g.captchaEnabled ? 'ON' : 'OFF'}`,
-        callbackData: `cfg:${g.groupId}:captchaEnabled`,
-      },
-      {
-        label: `Chat Lock: ${g.chatLocked ? 'ON' : 'OFF'}`,
-        callbackData: `cfg:${g.groupId}:chatLocked`,
-      },
+      { label: '🎁 Direct Star Gifts', callbackData: 'help:sendgifts' },
+      { label: '⏳ Hold Still & Race', callbackData: 'help:giveaway' },
     ],
   ];
 }
@@ -284,8 +414,11 @@ export default function TelegramBotPreview() {
         if (Array.isArray(parsed) && parsed.length > 0) {
           return parsed.map((g: Partial<GroupSettings>, idx: number) => ({
             ...(DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]),
-            ...g,
-            summaryCooldownSec: g.summaryCooldownSec ?? 60,
+            groupId: g.groupId ?? (DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]).groupId,
+            groupTitle: g.groupTitle ?? (DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]).groupTitle,
+            groupUsername: g.groupUsername ?? (DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]).groupUsername,
+            memberCount: g.memberCount ?? (DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]).memberCount,
+            starBalance: g.starBalance ?? (DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]).starBalance,
           }));
         }
       }
@@ -295,7 +428,7 @@ export default function TelegramBotPreview() {
     return DEFAULT_GROUPS;
   });
 
-  const [activeChatId, setActiveChatId] = useState<ChatId>(groups[0].groupId);
+  const [activeChatId, setActiveChatId] = useState<ChatId>(BOT_DM_ID);
   const [mobileShowChat, setMobileShowChat] = useState(true);
   const [chatSearch, setChatSearch] = useState('');
   const [senderId, setSenderId] = useState<number>(SIM_USERS[0].id);
@@ -304,26 +437,43 @@ export default function TelegramBotPreview() {
   const [showSlashMenu, setShowSlashMenu] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
 
-  const [warnings, setWarnings] = useState<WarningRecord[]>([]);
-  const [restrictions, setRestrictions] = useState<ActiveRestriction[]>([]);
-  const [captchas, setCaptchas] = useState<CaptchaSession[]>([]);
-  const [logs, setLogs] = useState<ModerationLogEntry[]>([]);
   const [giveaways, setGiveaways] = useState<GiveawayEvent[]>([]);
-  const [starVaults, setStarVaults] = useState<Record<number, number>>({});
+  const [airdrops, setAirdrops] = useState<AirdropDraft[]>([]);
+  const [payments, setPayments] = useState<PaymentEntry[]>([
+    {
+      id: 1,
+      userId: BOT_OWNER_ID,
+      username: SIM_USERS[0].username,
+      type: 'daily_deposit',
+      subtotalStars: 250,
+      feeStars: 0,
+      totalStars: 250,
+      status: 'paid',
+      timestamp: Date.now() - 1800_000,
+    },
+  ]);
+  const [starVaults, setStarVaults] = useState<Record<number, number>>(() =>
+    Object.fromEntries(DEFAULT_GROUPS.map((g) => [g.groupId, g.starBalance]))
+  );
   const [dailyGiveaways, setDailyGiveaways] = useState<Record<number, DailyGiveawayConfig | null>>({});
-  const [selectedGiveawayGroupId, setSelectedGiveawayGroupId] = useState<number | null>(null);
+  const [selectedGiveawayGroupId, setSelectedGiveawayGroupId] = useState<number | null>(
+    DEFAULT_GROUPS[0].groupId
+  );
   const [dailyWizard, setDailyWizard] = useState<DailyWizardState | null>(null);
   const [sendGiftsWizard, setSendGiftsWizard] = useState<SendGiftsWizardState | null>(null);
+  const [airdropWizard, setAirdropWizard] = useState<AirdropWizardState | null>(null);
+  const [broadcastWizard, setBroadcastWizard] = useState<BroadcastWizardState | null>(null);
 
-  const dailyCountsRef = useRef<Map<number, Map<number, { username: string; firstName: string; count: number }>>>(
+  const dailyCountsRef = useRef<
+    Map<number, Map<number, { username: string; firstName: string; count: number }>>
+  >(
     new Map([
       [
         DEFAULT_GROUPS[0].groupId,
         new Map([
           [SIM_USERS[3].id, { username: SIM_USERS[3].username, firstName: SIM_USERS[3].firstName, count: 42 }],
-          [SIM_USERS[1].id, { username: SIM_USERS[1].username, firstName: SIM_USERS[1].firstName, count: 31 }],
+          [SIM_USERS[4].id, { username: SIM_USERS[4].username, firstName: SIM_USERS[4].firstName, count: 29 }],
           [SIM_USERS[2].id, { username: SIM_USERS[2].username, firstName: SIM_USERS[2].firstName, count: 19 }],
-          [SIM_USERS[0].id, { username: SIM_USERS[0].username, firstName: SIM_USERS[0].firstName, count: 14 }],
         ]),
       ],
       [
@@ -335,21 +485,8 @@ export default function TelegramBotPreview() {
       ],
     ])
   );
-  const floodMapRef = useRef<Map<string, number[]>>(new Map());
-  const spamHistoryRef = useRef<Map<string, { text: string; ts: number }[]>>(new Map());
-  const raidJoinsRef = useRef<Map<number, number[]>>(new Map());
-  const lastSeenRef = useRef<Map<string, number>>(
-    new Map([
-      [`${DEFAULT_GROUPS[0].groupId}:${SIM_USERS[0].id}`, Date.now() - 210000],
-      [`${DEFAULT_GROUPS[0].groupId}:${SIM_USERS[3].id}`, Date.now() - 160000],
-      [`${DEFAULT_GROUPS[1].groupId}:${SIM_USERS[0].id}`, Date.now() - 180000],
-    ])
-  );
-  const summaryCooldownRef = useRef<
-    Map<number, { postedAt: number; msgId: number }>
-  >(new Map());
   const nextIdRef = useRef(20);
-  const logIdRef = useRef(1);
+  const paymentIdRef = useRef(2);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -363,19 +500,30 @@ export default function TelegramBotPreview() {
         senderName: BOT_NAME,
         senderUsername: BOT_USERNAME,
         senderRole: 'bot',
+        imageUrl: START_BANNER_URL,
         text:
-          `**${BOT_NAME}** (\`@${BOT_USERNAME}\`)\n` +
-          'Strict, deterministic Telegram group moderation bot. No AI moderation — admins and owners are exempt from all restrictions.\n\n' +
-          'Owners can manage connected groups with `/dashboard` and run hold-the-lead giveaway events with `/giveaway 2m 300 stars`.',
+          `**Welcome to Elite Gifts & Giveaways**\n` +
+          `Everything in one place for Star gifts & group contests\n\n` +
+          `⭐ **24h Daily Race** · 🎲 **Airdrops** · 🎁 **Star Gifts** · ⏳ **Hold Still**\n` +
+          `Sponsored by @comworldwide\n\n` +
+          `Please choose an option below`,
         timestamp: now - 300000,
         inlineButtons: [
           [
-            { label: 'Owner Dashboard', callbackData: 'owner:dash' },
-            { label: 'Help & Commands', callbackData: 'help:index' },
+            { label: '🎁 Send Gifts', callbackData: 'start:sendgifts' },
+            { label: '🎲 Airdrop Draw', callbackData: 'start:airdrop' },
           ],
           [
-            { label: 'Export Bot Source (.zip)', callbackData: 'export:zip' },
-            { label: 'Open Main Group', callbackData: `nav:${DEFAULT_GROUPS[0].groupId}` },
+            { label: '🏁 Live Giveaway', callbackData: 'start:giveaway' },
+            { label: '⭐ Daily Race (24h)', callbackData: 'start:daily' },
+          ],
+          [
+            { label: '📌 Pick Group', callbackData: 'start:pickgc' },
+            { label: '💬 Commands', callbackData: 'start:help' },
+          ],
+          [
+            { label: '👑 Owner Dashboard', callbackData: 'owner:dash' },
+            { label: 'Export Bot (.zip)', callbackData: 'export:zip' },
           ],
         ],
       },
@@ -387,7 +535,7 @@ export default function TelegramBotPreview() {
         senderUsername: BOT_USERNAME,
         senderRole: 'bot',
         isService: true,
-        text: `${BOT_NAME} (@${BOT_USERNAME}) joined as Administrator (Delete, Restrict, Ban, Invite)`,
+        text: `${BOT_NAME} (@${BOT_USERNAME}) connected — Ready for 24h Daily Races, Hold Still & Chat Races`,
         timestamp: now - 240000,
       },
       {
@@ -397,97 +545,61 @@ export default function TelegramBotPreview() {
         senderName: SIM_USERS[3].firstName,
         senderUsername: SIM_USERS[3].username,
         senderRole: SIM_USERS[3].role,
-        text: 'Hey everyone — does systemd auto-restart the bot after an Oracle ARM64 reboot?',
+        text: 'Ready for the next 24-hour daily Star race!',
         timestamp: now - 160000,
       },
       {
         id: 4,
         groupId: DEFAULT_GROUPS[0].groupId,
-        senderId: SIM_USERS[1].id,
-        senderName: SIM_USERS[1].firstName,
-        senderUsername: SIM_USERS[1].username,
-        senderRole: SIM_USERS[1].role,
-        replyToId: 3,
-        text: 'Yes, `systemctl enable tg-guardian` keeps it up 24/7 with `Restart=always`.',
-        timestamp: now - 120000,
-      },
-      {
-        id: 5,
-        groupId: DEFAULT_GROUPS[0].groupId,
         senderId: SIM_USERS[4].id,
         senderName: SIM_USERS[4].firstName,
         senderUsername: SIM_USERS[4].username,
         senderRole: SIM_USERS[4].role,
-        text: 'Check out my channel for cheap servers.',
-        timestamp: now - 85000,
+        replyToId: 3,
+        text: 'Same here — Hold Still and airdrops are super fun too.',
+        timestamp: now - 120000,
       },
       {
-        id: 6,
+        id: 5,
         groupId: DEFAULT_GROUPS[1].groupId,
         senderId: BOT_ID,
         senderName: BOT_NAME,
         senderUsername: BOT_USERNAME,
         senderRole: 'bot',
         isService: true,
-        text: `${BOT_NAME} active · Warn limit: 2 · Raid threshold: 4 joins / 10s`,
+        text: `${BOT_NAME} connected · Vault funded with 150⭐ for group giveaways`,
         timestamp: now - 200000,
-      },
-      {
-        id: 7,
-        groupId: DEFAULT_GROUPS[1].groupId,
-        senderId: SIM_USERS[2].id,
-        senderName: SIM_USERS[2].firstName,
-        senderUsername: SIM_USERS[2].username,
-        senderRole: SIM_USERS[2].role,
-        text: 'Advisory posted on https://github.com/org/repo — domain is whitelisted.',
-        timestamp: now - 90000,
       },
     ];
   });
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(groups));
+      const synced = groups.map((g) => ({
+        ...g,
+        starBalance: starVaults[g.groupId] ?? g.starBalance,
+      }));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(synced));
     } catch {
       // ignore storage errors
     }
-  }, [groups]);
+  }, [groups, starVaults]);
 
   const activeGroup = groups.find((g) => g.groupId === activeChatId) ?? null;
   const isBotDm = activeChatId === BOT_DM_ID;
-  const isLogChannel = activeChatId === LOG_CHANNEL_CHAT_ID;
   const activeSender = SIM_USERS.find((u) => u.id === senderId) ?? SIM_USERS[0];
 
-  const visibleMessages = useMemo(() => {
-    if (isLogChannel) {
-      return logs.map<RichMessage>((entry) => ({
-        id: 100000 + entry.id,
-        groupId: LOG_CHANNEL_CHAT_ID,
-        senderId: BOT_ID,
-        senderName: `${BOT_NAME} Logs`,
-        senderUsername: BOT_USERNAME,
-        senderRole: 'bot',
-        timestamp: entry.timestamp,
-        text:
-          `**${BOT_NAME.toUpperCase()} — ${entry.action.toUpperCase()}**\n` +
-          `**User ID:** \`${entry.userId}\`\n` +
-          `**Username:** ${entry.username ? `@${entry.username}` : 'N/A'}\n` +
-          `**Group ID:** \`${entry.groupId}\`\n` +
-          `**Admin:** ${entry.adminLabel} (\`${entry.adminId}\`)\n` +
-          `**Reason:** ${entry.reason}\n` +
-          `**Time:** \`${new Date(entry.timestamp).toISOString().replace('T', ' ').slice(0, 19)} UTC\``,
-      }));
-    }
-    return messages.filter(
-      (m) =>
-        m.groupId === activeChatId &&
-        (m.visibleToUserId === undefined || m.visibleToUserId === activeSender.id)
-    );
-  }, [isLogChannel, logs, messages, activeChatId, activeSender.id]);
+  const visibleMessages = useMemo(
+    () =>
+      messages.filter(
+        (m) =>
+          m.groupId === activeChatId &&
+          (m.visibleToUserId === undefined || m.visibleToUserId === activeSender.id)
+      ),
+    [messages, activeChatId, activeSender.id]
+  );
 
-  const replyTargetMsg = !isLogChannel
-    ? visibleMessages.find((m) => m.id === replyToId) ?? null
-    : null;
+  const replyTargetMsg = visibleMessages.find((m) => m.id === replyToId) ?? null;
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -503,17 +615,11 @@ export default function TelegramBotPreview() {
 
   const chatListItems = useMemo(() => {
     const getLast = (chatId: number) => {
-      if (chatId === LOG_CHANNEL_CHAT_ID) {
-        const lastLog = logs[logs.length - 1];
-        return lastLog
-          ? { text: `${lastLog.action.toUpperCase()}: ${lastLog.reason}`, ts: lastLog.timestamp }
-          : { text: 'Moderation events appear here automatically', ts: Date.now() - 280000 };
-      }
       const list = messages.filter((m) => m.groupId === chatId);
       const last = list[list.length - 1];
       if (!last) return { text: 'No messages yet', ts: Date.now() };
       return {
-        text: last.deleted ? `Message deleted by ${BOT_NAME}` : last.text.replace(/\*\*|`/g, '').split('\n')[0],
+        text: last.deleted ? `Removed by ${BOT_NAME}` : last.text.replace(/\*\*|`/g, '').split('\n')[0],
         ts: last.timestamp,
       };
     };
@@ -529,26 +635,17 @@ export default function TelegramBotPreview() {
       ...groups.map((g) => ({
         id: g.groupId,
         title: g.groupTitle,
-        subtitle: `${g.memberCount} members`,
+        subtitle: `${g.memberCount} members · ${starVaults[g.groupId] ?? g.starBalance}⭐`,
         type: 'group' as const,
         ...getLast(g.groupId),
       })),
-      {
-        id: LOG_CHANNEL_CHAT_ID,
-        title: `${BOT_NAME} Logs`,
-        subtitle: `${logs.length} events`,
-        type: 'channel' as const,
-        ...getLast(LOG_CHANNEL_CHAT_ID),
-      },
     ];
 
     const q = chatSearch.trim().toLowerCase();
-    return q ? items.filter((i) => i.title.toLowerCase().includes(q) || i.text.toLowerCase().includes(q)) : items;
-  }, [groups, logs, messages, chatSearch]);
-
-  const updateGroup = (groupId: number, patch: Partial<GroupSettings>) => {
-    setGroups((prev) => prev.map((g) => (g.groupId === groupId ? { ...g, ...patch } : g)));
-  };
+    return q
+      ? items.filter((i) => i.title.toLowerCase().includes(q) || i.text.toLowerCase().includes(q))
+      : items;
+  }, [groups, messages, chatSearch, starVaults]);
 
   const pushMessage = (msg: Omit<RichMessage, 'id' | 'timestamp'>) => {
     const id = nextIdRef.current++;
@@ -562,7 +659,7 @@ export default function TelegramBotPreview() {
     replyTo?: number,
     inlineButtons?: InlineBtn[][],
     imageUrl?: string,
-    opts?: { ephemeral?: boolean; visibleToUserId?: number }
+    opts?: { ephemeral?: boolean; visibleToUserId?: number; cardPreview?: PreviewCardData }
   ) => {
     return pushMessage({
       groupId: chatId,
@@ -576,12 +673,39 @@ export default function TelegramBotPreview() {
       imageUrl,
       ephemeral: opts?.ephemeral,
       visibleToUserId: opts?.visibleToUserId,
+      cardPreview: opts?.cardPreview,
     });
+  };
+
+  const recordPayment = (
+    userId: number,
+    username: string,
+    type: PaymentEntry['type'],
+    subtotalStars: number,
+    feeStars: number,
+    status: PaymentEntry['status'] = 'paid'
+  ) => {
+    setPayments((prev) => [
+      {
+        id: paymentIdRef.current++,
+        userId,
+        username,
+        type,
+        subtotalStars,
+        feeStars,
+        totalStars: subtotalStars + feeStars,
+        status,
+        timestamp: Date.now(),
+      },
+      ...prev,
+    ]);
   };
 
   const formatGroupDisplay = (g?: GroupSettings | null) => {
     if (!g) return '**Group**';
-    return g.groupUsername ? `@${g.groupUsername} (**${g.groupTitle}**)` : `**${g.groupTitle}** (\`${g.groupId}\`)`;
+    return g.groupUsername
+      ? `@${g.groupUsername} (**${g.groupTitle}**)`
+      : `**${g.groupTitle}** (\`${g.groupId}\`)`;
   };
 
   const buildGroupPickerButtons = (): InlineBtn[][] =>
@@ -601,7 +725,7 @@ export default function TelegramBotPreview() {
     );
   };
 
-  // Live 1-second countdown ticker for active King-of-the-Hill giveaway events
+  // Live 1-second countdown ticker for active Hold Still and Chat Race events
   useEffect(() => {
     const activeEvents = giveaways.filter((ev) => ev.active);
     if (activeEvents.length === 0) return;
@@ -626,16 +750,24 @@ export default function TelegramBotPreview() {
           const ev = activeEvents.find((item) => item.bannerMsgId === m.id);
           if (!ev) return m;
           if (now >= ev.endsAt) {
+            if (ev.mode === 'race') {
+              const racers = Object.values(ev.raceCounts || {}).sort((a, b) => b.count - a.count);
+              const winner = racers[0];
+              const winnerLine = winner
+                ? `🏆 **Winner:** @${winner.username || winner.firstName} with **${winner.count}** messages!`
+                : 'No winner (no messages recorded during race).';
+              return {
+                ...m,
+                text: `🏁 **Chat Race ENDED!**\n──────────────────\n🎁 **Prize:** ${ev.prize}\n${winnerLine}`,
+                inlineButtons: undefined,
+              };
+            }
             const winnerLine = ev.leaderUsername
               ? `🏆 **Winner:** @${ev.leaderUsername}`
               : '🏁 **Ended:** No winner (no messages sent)';
             return {
               ...m,
-              text:
-                `🏁 **Event ENDED!**\n` +
-                `──────────────────\n` +
-                `🎁 **Prize:** ${ev.prize}\n` +
-                `${winnerLine}`,
+              text: `🏁 **Staying Still ENDED!**\n──────────────────\n🎁 **Prize:** ${ev.prize}\n${winnerLine}`,
               inlineButtons: undefined,
             };
           }
@@ -644,22 +776,30 @@ export default function TelegramBotPreview() {
       );
 
       for (const ev of finished) {
-        if (ev.leaderUsername) {
-          emitLog(
-            ev.groupId,
-            'giveaway_winner',
-            ev.leaderId ?? 0,
-            ev.leaderUsername,
-            BOT_ID,
-            BOT_NAME,
-            `Won "${ev.prize}" (held lead for ${formatCountdown(ev.holdDurationSec)})`
-          );
+        if (ev.mode === 'race') {
+          const racers = Object.values(ev.raceCounts || {}).sort((a, b) => b.count - a.count);
+          const winner = racers[0];
+          if (winner) {
+            botReply(
+              ev.groupId,
+              `🏆 **Chat Race Finished!**\n\nCongratulations @${winner.username || winner.firstName}! You won the race with **${winner.count}** messages and won **${ev.prize}**!`
+            );
+          } else {
+            botReply(
+              ev.groupId,
+              `🏁 **Chat Race Ended!** No eligible messages were received for **${ev.prize}**.`
+            );
+          }
+        } else if (ev.leaderUsername) {
           botReply(
             ev.groupId,
-            `🏆 **Event Ended!**\n\n@${ev.leaderUsername} held the lead for **${formatCountdown(ev.holdDurationSec)}** and won **${ev.prize}**!`
+            `🏆 **Staying Still Ended!**\n\n@${ev.leaderUsername} held the lead for **${formatCountdown(ev.holdDurationSec)}** without interruption and won **${ev.prize}**!`
           );
         } else {
-          botReply(ev.groupId, `🏁 **Event Ended!** No messages were received for **${ev.prize}**.`);
+          botReply(
+            ev.groupId,
+            `🏁 **Event Ended!** No messages were received for **${ev.prize}**.`
+          );
         }
       }
     }, 1000);
@@ -667,157 +807,183 @@ export default function TelegramBotPreview() {
     return () => clearInterval(timer);
   }, [giveaways]);
 
-  const buildOwnerDashboardText = (sourceGroups: GroupSettings[] = groups) => {
-    const totalMembers = sourceGroups.reduce((s, g) => s + g.memberCount, 0);
-    const activeEventsCount = giveaways.filter((e) => e.active).length;
+  // Live 30-second participant count & remaining time refresh for active airdrops
+  useEffect(() => {
+    const activeDrops = airdrops.filter((d) => d.status === 'active');
+    if (activeDrops.length === 0) return;
+
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const finished: AirdropDraft[] = [];
+      const refreshed: AirdropDraft[] = [];
+
+      setAirdrops((prev) =>
+        prev.map((d) => {
+          if (d.status !== 'active') return d;
+          if (now >= d.endsAt) {
+            finished.push(d);
+            return { ...d, status: 'finalized' };
+          }
+          if (now - d.lastCardUpdateAt >= 30_000) {
+            const next = { ...d, lastCardUpdateAt: now };
+            refreshed.push(next);
+            return next;
+          }
+          return d;
+        })
+      );
+
+      if (refreshed.length > 0 || finished.length > 0) {
+        setMessages((prev) =>
+          prev.map((m) => {
+            const doneDrop = finished.find((d) => d.cardMsgId === m.id);
+            if (doneDrop) {
+              return {
+                ...m,
+                text: buildAirdropEndedText(doneDrop),
+                inlineButtons: undefined,
+              };
+            }
+            const updDrop = refreshed.find((d) => d.cardMsgId === m.id);
+            if (updDrop) {
+              return {
+                ...m,
+                text: buildAirdropCardText(updDrop, now),
+              };
+            }
+            return m;
+          })
+        );
+      }
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [airdrops]);
+
+  const buildOwnerLiveText = () => {
+    const activeDaily = groups.filter((g) => dailyGiveaways[g.groupId]?.enabled);
+    const activeEvents = giveaways.filter((e) => e.active);
+    const activeDrops = airdrops.filter((a) => a.status === 'active');
+
+    const dailyLines =
+      activeDaily.length > 0
+        ? activeDaily.map((g, i) => {
+            const cfg = dailyGiveaways[g.groupId]!;
+            return `${i + 1}. **${g.groupTitle}** — Top **${cfg.topN}** · ${cfg.giftLabel} (${formatRaceTimeLeft(cfg.endsAt, Date.now())})`;
+          })
+        : ['• No 24h daily races active'];
+
+    const evLines =
+      activeEvents.length > 0
+        ? activeEvents.map((e, i) => {
+            const grp = groups.find((g) => g.groupId === e.groupId);
+            return `${i + 1}. **${grp?.groupTitle ?? e.groupId}** · ${e.mode === 'race' ? 'Chat Race' : 'Hold Still'} — **${e.prize}**`;
+          })
+        : ['• No live group events active'];
+
+    const dropLines =
+      activeDrops.length > 0
+        ? activeDrops.map(
+            (d, i) =>
+              `${i + 1}. \`${d.code}\` — ${d.giftLabel} × **${d.totalGifts}** winners (${d.entrants.length} entered)`
+          )
+        : ['• No live raffle airdrops active'];
+
+    return (
+      `🎁 **Owner Dashboard — Live Giveaways**\n` +
+      `Active Daily: **${activeDaily.length}** · Live Events: **${activeEvents.length}** · Airdrops: **${activeDrops.length}**\n\n` +
+      `**⭐ 24h Daily Races**\n${dailyLines.join('\n')}\n\n` +
+      `**🏁 Live Group Contests**\n${evLines.join('\n')}\n\n` +
+      `**🎲 Timed Airdrops**\n${dropLines.join('\n')}`
+    );
+  };
+
+  const buildOwnerGroupsText = (sourceGroups: GroupSettings[] = groups) => {
+    const totalVault = sourceGroups.reduce((s, g) => s + (starVaults[g.groupId] ?? g.starBalance), 0);
     const rows = sourceGroups.map((g, idx) => {
+      const vault = starVaults[g.groupId] ?? g.starBalance;
+      const dailyOn = dailyGiveaways[g.groupId]?.enabled;
       const liveEv = giveaways.some((e) => e.groupId === g.groupId && e.active);
-      const flags = [
-        g.antiLinkEnabled ? 'Link' : null,
-        g.captchaEnabled ? 'CAPTCHA' : null,
-        g.antiRaidEnabled ? 'Raid' : null,
-        g.chatLocked ? 'LOCKED' : null,
-        liveEv ? 'EVENT LIVE' : null,
+      const status = [
+        `Vault: ${vault}⭐`,
+        dailyOn ? '24h Daily LIVE' : 'Daily Off',
+        liveEv ? 'Event LIVE' : null,
       ]
         .filter(Boolean)
         .join(' · ');
-      return (
-        `${idx + 1}. **${g.groupTitle}** (\`${g.groupId}\`)\n` +
-        `   Members: **${g.memberCount}** · Active: ${flags || 'Default'}`
-      );
+      return `${idx + 1}. **${g.groupTitle}** (\`${g.groupId}\`)\n   ${status}`;
     });
     return (
-      `🛡 **Owner Dashboard — @${BOT_USERNAME}**\n` +
-      `Total Groups: **${sourceGroups.length}** · Members: **${totalMembers.toLocaleString()}** · Live Events: **${activeEventsCount}**\n\n` +
+      `👥 **Owner Dashboard — Groups**\n` +
+      `Total Groups: **${sourceGroups.length}** · Total Vault Stars: **${totalVault}⭐**\n\n` +
       rows.join('\n\n')
     );
   };
 
   const buildOwnerTabText = (
-    tab: 'groups' | 'people' | 'logs' | 'payments',
+    tab: 'live' | 'groups' | 'people' | 'payments',
     sourceGroups: GroupSettings[] = groups
   ) => {
+    if (tab === 'live') return buildOwnerLiveText();
     if (tab === 'people') {
       const lines = SIM_USERS.map(
         (u, idx) => `${idx + 1}. **${u.firstName}** (@${u.username}) · ID \`${u.id}\``
       );
       return `👤 **Owner Dashboard — People**\nTotal Seen: **${SIM_USERS.length}**\n\n${lines.join('\n')}`;
     }
-    if (tab === 'logs') {
-      const recent = logs.slice(0, 8);
-      if (recent.length === 0) {
-        return `📋 **Owner Dashboard — Logs**\n\nNo moderation actions logged yet.`;
-      }
-      const lines = recent.map(
-        (l, idx) => `${idx + 1}. **${l.action.toUpperCase()}** · Target \`${l.userId}\` by ${l.adminLabel}\n   • ${l.reason}`
-      );
-      return `📋 **Owner Dashboard — Logs**\nLatest **${recent.length}** action(s)\n\n${lines.join('\n')}`;
-    }
     if (tab === 'payments') {
-      const totalVault = sourceGroups.reduce((s, g) => s + (starVaults[g.groupId] || 0), 0);
+      const totalVault = sourceGroups.reduce(
+        (s, g) => s + (starVaults[g.groupId] ?? g.starBalance),
+        0
+      );
+      const recentLines = payments.slice(0, 6).map((p, idx) => {
+        const feeNote = p.feeStars > 0 ? ` (+${p.feeStars}⭐ fee)` : '';
+        return `${idx + 1}. **${p.type}** · @${p.username} · **${p.totalStars}⭐**${feeNote} (${p.status})`;
+      });
       return (
         `💰 **Owner Dashboard — Payments**\n` +
-        `Vault Balances: **${totalVault}⭐** · Fee Rule: **10% from 100⭐**\n\n` +
-        `• Tracked types: \`sendgifts\`, \`airdrop\`, \`daily_deposit\`\n` +
-        `• All paid/refunded Stars orders and active airdrop drop links appear here in the live bot.`
+        `Vault Balances: **${totalVault}⭐** · Fee Rule: **10% from 100⭐** (0⭐ for bot owner)\n\n` +
+        recentLines.join('\n')
       );
     }
-    return buildOwnerDashboardText(sourceGroups);
+    return buildOwnerGroupsText(sourceGroups);
   };
 
   const buildOwnerDashboardButtons = (
     sourceGroups: GroupSettings[] = groups,
-    activeTab: 'groups' | 'people' | 'logs' | 'payments' = 'groups'
+    activeTab: 'live' | 'groups' | 'people' | 'payments' = 'live'
   ): InlineBtn[][] => {
-    const lbl = (k: 'groups' | 'people' | 'logs' | 'payments', t: string) =>
+    const lbl = (k: 'live' | 'groups' | 'people' | 'payments', t: string) =>
       activeTab === k ? `• ${t} •` : t;
     const rows: InlineBtn[][] = [
       [
-        { label: lbl('groups', '🛡 Groups'), callbackData: 'ownertab:groups' },
-        { label: lbl('people', '👤 People'), callbackData: 'ownertab:people' },
+        { label: lbl('live', '🎁 Live'), callbackData: 'ownertab:live' },
+        { label: lbl('groups', '👥 Groups'), callbackData: 'ownertab:groups' },
       ],
       [
-        { label: lbl('logs', '📋 Logs'), callbackData: 'ownertab:logs' },
+        { label: lbl('people', '👤 People'), callbackData: 'ownertab:people' },
         { label: lbl('payments', '💰 Payments'), callbackData: 'ownertab:payments' },
       ],
     ];
     if (activeTab === 'groups') {
-      for (const g of sourceGroups) {
-        rows.push([
-          { label: `Open: ${g.groupTitle.split(' ')[0]}`, callbackData: `nav:${g.groupId}` },
-          {
-            label: g.chatLocked ? 'Unlock GC' : 'Lock GC',
-            callbackData: `ownercfg:${g.groupId}:chatLocked`,
-          },
-        ]);
-      }
+      rows.push(
+        sourceGroups.map((g) => ({
+          label: `Open: ${g.groupTitle.split(' ')[0]}`,
+          callbackData: `nav:${g.groupId}`,
+        }))
+      );
     }
+    rows.push([{ label: '📣 Broadcast Update', callbackData: 'owner:broadcast' }]);
     return rows;
-  };
-
-  const emitLog = (
-    groupId: number,
-    action: string,
-    targetUserId: number,
-    targetUsername: string | null,
-    adminId: number,
-    adminLabel: string,
-    reason: string
-  ) => {
-    setLogs((prev) => [
-      ...prev,
-      {
-        id: logIdRef.current++,
-        groupId,
-        userId: targetUserId,
-        username: targetUsername,
-        action,
-        reason,
-        adminId,
-        adminLabel,
-        timestamp: Date.now(),
-      },
-    ]);
-  };
-
-  const getActiveWarnings = (groupId: number, userId: number) => {
-    const now = Date.now();
-    return warnings.filter((w) => w.groupId === groupId && w.userId === userId && w.expiresAt > now);
-  };
-
-  const markDeleted = (msgId: number, reason: string) => {
-    setMessages((prev) =>
-      prev.map((m) => (m.id === msgId ? { ...m, deleted: true, deletedReason: reason } : m))
-    );
-  };
-
-  const applyRestriction = (
-    groupId: number,
-    userId: number,
-    action: PunishmentAction,
-    reason: string,
-    durationSec?: number | null
-  ) => {
-    if (action === 'mute' || action === 'ban') {
-      const until = durationSec ? Date.now() + durationSec * 1000 : null;
-      setRestrictions((prev) => [
-        ...prev.filter((r) => !(r.groupId === groupId && r.userId === userId)),
-        { groupId, userId, type: action, reason, until },
-      ]);
-    }
-  };
-
-  const isUserRestricted = (groupId: number, userId: number) => {
-    const now = Date.now();
-    return restrictions.find(
-      (r) => r.groupId === groupId && r.userId === userId && (r.until === null || r.until > now)
-    );
   };
 
   const handleInlineClick = async (callbackData: string, msgId: number) => {
     if (callbackData === 'export:zip') {
       await downloadGuardianZip(groups);
-      botReply(activeChatId, 'Downloaded `tg_guardian_fadehost.zip` (extract at server root, set `BOT_TOKEN` in `.env`, startup file: `bot.py`).');
+      botReply(
+        activeChatId,
+        'Downloaded `tg_guardian_fadehost.zip` (extract at server root, set `BOT_TOKEN` in `.env`, startup file: `bot.py`).'
+      );
       return;
     }
 
@@ -826,7 +992,112 @@ export default function TelegramBotPreview() {
         botReply(activeChatId, 'Access denied. Bot owner only.');
         return;
       }
-      botReply(activeChatId, buildOwnerTabText('groups'), undefined, buildOwnerDashboardButtons(groups, 'groups'));
+      botReply(
+        activeChatId,
+        buildOwnerTabText('live'),
+        undefined,
+        buildOwnerDashboardButtons(groups, 'live')
+      );
+      return;
+    }
+
+    if (callbackData === 'owner:broadcast') {
+      if (activeSender.id !== BOT_OWNER_ID) {
+        botReply(activeChatId, 'Access denied. Bot owner only.');
+        return;
+      }
+      if (!isBotDm) {
+        botReply(
+          activeChatId,
+          '🔒 `/broadcast` works only in **my DM**. Tap below to open DM.',
+          undefined,
+          [[{ label: 'Open Bot DM', callbackData: 'nav:dm' }]],
+          undefined,
+          { ephemeral: true, visibleToUserId: activeSender.id }
+        );
+        return;
+      }
+      setSendGiftsWizard(null);
+      setDailyWizard(null);
+      setAirdropWizard(null);
+      setBroadcastWizard({ step: 'compose', preview: '' });
+      botReply(
+        BOT_DM_ID,
+        '📣 **Owner Broadcast**\n\nSend the update message you want to broadcast now (text, link, or announcement), or tap **Cancel**.\n_Tip: You can also run `/broadcast <message>` directly._',
+        undefined,
+        [[{ label: '❌ Cancel', callbackData: 'owner:bcast:cancel' }]]
+      );
+      return;
+    }
+
+    if (callbackData.startsWith('owner:bcast:')) {
+      if (activeSender.id !== BOT_OWNER_ID) {
+        botReply(activeChatId, 'Access denied. Bot owner only.');
+        return;
+      }
+      if (!isBotDm) return;
+      const action = callbackData.split(':')[2];
+      const editBcastMsg = (text: string, buttons?: InlineBtn[][]) =>
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msgId ? { ...m, text, inlineButtons: buttons } : m))
+        );
+
+      if (action === 'cancel') {
+        setBroadcastWizard(null);
+        editBcastMsg('Broadcast cancelled.');
+        return;
+      }
+
+      if (action === 'recompose') {
+        setBroadcastWizard({ step: 'compose', preview: '' });
+        editBcastMsg('📣 Send the new message you want to broadcast now:', [
+          [{ label: '❌ Cancel', callbackData: 'owner:bcast:cancel' }],
+        ]);
+        return;
+      }
+
+      if (!broadcastWizard || !broadcastWizard.preview) {
+        editBcastMsg('Draft expired. Run `/broadcast` again.');
+        return;
+      }
+
+      if (action === 'users' || action === 'groups' || action === 'both') {
+        const preview = broadcastWizard.preview;
+        const userTargetCount = Math.max(0, SIM_USERS.length - 1);
+        const groupTargetCount = groups.length;
+        const targetLabel =
+          action === 'users'
+            ? 'Bot Users'
+            : action === 'groups'
+              ? 'Connected Groups'
+              : 'Users & Groups';
+        const delivered =
+          action === 'users'
+            ? userTargetCount
+            : action === 'groups'
+              ? groupTargetCount
+              : userTargetCount + groupTargetCount;
+
+        if (action === 'groups' || action === 'both') {
+          for (const grp of groups) {
+            botReply(grp.groupId, `📣 **Update from @${BOT_USERNAME}**\n\n${preview}`);
+          }
+        }
+        if (action === 'users' || action === 'both') {
+          botReply(
+            BOT_DM_ID,
+            `📬 **Bot User Inbox Copy** _(delivered to ${userTargetCount} users)_\n\n${preview}`
+          );
+        }
+
+        setBroadcastWizard(null);
+        editBcastMsg(
+          `✅ **Broadcast Complete** (${targetLabel})\n\n` +
+            `• **Targeted:** ${delivered}\n` +
+            `• **Delivered:** ${delivered}\n` +
+            `• **Failed / Blocked:** 0`
+        );
+      }
       return;
     }
 
@@ -841,10 +1112,19 @@ export default function TelegramBotPreview() {
         return;
       }
       if (action === 'addgroup') {
-        botReply(activeChatId, `In Telegram, this button opens \`https://t.me/${BOT_USERNAME}?startgroup=true\` to add the bot to your group.`);
+        botReply(
+          activeChatId,
+          `In Telegram, this button opens \`https://t.me/${BOT_USERNAME}?startgroup=true\` to connect a group for gifting & giveaways.`
+        );
         return;
       }
-      if (action === 'sendgifts' || action === 'airdrop' || action === 'giveaway' || action === 'daily' || action === 'pickgc') {
+      if (
+        action === 'sendgifts' ||
+        action === 'airdrop' ||
+        action === 'giveaway' ||
+        action === 'daily' ||
+        action === 'pickgc'
+      ) {
         executeCommand(`/${action}`, msgId);
         return;
       }
@@ -856,7 +1136,7 @@ export default function TelegramBotPreview() {
         botReply(activeChatId, 'Access denied. Bot owner only.');
         return;
       }
-      const tab = callbackData.split(':')[1] as 'groups' | 'people' | 'logs' | 'payments';
+      const tab = callbackData.split(':')[1] as 'live' | 'groups' | 'people' | 'payments';
       setMessages((prev) =>
         prev.map((m) =>
           m.id === msgId
@@ -864,43 +1144,6 @@ export default function TelegramBotPreview() {
                 ...m,
                 text: buildOwnerTabText(tab, groups),
                 inlineButtons: buildOwnerDashboardButtons(groups, tab),
-              }
-            : m
-        )
-      );
-      return;
-    }
-
-    if (callbackData.startsWith('ownercfg:')) {
-      if (activeSender.id !== BOT_OWNER_ID) {
-        botReply(activeChatId, 'Access denied. Bot owner only.');
-        return;
-      }
-      const [, gidStr, field] = callbackData.split(':');
-      const gid = Number(gidStr);
-      const targetGroup = groups.find((g) => g.groupId === gid);
-      if (!targetGroup || field !== 'chatLocked') return;
-      const nextVal = !targetGroup.chatLocked;
-      const updatedGroups = groups.map((g) =>
-        g.groupId === gid ? { ...g, chatLocked: nextVal } : g
-      );
-      updateGroup(gid, { chatLocked: nextVal });
-      emitLog(
-        gid,
-        nextVal ? 'lock' : 'unlock',
-        gid,
-        targetGroup.groupUsername,
-        activeSender.id,
-        `@${activeSender.username}`,
-        `Owner dashboard toggled chatLocked → ${nextVal ? 'ON' : 'OFF'}`
-      );
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId
-            ? {
-                ...m,
-                text: buildOwnerDashboardText(updatedGroups),
-                inlineButtons: buildOwnerDashboardButtons(updatedGroups),
               }
             : m
         )
@@ -916,19 +1159,20 @@ export default function TelegramBotPreview() {
         botReply(ev.groupId, 'Only the group owner can end a giveaway event.');
         return;
       }
-      setGiveaways((prev) => prev.map((item) => (item.id === evId ? { ...item, active: false } : item)));
+      setGiveaways((prev) =>
+        prev.map((item) => (item.id === evId ? { ...item, active: false } : item))
+      );
       setMessages((prev) =>
         prev.map((m) =>
           m.id === ev.bannerMsgId
             ? {
                 ...m,
-                text: `🏁 **Event Cancelled** by group owner.\n🎁 **Prize:** ${ev.prize}`,
+                text: `🏁 **Event Stopped** by group owner.\n🎁 **Prize:** ${ev.prize}`,
                 inlineButtons: undefined,
               }
             : m
         )
       );
-      emitLog(ev.groupId, 'giveaway_end', ev.groupId, null, activeSender.id, `@${activeSender.username}`, `Ended giveaway "${ev.prize}"`);
       return;
     }
 
@@ -989,47 +1233,28 @@ export default function TelegramBotPreview() {
       const topic = callbackData.split(':')[1];
       const map: Record<string, string> = {
         index:
-          `**@${BOT_USERNAME} Command Modules**\nSelect a category below to inspect commands:` +
+          `**@${BOT_USERNAME} Gifting & Giveaways**\nSelect a feature below:` +
           (isBotDm
-            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/giveaway` `/daily` `/airdrop` `/endgiveaway` `/cancel`'
+            ? '\n\n`/sendgifts` `/airdrop` `/daily` `/giveaway` `/pickgc` `/endgiveaway` `/cancel`'
             : ''),
-        mod:
-          '**Moderation (Admins)**\n' +
-          '• `/ban [reason]` — Permanently ban replied user\n' +
-          '• `/unban <user_id>` — Revoke ban by numeric ID\n' +
-          '• `/mute [10m|2h] [reason]` — Restrict messaging\n' +
-          '• `/unmute` — Lift restriction\n' +
-          '• `/kick [reason]` — Remove user from group\n' +
-          '• `/purge` — Bulk delete from replied message',
-        spam:
-          '**Anti-Spam & Anti-Flood**\n' +
-          '• `/antispam on|off` — Repeated hashes, promos, mentions\n' +
-          '• `/antiflood on|off` — Redis sliding-window rate limit\n' +
-          'Admins are exempt automatically.',
-        link:
-          '**Anti-Link Protection**\n' +
-          '• `/antilink on|off` — Blocks external URLs, `t.me/+` invites, and URL shorteners.\n' +
-          'Whitelisted domains remain allowed per group.',
-        filters:
-          '**Word Filters**\n' +
-          '• `/filters list` — View active banned phrases\n' +
-          '• `/filters add <word> [delete|warn|mute|ban]`\n' +
-          '• `/filters remove <word>` — Remove filter',
-        raid:
-          '**Anti-Raid & CAPTCHA**\n' +
-          '• `/antiraid on|off` — Auto-locks group on join spikes\n' +
-          '• `/captcha on|off` — Private ephemeral button verification\n' +
-          '• `/lock` / `/unlock` — Emergency admin chat lock',
-        warns:
-          '**Warning System**\n' +
-          '• `/warn [@user|id] [reason]` / `/dwarn [reason]` — Auto-bans when 3 warns reached\n' +
-          '• `/setwarns <1-20>` — Group owner sets warn limit (e.g. `/setwarns 3` or `/setwarns 6`)\n' +
-          '• `/warns [@user|id]` — Check how many active warns a member has\n' +
-          '• `/resetwarns [@user|id]` — Clear user warnings',
-        summary:
-          '**Chat Summary**\n' +
-          '• `/summary` — Recaps messages from when you were last online until now.\n' +
-          'Flood protection shares one summary if multiple members request it within the cooldown window.',
+        daily:
+          '**24-Hour Daily Race (`/daily`)**\n' +
+          '• Group owner sets Top 1–20 chatters, chooses a Star gift (1–100⭐), optional comment & funds vault.\n' +
+          '• Runs an exact **24-hour** countdown from launch, pins the race banner, and auto-pays winners.\n' +
+          '• Group admins and owners are excluded from the leaderboard.',
+        airdrop:
+          '**Timed Raffle Airdrop (`/airdrop`)**\n' +
+          '• Pick custom duration (30s to 7d), custom Host name, Star gift (<=100⭐), and optional Must-Join chat.\n' +
+          '• Uses an `"Enter the Airdrop"` Bot DM redirect button and updates participant counts live every 30 seconds.',
+        sendgifts:
+          '**Direct Star Gifts (`/sendgifts`)**\n' +
+          '• Anyone can gift up to 100 recipients or public channels (`<=100⭐` per gift).\n' +
+          '• Pricing: **0%** fee under 100⭐ · **10%** fee from 100⭐ · **0%** for bot owner.',
+        giveaway:
+          '**Hold Still & Chat Race (`/giveaway`)**\n' +
+          '• `/giveaway 2m 300 stars` — Staying Still (hold the last message timer to win).\n' +
+          '• `/giveaway race 2m 300 stars` — Chat Race (most messages before timer ends).\n' +
+          '• `/endgiveaway` — Stop the active group event early.',
       };
       setMessages((prev) =>
         prev.map((m) =>
@@ -1048,135 +1273,349 @@ export default function TelegramBotPreview() {
       return;
     }
 
-    if (callbackData.startsWith('cfg:')) {
-      const [, gidStr, field] = callbackData.split(':');
-      const gid = Number(gidStr);
-      if (!isPrivilegedRole(activeSender.role)) {
-        botReply(gid, `Permission denied for @${activeSender.username}. Only administrators can change settings.`);
+    if (callbackData.startsWith('drop:')) {
+      const parts = callbackData.split(':');
+      const action = parts[1];
+      const arg = parts[2] ?? '';
+
+      const editAdMsg = (text: string, buttons?: InlineBtn[][]) =>
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msgId ? { ...m, text, inlineButtons: buttons } : m))
+        );
+
+      const defaultHost = activeSender.username
+        ? `@${activeSender.username}`
+        : activeSender.firstName;
+
+      if (action === 'cancel') {
+        setAirdropWizard(null);
+        editAdMsg('✅ Airdrop setup cancelled.');
         return;
       }
-      const targetGroup = groups.find((g) => g.groupId === gid);
-      if (!targetGroup) return;
-      const key = field as keyof GroupSettings;
-      const nextVal = !Boolean(targetGroup[key]);
-      const updatedGroup = { ...targetGroup, [key]: nextVal } as GroupSettings;
-      updateGroup(gid, { [key]: nextVal } as Partial<GroupSettings>);
-      emitLog(
-        gid,
-        'config_change',
-        activeSender.id,
-        activeSender.username,
-        activeSender.id,
-        `@${activeSender.username}`,
-        `${String(field)} → ${nextVal ? 'ON' : 'OFF'}`
-      );
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId
-            ? {
-                ...m,
-                text: formatSettingsText(updatedGroup),
-                inlineButtons: SettingsButtons(updatedGroup),
-              }
-            : m
-        )
-      );
-      return;
-    }
 
-    if (callbackData.startsWith('captcha:')) {
-      const token = callbackData.split(':').pop() ?? '';
-      const session = captchas.find((c) => c.token === token);
-      if (!session || session.status !== 'pending') {
-        botReply(activeChatId, 'Verification challenge already used or expired.', undefined, undefined, undefined, {
-          ephemeral: true,
-          visibleToUserId: activeSender.id,
+      if (action === 'step_slots') {
+        const cur: AirdropWizardState = airdropWizard ?? {
+          step: 'slots',
+          totalSlots: 10,
+          durationSec: 300,
+          giftLabel: '🧸 Teddy (15⭐)',
+          giftCost: 15,
+          hostName: defaultHost,
+          mustJoinChat: null,
+        };
+        setAirdropWizard({ ...cur, step: 'slots' });
+        editAdMsg(
+          '🎁 **Raffle Airdrop — Step 1/6: Number of Winners**\n_Tap a number below or type any number from 1 to 100:_',
+          [
+            [
+              { label: '5', callbackData: 'drop:slots:5' },
+              { label: '10', callbackData: 'drop:slots:10' },
+              { label: '15', callbackData: 'drop:slots:15' },
+              { label: '25', callbackData: 'drop:slots:25' },
+            ],
+            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
+        return;
+      }
+
+      if (action === 'slots') {
+        const slots = Math.max(1, Math.min(100, Number(arg || 10)));
+        const cur: AirdropWizardState = airdropWizard ?? {
+          step: 'duration',
+          totalSlots: slots,
+          durationSec: 300,
+          giftLabel: '🧸 Teddy (15⭐)',
+          giftCost: 15,
+          hostName: defaultHost,
+          mustJoinChat: null,
+        };
+        setAirdropWizard({ ...cur, totalSlots: slots, step: 'duration' });
+        editAdMsg(
+          `⏳ **Raffle Airdrop — Step 2/6: Duration**\n• **Winners:** **${slots}**\n\nPick a duration below or tap **⏱ Custom Time** (e.g. \`45s\`, \`20m\`, \`2h\`, \`1d\`):`,
+          [
+            [
+              { label: '2 min', callbackData: 'drop:dur:120' },
+              { label: '5 min', callbackData: 'drop:dur:300' },
+            ],
+            [
+              { label: '10 min', callbackData: 'drop:dur:600' },
+              { label: '15 min', callbackData: 'drop:dur:900' },
+            ],
+            [{ label: '⏱ Custom Time', callbackData: 'drop:dur:custom' }],
+            [
+              { label: '« Back', callbackData: 'drop:step_slots' },
+              { label: 'Cancel', callbackData: 'drop:cancel' },
+            ],
+          ]
+        );
+        return;
+      }
+
+      if (action === 'step_dur') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        setAirdropWizard({ ...cur, step: 'duration' });
+        editAdMsg(
+          `⏳ **Raffle Airdrop — Step 2/6: Duration**\n• **Winners:** **${cur.totalSlots}**\n\nPick a duration below or tap **⏱ Custom Time** (e.g. \`45s\`, \`20m\`, \`2h\`, \`1d\`):`,
+          [
+            [
+              { label: '2 min', callbackData: 'drop:dur:120' },
+              { label: '5 min', callbackData: 'drop:dur:300' },
+            ],
+            [
+              { label: '10 min', callbackData: 'drop:dur:600' },
+              { label: '15 min', callbackData: 'drop:dur:900' },
+            ],
+            [{ label: '⏱ Custom Time', callbackData: 'drop:dur:custom' }],
+            [
+              { label: '« Back', callbackData: 'drop:step_slots' },
+              { label: 'Cancel', callbackData: 'drop:cancel' },
+            ],
+          ]
+        );
+        return;
+      }
+
+      if (action === 'dur') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        if (arg === 'custom') {
+          setAirdropWizard({ ...cur, step: 'dur_custom' });
+          editAdMsg(
+            '⏱ **Enter Custom Airdrop Duration**\n\nSend your own duration between **30s** and **7d** (e.g. `45s`, `20m`, `2h`, `1d`, or plain minutes like `25`):',
+            [
+              [
+                { label: '« Back', callbackData: 'drop:step_dur' },
+                { label: 'Cancel', callbackData: 'drop:cancel' },
+              ],
+            ]
+          );
+          return;
+        }
+        const durSec = Math.max(30, Math.min(7 * 86400, Number(arg || 300)));
+        setAirdropWizard({ ...cur, durationSec: durSec, step: 'gift' });
+        editAdMsg(
+          `🎁 **Raffle Airdrop — Step 3/6: Choose Gift**\n• **Winners:** **${cur.totalSlots}** · **Duration:** **${formatAirdropDuration(durSec)}**\n\nSelect a gift or type a Star amount (1–100):`,
+          [
+            [
+              { label: '🧸 Teddy (15⭐)', callbackData: 'drop:gift:teddy' },
+              { label: '❤️ Heart (15⭐)', callbackData: 'drop:gift:heart' },
+            ],
+            [
+              { label: '🎁 Gift Box (25⭐)', callbackData: 'drop:gift:giftbox' },
+              { label: '💎 Diamond (100⭐)', callbackData: 'drop:gift:diamond' },
+            ],
+            [
+              { label: '« Back', callbackData: 'drop:step_dur' },
+              { label: 'Cancel', callbackData: 'drop:cancel' },
+            ],
+          ]
+        );
+        return;
+      }
+
+      if (action === 'gift') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        const gift = resolveGiftSpec(arg || 'teddy');
+        if (gift.error) {
+          botReply(BOT_DM_ID, gift.error);
+          return;
+        }
+        const hostVal = cur.hostName || defaultHost;
+        setAirdropWizard({
+          ...cur,
+          giftLabel: gift.label,
+          giftCost: gift.cost,
+          hostName: hostVal,
+          step: 'host',
         });
+        editAdMsg(
+          `👤 **Raffle Airdrop — Step 4/6: Host Name**\n• **Current Host:** \`${hostVal}\`\n\nTap below to keep this name, or type any custom host / brand name:`,
+          [
+            [{ label: `✅ Use ${hostVal.slice(0, 24)}`, callbackData: 'drop:host:keep' }],
+            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
         return;
       }
-      setCaptchas((prev) =>
-        prev.map((c) => (c.id === session.id ? { ...c, status: 'verified' } : c))
-      );
-      setRestrictions((prev) =>
-        prev.filter((r) => !(r.groupId === session.groupId && r.userId === session.userId))
-      );
-      emitLog(
-        session.groupId,
-        'captcha_verified',
-        session.userId,
-        session.username,
-        session.userId,
-        `@${session.username}`,
-        'Verified via ephemeral button CAPTCHA'
-      );
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId
-            ? {
-                ...m,
-                text: `✅ **Verified!** You can now chat in this group.`,
-                inlineButtons: undefined,
-                ephemeral: true,
-                visibleToUserId: session.userId,
-              }
-            : m
-        )
-      );
-      return;
-    }
 
-    if (callbackData.startsWith('unban:')) {
-      const [, gidStr, uidStr] = callbackData.split(':');
-      if (!isPrivilegedRole(activeSender.role)) {
-        botReply(Number(gidStr), 'Administrator permissions required.');
+      if (action === 'host') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        setAirdropWizard({ ...cur, step: 'required_chat' });
+        editAdMsg(
+          `📢 **Raffle Airdrop — Step 5/6: Required Channel / Group**\n• **Host:** ${cur.hostName}\n\nSend a \`@channel\` handle (e.g. \`@comworldwide\`) or tap **Skip**:`,
+          [
+            [{ label: '⏭ Skip (Open to Everyone)', callbackData: 'drop:req:skip' }],
+            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
         return;
       }
-      const gid = Number(gidStr);
-      const uid = Number(uidStr);
-      setRestrictions((prev) => prev.filter((r) => !(r.groupId === gid && r.userId === uid)));
-      emitLog(gid, 'unban', uid, null, activeSender.id, `@${activeSender.username}`, 'Quick unban button');
-      botReply(gid, `Unbanned user \`${uid}\` (by @${activeSender.username}).`);
-      return;
-    }
 
-    if (callbackData.startsWith('unmute:')) {
-      const [, gidStr, uidStr] = callbackData.split(':');
-      if (!isPrivilegedRole(activeSender.role)) {
-        botReply(Number(gidStr), 'Administrator permissions required.');
+      if (action === 'req') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        const mustJoin = arg === 'skip' ? null : cur.mustJoinChat;
+        const next: AirdropWizardState = { ...cur, mustJoinChat: mustJoin, step: 'ready' };
+        setAirdropWizard(next);
+        const subtotal = next.totalSlots * next.giftCost;
+        const fee = activeSender.id !== BOT_OWNER_ID && subtotal >= 100 ? Math.floor((subtotal * 10) / 100) : 0;
+        const total = subtotal + fee;
+        editAdMsg(
+          `💳 **Raffle Airdrop — Review & Launch**\n\n` +
+            `• **Host:** ${next.hostName}\n` +
+            `• **Prize:** ${next.totalSlots}× ${next.giftLabel}\n` +
+            `• **Duration:** ${formatAirdropDuration(next.durationSec)}\n` +
+            `• **Condition:** ${next.mustJoinChat ? `Join ${next.mustJoinChat}` : 'Open to everyone'}\n` +
+            `• **Total Required:** **${total}⭐**`,
+          [
+            [{ label: `💳 Pay ${total}⭐ & Launch Airdrop`, callbackData: 'drop:launch' }],
+            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
         return;
       }
-      const gid = Number(gidStr);
-      const uid = Number(uidStr);
-      setRestrictions((prev) => prev.filter((r) => !(r.groupId === gid && r.userId === uid)));
-      emitLog(gid, 'unmute', uid, null, activeSender.id, `@${activeSender.username}`, 'Quick unmute button');
-      botReply(gid, `Unmuted user \`${uid}\` (by @${activeSender.username}).`);
-      return;
-    }
 
-    if (callbackData.startsWith('rmwarn:')) {
-      const [, warnIdStr, gidStr, uidStr] = callbackData.split(':');
-      const gid = Number(gidStr);
-      if (!isPrivilegedRole(activeSender.role)) {
-        botReply(gid, 'Administrator permissions required.');
+      if (action === 'launch') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        const now = Date.now();
+        const code = Math.random().toString(36).slice(2, 8);
+        const subtotal = cur.totalSlots * cur.giftCost;
+        const fee = activeSender.id !== BOT_OWNER_ID && subtotal >= 100 ? Math.floor((subtotal * 10) / 100) : 0;
+        const draft: AirdropDraft = {
+          code,
+          creatorId: activeSender.id,
+          hostName: cur.hostName || defaultHost,
+          durationSec: cur.durationSec,
+          endsAt: now + cur.durationSec * 1000,
+          totalGifts: cur.totalSlots,
+          giftLabel: cur.giftLabel,
+          giftCost: cur.giftCost,
+          mustJoinChat: cur.mustJoinChat,
+          broadcastEnabled: true,
+          lastCardUpdateAt: now,
+          entrants: [],
+          status: 'active',
+        };
+        const targetGroupId = selectedGiveawayGroupId ?? groups[0].groupId;
+        const cardText = buildAirdropCardText(draft, now);
+        const cardId = botReply(
+          targetGroupId,
+          cardText,
+          undefined,
+          [
+            [{ label: 'Enter the Airdrop', callbackData: `drop:enter:${code}` }],
+            [{ label: '⚡ Draw Now', callbackData: `drop:draw:${code}` }],
+          ]
+        );
+        draft.cardMsgId = cardId;
+        setAirdrops((prev) => [{ ...draft, cardMsgId: cardId }, ...prev]);
+        setAirdropWizard(null);
+        recordPayment(activeSender.id, activeSender.username, 'airdrop', subtotal, fee, 'paid');
+        editAdMsg(
+          `✅ **Airdrop Live!** Posted in **${groups.find((g) => g.groupId === targetGroupId)?.groupTitle ?? 'Group'}**.\n` +
+            `Participants (` +
+            `Entries - 0` +
+            `) & remaining time update automatically every **30 seconds**.`,
+          [[{ label: 'Open Group Card', callbackData: `nav:${targetGroupId}` }]]
+        );
         return;
       }
-      const warnId = Number(warnIdStr);
-      const uid = Number(uidStr);
-      const warnThreshold = groups.find((g) => g.groupId === gid)?.warnThreshold ?? activeGroup?.warnThreshold ?? 3;
-      const remaining = getActiveWarnings(gid, uid).filter((w) => w.id !== warnId).length;
-      setWarnings((prev) => prev.filter((w) => w.id !== warnId));
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId
-            ? {
-                ...m,
-                text: `✅ Warning removed by @${activeSender.username} (active warnings: **${remaining}/${warnThreshold}**).`,
-                inlineButtons: undefined,
-              }
-            : m
-        )
-      );
-      return;
+
+      if (action === 'demo') {
+        const durSec = Math.max(30, Math.min(7 * 86400, Number(arg || 300)));
+        const now = Date.now();
+        const code = Math.random().toString(36).slice(2, 8);
+        const draft: AirdropDraft = {
+          code,
+          creatorId: activeSender.id,
+          hostName: defaultHost,
+          durationSec: durSec,
+          endsAt: now + durSec * 1000,
+          totalGifts: 15,
+          giftLabel: '🧸 Teddy (15⭐)',
+          giftCost: 15,
+          mustJoinChat: '@comworldwide',
+          broadcastEnabled: true,
+          lastCardUpdateAt: now,
+          entrants: [
+            { id: SIM_USERS[3].id, username: SIM_USERS[3].username, firstName: SIM_USERS[3].firstName },
+          ],
+          status: 'active',
+        };
+        const targetGroupId = selectedGiveawayGroupId ?? groups[0].groupId;
+        const cardText = buildAirdropCardText(draft, now);
+        const cardId = botReply(
+          targetGroupId,
+          cardText,
+          undefined,
+          [
+            [{ label: 'Enter the Airdrop', callbackData: `drop:enter:${code}` }],
+            [{ label: '⚡ Draw Now', callbackData: `drop:draw:${code}` }],
+          ]
+        );
+        setAirdrops((prev) => [{ ...draft, cardMsgId: cardId }, ...prev]);
+        recordPayment(activeSender.id, activeSender.username, 'airdrop', 225, 0, 'paid');
+        editAdMsg(
+          `✅ **Airdrop Posted!** (\`${formatAirdropDuration(durSec)}\`)\n` +
+            `Direct Link: \`t.me/${BOT_USERNAME}?start=drop_${code}\``,
+          [[{ label: 'Open Group Card', callbackData: `nav:${targetGroupId}` }]]
+        );
+        return;
+      }
+
+      if (action === 'enter' || action === 'join') {
+        const drop = airdrops.find((a) => a.code === arg && a.status === 'active');
+        if (!drop) {
+          botReply(activeChatId, '🏁 This airdrop has already ended.');
+          return;
+        }
+        const already = drop.entrants.some((e) => e.id === activeSender.id);
+        const updatedEntrants = already
+          ? drop.entrants
+          : [
+              ...drop.entrants,
+              { id: activeSender.id, username: activeSender.username, firstName: activeSender.firstName },
+            ];
+        const nextDrop: AirdropDraft = { ...drop, entrants: updatedEntrants };
+        setAirdrops((prev) => prev.map((a) => (a.code === arg ? nextDrop : a)));
+        if (!isBotDm) {
+          setActiveChatId(BOT_DM_ID);
+          setReplyToId(null);
+        }
+        const remSec = Math.max(0, Math.ceil((drop.endsAt - Date.now()) / 1000));
+        botReply(
+          BOT_DM_ID,
+          already
+            ? `✅ You already entered **${drop.totalGifts}x ${extractGiftEmoji(drop.giftLabel)} airdrop**!\n• **Total Entries:** ${updatedEntrants.length}\n• **Airdrop ends in:** ${formatAirdropDuration(remSec)}`
+            : `✅ **You entered the airdrop! Good luck! 🍀**\n\n• **Host:** ${drop.hostName}\n• **Total Entries:** ${updatedEntrants.length} _(card updates every 30s)_\n• **Airdrop ends in:** ${formatAirdropDuration(remSec)}`
+        );
+        return;
+      }
+
+      if (action === 'draw') {
+        const drop = airdrops.find((a) => a.code === arg && a.status === 'active');
+        if (!drop) return;
+        setAirdrops((prev) =>
+          prev.map((a) => (a.code === arg ? { ...a, status: 'finalized' } : a))
+        );
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId
+              ? {
+                  ...m,
+                  text: buildAirdropEndedText(drop),
+                  inlineButtons: undefined,
+                }
+              : m
+          )
+        );
+        return;
+      }
     }
 
     if (callbackData.startsWith('starspay:')) {
@@ -1189,7 +1628,7 @@ export default function TelegramBotPreview() {
       }
       const nextBal = (starVaults[gid] ?? 0) + amount;
       setStarVaults((prev) => ({ ...prev, [gid]: nextBal }));
-      emitLog(gid, 'stars_deposit', activeSender.id, activeSender.username, activeSender.id, `@${activeSender.username}`, `Deposited ${amount} Stars (vault: ${nextBal})`);
+      recordPayment(activeSender.id, activeSender.username, 'daily_deposit', amount, 0, 'paid');
       const grpTitle = groups.find((g) => g.groupId === gid)?.groupTitle ?? 'Group';
       if (dailyWizard && dailyWizard.groupId === gid && dailyWizard.step === 'deposit') {
         const dep = buildDepositStep(dailyWizard, nextBal);
@@ -1227,7 +1666,9 @@ export default function TelegramBotPreview() {
         setDailyWizard(null);
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === msgId ? { ...m, text: 'Daily giveaway setup cancelled.', inlineButtons: undefined } : m
+            m.id === msgId
+              ? { ...m, text: 'Daily race setup cancelled.', inlineButtons: undefined }
+              : m
           )
         );
         return;
@@ -1252,14 +1693,17 @@ export default function TelegramBotPreview() {
             };
 
       const editMsg = (text: string, buttons?: InlineBtn[][]) =>
-        setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, text, inlineButtons: buttons } : m)));
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msgId ? { ...m, text, inlineButtons: buttons } : m))
+        );
 
       if (action === 'begin') {
         setSendGiftsWizard(null);
+        setBroadcastWizard(null);
         const next: DailyWizardState = { ...wiz, step: 'winners' };
         setDailyWizard(next);
         editMsg(
-          `🎁 **Step 1/4 — Winners** (${grpTitle})\nHow many **top chatters** should win today's 1-day giveaway?\n_Tap a button below or type any number from 1 to 20._`,
+          `🎁 **Step 1/4 — Winners** (${grpTitle})\nHow many **top chatters** should win this 24-hour race?\n_Tap a button below or type any number from 1 to 20._`,
           buildWinnersButtons(gid)
         );
         return;
@@ -1292,7 +1736,12 @@ export default function TelegramBotPreview() {
           botReply(BOT_DM_ID, gift.error);
           return;
         }
-        const next: DailyWizardState = { ...wiz, giftLabel: gift.label, giftCost: gift.cost, step: 'comment' };
+        const next: DailyWizardState = {
+          ...wiz,
+          giftLabel: gift.label,
+          giftCost: gift.cost,
+          step: 'comment',
+        };
         setDailyWizard(next);
         editMsg(
           `💬 **Step 3/4 — Gift Comment** (${grpTitle})\n**Winners:** Top **${wiz.topN}** · **Gift:** ${gift.label}\n\nWould you like to include a custom message with each delivered gift?`,
@@ -1346,7 +1795,9 @@ export default function TelegramBotPreview() {
           editMsg(dep.text, dep.buttons);
           return;
         }
-        const todayKey = new Date().toISOString().slice(0, 10);
+        const now = Date.now();
+        const endsAt = now + DAILY_RACE_DURATION_MS;
+        const raceMarker = `t:${Math.floor(endsAt / 1000)}`;
         const cfg: DailyGiveawayConfig = {
           groupId: gid,
           enabled: true,
@@ -1355,14 +1806,29 @@ export default function TelegramBotPreview() {
           giftCostStars: wiz.giftCost,
           comment: wiz.comment,
           configuredBy: activeSender.id,
-          lastPayoutDay: `r:${todayKey}`,
+          startedAt: now,
+          endsAt,
+          raceMarker,
         };
         setDailyGiveaways((prev) => ({ ...prev, [gid]: cfg }));
         setDailyWizard(null);
-        emitLog(gid, 'daily_giveaway_set', gid, groups.find((g) => g.groupId === gid)?.groupUsername ?? null, activeSender.id, `@${activeSender.username}`, `1-day GW: Top ${wiz.topN} · ${wiz.giftLabel} · ${wiz.comment ? `"${wiz.comment}"` : 'no comment'}`);
+
+        botReply(
+          gid,
+          `🏁 **Daily Race Started! (24 Hours)**\n` +
+            `📌 _Pinned in group_\n\n` +
+            `🎁 **Prize:** **${wiz.giftLabel}** × Top **${wiz.topN}** Chatters\n` +
+            `⏳ **Ends:** 24 hours from now (${formatRaceTimeLeft(endsAt, now)})\n` +
+            `💬 Keep chatting to climb the leaderboard!\n` +
+            `_Admins and owners are excluded._`,
+          undefined,
+          undefined,
+          EVENT_BANNER_URL
+        );
+
         const panel = renderStarVaultPanel(gid, cfg);
         editMsg(
-          `🚀 **1-Day Giveaway Launched!**\nIt will deliver at the end of today and **stop automatically** until you run \`/daily\` again.\n\n${panel.text}`,
+          `🚀 **24-Hour Daily Race Launched!**\nIt runs for **24 hours** from now and auto-pays winners cleanly.\n\n${panel.text}`,
           panel.buttons
         );
         return;
@@ -1388,7 +1854,7 @@ export default function TelegramBotPreview() {
           replyChat,
           `⭐ **Telegram Stars Invoice (XTR)**\n` +
             `Deposit **${amt} Stars** into **@${BOT_USERNAME}** giveaway vault for **${groups.find((g) => g.groupId === gid)?.groupTitle ?? 'Group'}**.\n` +
-            `Only the group owner can spend stored Stars on daily gifts.`,
+            `Only the group owner can spend stored Stars on 24h daily races.`,
           undefined,
           [[{ label: `Pay ${amt} ⭐`, callbackData: `starspay:${gid}:${amt}` }]]
         );
@@ -1406,7 +1872,9 @@ export default function TelegramBotPreview() {
       const action = parts[1];
       const arg = parts[2];
       const editSgMsg = (text: string, buttons?: InlineBtn[][]) =>
-        setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, text, inlineButtons: buttons } : m)));
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msgId ? { ...m, text, inlineButtons: buttons } : m))
+        );
 
       if (action === 'cancel') {
         setSendGiftsWizard(null);
@@ -1468,7 +1936,12 @@ export default function TelegramBotPreview() {
           botReply(BOT_DM_ID, gift.error);
           return;
         }
-        const next: SendGiftsWizardState = { ...wiz, giftLabel: gift.label, giftCost: gift.cost, step: 'targets' };
+        const next: SendGiftsWizardState = {
+          ...wiz,
+          giftLabel: gift.label,
+          giftCost: gift.cost,
+          step: 'targets',
+        };
         setSendGiftsWizard(next);
         const prompt = buildSgTargetsPrompt(next);
         editSgMsg(prompt.text, prompt.buttons);
@@ -1496,7 +1969,10 @@ export default function TelegramBotPreview() {
           setSendGiftsWizard({ ...wiz, step: 'comment_text' });
           editSgMsg(
             '✍️ Send your **gift comment** now (max 128 chars, attached to each gift):',
-            [[{ label: 'Not Required', callbackData: 'sg:cmt:no' }], [{ label: 'Cancel', callbackData: 'sg:cancel' }]]
+            [
+              [{ label: 'Not Required', callbackData: 'sg:cmt:no' }],
+              [{ label: 'Cancel', callbackData: 'sg:cancel' }],
+            ]
           );
           return;
         }
@@ -1514,8 +1990,10 @@ export default function TelegramBotPreview() {
         }
         const totalDelivered = wiz.targets.length * wiz.giftsEach;
         const subtotalStars = totalDelivered * wiz.giftCost;
-        const feeStars = subtotalStars >= 100 ? Math.floor((subtotalStars * 10) / 100) : 0;
+        const isOwner = activeSender.id === BOT_OWNER_ID;
+        const feeStars = !isOwner && subtotalStars >= 100 ? Math.floor((subtotalStars * 10) / 100) : 0;
         const totalStars = subtotalStars + feeStars;
+        recordPayment(activeSender.id, activeSender.username, 'sendgifts', subtotalStars, feeStars, 'paid');
         setSendGiftsWizard(null);
         editSgMsg(
           `🎉 **Star Gift Delivery Complete** (${totalStars}⭐${feeStars > 0 ? ` incl. ${feeStars}⭐ fee` : ''})\n\n` +
@@ -1580,7 +2058,7 @@ export default function TelegramBotPreview() {
       `👤 **Step 4/6 — Recipients (Anyone in Telegram)**\n\n` +
       `• **Gift:** ${wiz.giftLabel}\n` +
       `• **Recipients Planned:** ${wiz.recipientsCount} · **Gifts Each:** ${wiz.giftsEach}\n\n` +
-      `Pick any Telegram user, forward a message, share a contact, or send **@usernames** / numeric **user IDs** (e.g. \`@alice @bob 123456789\`):`,
+      `Send **@usernames**, public **@channels**, or numeric **user IDs** (e.g. \`@alex_member @maya_racer\`):`,
     buttons: [
       [{ label: '« Back', callbackData: 'sg:step_gift' }],
       [{ label: 'Cancel', callbackData: 'sg:cancel' }],
@@ -1607,13 +2085,14 @@ export default function TelegramBotPreview() {
 
   const buildSgPaymentPrompt = (wiz: SendGiftsWizardState) => {
     const subtotalStars = wiz.targets.length * wiz.giftsEach * wiz.giftCost;
-    const feeStars = subtotalStars >= 100 ? Math.floor((subtotalStars * 10) / 100) : 0;
+    const isOwner = activeSender.id === BOT_OWNER_ID;
+    const feeStars = !isOwner && subtotalStars >= 100 ? Math.floor((subtotalStars * 10) / 100) : 0;
     const totalStars = subtotalStars + feeStars;
     const cmtLine = wiz.comment ? `\`${wiz.comment}\`` : '_Not required (no comment)_';
     const feeLine =
       feeStars > 0
         ? `• **Service Fee (10%):** +${feeStars} ⭐\n`
-        : `• **Service Fee:** 0 ⭐ (free under 100⭐)\n`;
+        : `• **Service Fee:** 0 ⭐ (${isOwner ? 'bot owner exempt' : 'free under 100⭐'})\n`;
     return {
       text:
         `⭐ **Step 6/6 — Stars Required & Payment**\n\n` +
@@ -1685,15 +2164,15 @@ export default function TelegramBotPreview() {
     const commentDisplay = wiz.comment ? `\`${wiz.comment}\`` : '_(none — normal gift)_';
     const statusLine =
       shortfall > 0
-        ? `⚠️ **Deposit needed:** **${shortfall} Stars** to launch this 1-day giveaway.`
-        : `✅ **Vault balance covers this giveaway!** Ready to launch for today.`;
+        ? `⚠️ **Deposit needed:** **${shortfall} Stars** to launch this 24-hour race.`
+        : `✅ **Vault balance covers this giveaway!** Ready to start 24h race.`;
     const primaryRow: InlineBtn[] =
       shortfall > 0
         ? [
             { label: `💳 Deposit ${shortfall} ⭐`, callbackData: `vault:fund:${wiz.groupId}:${shortfall}` },
             { label: '🔄 Refresh', callbackData: `sd:review:${wiz.groupId}` },
           ]
-        : [{ label: '🚀 Start 1-Day Giveaway', callbackData: `sd:confirm:${wiz.groupId}` }];
+        : [{ label: '🚀 Start 24h Race', callbackData: `sd:confirm:${wiz.groupId}` }];
     return {
       text:
         `⭐ **Step 4/4 — Star Balance Deposit**\n` +
@@ -1701,7 +2180,7 @@ export default function TelegramBotPreview() {
         `**Winners:** Top **${wiz.topN}** chatters\n` +
         `**Gift:** ${wiz.giftLabel} _(max 100⭐)_\n` +
         `**Comment:** ${commentDisplay}\n` +
-        `**Duration:** **1 day only** _(stops automatically after payout)_\n\n` +
+        `**Duration:** **24 hours** from launch _(auto-payout + auto-stop)_\n\n` +
         `**Required Balance:** **${required} Stars** (${wiz.topN} × ${wiz.giftCost}⭐)\n` +
         `**Current Vault:** **${balance} Stars**\n` +
         statusLine,
@@ -1729,30 +2208,34 @@ export default function TelegramBotPreview() {
     const leaderLines =
       leaders.length > 0
         ? leaders.map(([_, u], idx) => `${idx + 1}. @${u.username} — **${u.count}** msgs`).join('\n')
-        : 'No clean chat messages recorded today yet.';
+        : 'No eligible chat messages recorded yet.';
     const commentDisplay = cfg?.comment ? `\`${cfg.comment}\`` : '_(none — normal gift)_';
-    const dailyLine = cfg && cfg.enabled
-      ? `**Status:** Active today _(1-day run — auto-stops after payout)_\n**Prize:** Top **${cfg.topN}** (1–20) · ${cfg.giftLabel}\n**Comment:** ${commentDisplay}\n**Required:** **${cfg.topN * cfg.giftCostStars} Stars**`
-      : '**Status:** Inactive _(run `/daily` to launch a 1-day giveaway)_';
+    const dailyLine =
+      cfg && cfg.enabled
+        ? `**Status:** Active 24h Race (${formatRaceTimeLeft(cfg.endsAt, Date.now())})\n**Prize:** Top **${cfg.topN}** (1–20) · ${cfg.giftLabel}\n**Comment:** ${commentDisplay}\n**Required:** **${cfg.topN * cfg.giftCostStars} Stars**`
+        : '**Status:** Inactive _(run `/daily` to launch a 24h race)_';
     return {
       text:
-        `⭐ **Star Vault & Daily Gifts**\n` +
+        `⭐ **Star Vault & 24h Daily Race**\n` +
         `**Connected:** ${grpDisplay}\n` +
         `💰 **Stored Balance:** **${balance} Stars**\n` +
         `${dailyLine}\n\n` +
-        `**Today's Top Chatters:**\n${leaderLines}`,
+        `**Current Top Chatters (Admins excluded):**\n${leaderLines}`,
       buttons: [
-        [{ label: '🚀 Start 1-Day Giveaway', callbackData: `sd:begin:${gid}` }],
+        [{ label: '🚀 Start 24h Daily Race', callbackData: `sd:begin:${gid}` }],
         [
           { label: '+100 ⭐ Deposit', callbackData: `vault:fund:${gid}:100` },
-          { label: '🏁 End This Giveaway', callbackData: `vault:payout:${gid}` },
+          { label: '🏁 Finish & Pay Now', callbackData: `vault:payout:${gid}` },
         ],
         [{ label: '🔄 Switch Group', callbackData: 'gvswitch' }],
       ] as InlineBtn[][],
     };
   };
 
-  const recordDailyChatCount = (gid: number, user: { id: number; username: string; firstName: string }) => {
+  const recordDailyChatCount = (
+    gid: number,
+    user: { id: number; username: string; firstName: string }
+  ) => {
     let gMap = dailyCountsRef.current.get(gid);
     if (!gMap) {
       gMap = new Map();
@@ -1770,7 +2253,7 @@ export default function TelegramBotPreview() {
     const replyChat = isBotDm ? BOT_DM_ID : gid;
     const cfg = dailyGiveaways[gid];
     if (!cfg || !cfg.enabled) {
-      botReply(replyChat, 'No active 1-day giveaway. Run `/daily` first.');
+      botReply(replyChat, 'No active 24h daily race. Run `/daily` first.');
       return;
     }
     const gMap = dailyCountsRef.current.get(gid);
@@ -1780,93 +2263,78 @@ export default function TelegramBotPreview() {
           .slice(0, cfg.topN)
       : [];
     if (ranked.length === 0) {
-      botReply(replyChat, 'No eligible chatters recorded today.');
+      botReply(replyChat, 'No eligible chatters recorded during this 24h race.');
       return;
     }
     let remaining = starVaults[gid] ?? 0;
     const delivered: string[] = [];
     let skipped = 0;
-    for (const [uid, info] of ranked) {
+    for (const [, info] of ranked) {
       if (remaining < cfg.giftCostStars) {
         skipped++;
         continue;
       }
       remaining -= cfg.giftCostStars;
-      delivered.push(`${delivered.length + 1}. @${info.username} (${info.count} msgs) → **${cfg.giftLabel}**`);
-      emitLog(gid, 'gift_delivered', uid, info.username, BOT_ID, BOT_NAME, cfg.comment ? `Delivered ${cfg.giftLabel} · "${cfg.comment}"` : `Delivered ${cfg.giftLabel} (no comment)`);
+      delivered.push(
+        `${delivered.length + 1}. @${info.username} (${info.count} msgs) → **${cfg.giftLabel}**`
+      );
     }
     setStarVaults((prev) => ({ ...prev, [gid]: remaining }));
-    const todayKey = new Date().toISOString().slice(0, 10);
-    // Automatically stop after this 1-day run until the owner starts another via /daily
     setDailyGiveaways((prev) => ({
       ...prev,
-      [gid]: { ...cfg, enabled: false, lastPayoutDay: todayKey },
+      [gid]: { ...cfg, enabled: false },
     }));
     dailyCountsRef.current.set(gid, new Map());
 
     if (delivered.length === 0) {
       botReply(
         replyChat,
-        `Not enough stored Stars in the vault (**${remaining}⭐** left, need **${cfg.giftCostStars}⭐** per gift). Run \`/daily\` to deposit & start again.\n🏁 _This 1-day giveaway has ended._`
+        `Not enough stored Stars in the vault (**${remaining}⭐** left, need **${cfg.giftCostStars}⭐** per gift). Run \`/daily\` to deposit & start again.`
       );
       return;
     }
     const commentBlock = cfg.comment ? `\n\n💬 _"${cfg.comment}"_` : '';
     const footer = skipped > 0 ? `\n\n_(${skipped} winner(s) skipped due to low Star balance)_` : '';
     const announcement =
-      `🎁 **Daily Giveaway Delivered!**\n` +
+      `🎁 **24h Daily Race Ended & Gifts Delivered!**\n` +
       `Top **${delivered.length}** chatter(s) received **${cfg.giftLabel}**\n\n` +
       `${delivered.join('\n')}${commentBlock}\n` +
       `💰 Remaining vault: **${remaining} Stars**${footer}\n` +
-      `🏁 _This 1-day giveaway has ended automatically. Run \`/daily\` to host another._`;
+      `🏁 _This giveaway has ended. Run \`/daily\` to host another._`;
     botReply(gid, announcement);
     if (replyChat !== gid) {
       botReply(replyChat, announcement);
     }
   };
 
-  const formatSettingsText = (g: GroupSettings) =>
-    `**Settings — ${g.groupTitle}**\n` +
-    `Group ID: \`${g.groupId}\`\n` +
-    `• Anti-Link: **${g.antiLinkEnabled ? 'ON' : 'OFF'}** (${g.antiLinkAction})\n` +
-    `• Anti-Flood: **${g.antiFloodEnabled ? 'ON' : 'OFF'}** (${g.antiFloodLimit}/${g.antiFloodWindowSec}s)\n` +
-    `• Anti-Spam: **${g.antiSpamEnabled ? 'ON' : 'OFF'}** (repeat ${g.antiSpamRepeatThreshold})\n` +
-    `• Anti-Raid: **${g.antiRaidEnabled ? 'ON' : 'OFF'}** (${g.antiRaidJoinThreshold}/${g.antiRaidWindowSec}s)\n` +
-    `• CAPTCHA: **${g.captchaEnabled ? 'ON' : 'OFF'}** (${g.captchaTimeoutSec}s)\n` +
-    `• Summary Cooldown: **${g.summaryCooldownSec}s**\n` +
-    `• Warnings: **${g.warnThreshold}** → \`${g.warnOverflowAction}\`\n` +
-    `• Log Channel: \`${g.logChannelId}\``;
-
   const executeCommand = (raw: string, userMsgId: number) => {
     const [cmdRaw, ...restParts] = raw.trim().split(/\s+/);
     const cmd = cmdRaw.toLowerCase().split('@')[0];
-    const argText = restParts.join(' ');
-    const isAdmin = isPrivilegedRole(activeSender.role);
 
     if (cmd === '/start') {
       const rows: InlineBtn[][] = [
         [
           { label: '🎁 Send Gifts', callbackData: 'start:sendgifts' },
-          { label: '📢 Airdrop Link', callbackData: 'start:airdrop' },
+          { label: '🎲 Airdrop Draw', callbackData: 'start:airdrop' },
         ],
         [
-          { label: '🚀 Live Giveaway', callbackData: 'start:giveaway' },
-          { label: '⭐ Daily Giveaway', callbackData: 'start:daily' },
+          { label: '🏁 Live Giveaway', callbackData: 'start:giveaway' },
+          { label: '⭐ Daily Race (24h)', callbackData: 'start:daily' },
         ],
         [
           { label: '📌 Pick Group', callbackData: 'start:pickgc' },
           { label: '💬 Commands', callbackData: 'start:help' },
         ],
-        [{ label: '🛡 Add to a Group', callbackData: 'start:addgroup' }],
+        [{ label: '➕ Add to a Group', callbackData: 'start:addgroup' }],
       ];
       if (activeSender.id === BOT_OWNER_ID) {
         rows.push([{ label: '👑 Owner Dashboard', callbackData: 'owner:dash' }]);
       }
       botReply(
         activeChatId,
-        `**Welcome to Elite Moderation**\n` +
-          `Everything in one place for your group chat\n\n` +
-          `⭐ **Star Gifts** · 🎁 **Giveaways** · 🛡 **Moderation**\n` +
+        `**Welcome to Elite Gifts & Giveaways**\n` +
+          `Everything in one place for Star gifts & group contests\n\n` +
+          `⭐ **24h Daily Race** · 🎲 **Airdrops** · 🎁 **Star Gifts** · ⏳ **Hold Still**\n` +
           `Sponsored by @comworldwide\n\n` +
           `Please choose an option below`,
         userMsgId,
@@ -1878,17 +2346,90 @@ export default function TelegramBotPreview() {
 
     if (cmd === '/dashboard') {
       if (activeSender.id !== BOT_OWNER_ID) {
-        botReply(activeChatId, 'Access denied. Only the bot owner can view the admin dashboard.', userMsgId);
+        botReply(
+          activeChatId,
+          'Access denied. Only the bot owner can view the admin dashboard.',
+          userMsgId
+        );
         return;
       }
-      botReply(activeChatId, buildOwnerDashboardText(), userMsgId, buildOwnerDashboardButtons());
+      botReply(
+        activeChatId,
+        buildOwnerTabText('live'),
+        userMsgId,
+        buildOwnerDashboardButtons(groups, 'live')
+      );
+      return;
+    }
+
+    if (cmd === '/broadcast') {
+      if (activeSender.id !== BOT_OWNER_ID) {
+        botReply(activeChatId, 'Access denied. Bot owner only.', userMsgId);
+        return;
+      }
+      if (!isBotDm) {
+        botReply(
+          activeChatId,
+          '🔒 `/broadcast` works only in **my DM**. Tap below to open DM.',
+          undefined,
+          [[{ label: 'Open Bot DM', callbackData: 'nav:dm' }]],
+          undefined,
+          { ephemeral: true, visibleToUserId: activeSender.id }
+        );
+        return;
+      }
+      setSendGiftsWizard(null);
+      setDailyWizard(null);
+      setAirdropWizard(null);
+      const inlineText = raw.replace(/^\/\S+/, '').trim();
+      const draftText = inlineText || (replyTargetMsg ? replyTargetMsg.text : '');
+      if (draftText) {
+        const userCount = Math.max(0, SIM_USERS.length - 1);
+        const groupCount = groups.length;
+        setBroadcastWizard({ step: 'confirm', preview: draftText });
+        botReply(
+          BOT_DM_ID,
+          `📣 **Broadcast Ready — Choose Audience**\n\n` +
+            `• **Bot Users:** ${userCount}\n` +
+            `• **Connected Groups:** ${groupCount}\n` +
+            `• **Preview:** \`${draftText.slice(0, 120)}\`\n\n` +
+            `_Users who blocked the bot or groups where bot lacks send access are safely skipped._`,
+          userMsgId,
+          [
+            [
+              { label: `👤 Bot Users (${userCount})`, callbackData: 'owner:bcast:users' },
+              { label: `👥 Groups (${groupCount})`, callbackData: 'owner:bcast:groups' },
+            ],
+            [
+              {
+                label: `🌐 Users & Groups (${userCount + groupCount})`,
+                callbackData: 'owner:bcast:both',
+              },
+            ],
+            [
+              { label: '✏️ Change Message', callbackData: 'owner:bcast:recompose' },
+              { label: '❌ Cancel', callbackData: 'owner:bcast:cancel' },
+            ],
+          ]
+        );
+        return;
+      }
+      setBroadcastWizard({ step: 'compose', preview: '' });
+      botReply(
+        BOT_DM_ID,
+        '📣 **Owner Broadcast**\n\nSend the update message you want to broadcast now (text, link, or announcement), or tap **Cancel**.\n_Tip: You can also run `/broadcast <message>` directly._',
+        userMsgId,
+        [[{ label: '❌ Cancel', callbackData: 'owner:bcast:cancel' }]]
+      );
       return;
     }
 
     if (cmd === '/cancel') {
-      const hadWizard = Boolean(sendGiftsWizard || dailyWizard);
+      const hadWizard = Boolean(sendGiftsWizard || dailyWizard || broadcastWizard || airdropWizard);
       setSendGiftsWizard(null);
       setDailyWizard(null);
+      setAirdropWizard(null);
+      setBroadcastWizard(null);
       if (isBotDm) {
         setMessages((prev) => prev.filter((m) => m.groupId !== BOT_DM_ID));
         botReply(
@@ -1908,9 +2449,9 @@ export default function TelegramBotPreview() {
     if (cmd === '/help') {
       botReply(
         activeChatId,
-        `**@${BOT_USERNAME} Command Modules**\nSelect a category below to inspect commands:` +
+        `**@${BOT_USERNAME} Gifting & Giveaways**\nSelect a feature below:` +
           (isBotDm
-            ? '\n\n**Star Gifts & Giveaways (DM)**\n`/sendgifts` `/pickgc` `/giveaway` `/daily` `/airdrop` `/endgiveaway` `/cancel`'
+            ? '\n\n`/sendgifts` `/airdrop` `/daily` `/giveaway` `/pickgc` `/endgiveaway` `/cancel`'
             : ''),
         userMsgId,
         HelpButtons()
@@ -1936,6 +2477,8 @@ export default function TelegramBotPreview() {
         return;
       }
       setDailyWizard(null);
+      setAirdropWizard(null);
+      setBroadcastWizard(null);
       setSendGiftsWizard({
         step: 'recipients',
         recipientsCount: 1,
@@ -1954,7 +2497,60 @@ export default function TelegramBotPreview() {
       return;
     }
 
-    // All giveaway & Star Vault commands work strictly in Bot DM with GC picker first
+    if (cmd === '/airdrop') {
+      if (!isBotDm) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === userMsgId ? { ...m, deleted: true, deletedReason: 'Moved to private DM' } : m
+          )
+        );
+        botReply(
+          activeChatId,
+          '🔒 `/airdrop` works in **my DM**. Tap below to create a timed raffle airdrop.',
+          undefined,
+          [[{ label: 'Open Bot DM for Airdrop', callbackData: 'nav:dm' }]],
+          undefined,
+          { ephemeral: true, visibleToUserId: activeSender.id }
+        );
+        return;
+      }
+      setDailyWizard(null);
+      setSendGiftsWizard(null);
+      setBroadcastWizard(null);
+      const defaultHost = activeSender.username
+        ? `@${activeSender.username}`
+        : activeSender.firstName;
+      setAirdropWizard({
+        step: 'slots',
+        totalSlots: 15,
+        durationSec: 300,
+        giftLabel: '🧸 Teddy (15⭐)',
+        giftCost: 15,
+        hostName: defaultHost,
+        mustJoinChat: null,
+      });
+      botReply(
+        BOT_DM_ID,
+        `🎁 **Raffle Airdrop — Step 1/6: Number of Winners**\n` +
+          `Create a custom-timer airdrop with a custom Host name and live **30s** participant updates.\n\n` +
+          `_Tap a number below, type 1–100, or launch an instant 15× 🧸 sample:_`,
+        userMsgId,
+        [
+          [
+            { label: '5', callbackData: 'drop:slots:5' },
+            { label: '10', callbackData: 'drop:slots:10' },
+            { label: '15', callbackData: 'drop:slots:15' },
+            { label: '25', callbackData: 'drop:slots:25' },
+          ],
+          [
+            { label: '⚡ Instant Sample: 15× 🧸 (5m)', callbackData: 'drop:demo:300' },
+            { label: 'Cancel', callbackData: 'drop:cancel' },
+          ],
+        ]
+      );
+      return;
+    }
+
     if (GIVEAWAY_DM_COMMANDS.has(cmd)) {
       if (!isBotDm) {
         if (activeSender.role !== 'owner') {
@@ -1977,7 +2573,7 @@ export default function TelegramBotPreview() {
       }
 
       if (activeSender.role !== 'owner') {
-        botReply(BOT_DM_ID, 'Only a **group owner** can manage giveaways.', userMsgId);
+        botReply(BOT_DM_ID, 'Only a **group owner** can manage group giveaways.', userMsgId);
         return;
       }
 
@@ -1997,17 +2593,28 @@ export default function TelegramBotPreview() {
       if (cmd === '/giveaway') {
         const existing = giveaways.find((e) => e.groupId === targetGroup.groupId && e.active);
         if (existing) {
-          botReply(BOT_DM_ID, `A giveaway event (**${existing.prize}**) is already live in **${targetGroup.groupTitle}**. Use \`/endgiveaway\` first.`, userMsgId);
+          botReply(
+            BOT_DM_ID,
+            `A giveaway event (**${existing.prize}**) is already live in **${targetGroup.groupTitle}**. Use \`/endgiveaway\` first.`,
+            userMsgId
+          );
           return;
         }
-        const parsedDur = restParts[0] ? parseDuration(restParts[0]) : 120;
+        let mode: 'still' | 'race' = 'still';
+        const args = [...restParts];
+        if (args[0]?.toLowerCase() === 'race') {
+          mode = 'race';
+          args.shift();
+        }
+        const parsedDur = args[0] ? parseDuration(args[0]) : 120;
         const holdSec = parsedDur && parsedDur >= 10 && parsedDur <= 3600 ? parsedDur : 120;
-        const prize = (parsedDur ? restParts.slice(1).join(' ') : restParts.join(' ')).trim() || '300 stars';
+        const prize = (parsedDur ? args.slice(1).join(' ') : args.join(' ')).trim() || '300 stars';
         const now = Date.now();
         const evId = `ev_${now}`;
         const draft: GiveawayEvent = {
           id: evId,
           groupId: targetGroup.groupId,
+          mode,
           prize,
           holdDurationSec: holdSec,
           endsAt: now + holdSec * 1000,
@@ -2016,6 +2623,7 @@ export default function TelegramBotPreview() {
           startedBy: activeSender.id,
           bannerMsgId: 0,
           active: true,
+          raceCounts: mode === 'race' ? {} : undefined,
         };
         const bannerId = botReply(
           targetGroup.groupId,
@@ -2027,18 +2635,14 @@ export default function TelegramBotPreview() {
         setGiveaways((prev) => [...prev, { ...draft, bannerMsgId: bannerId }]);
         botReply(
           BOT_DM_ID,
-          `🚀 Live giveaway started in **${targetGroup.groupTitle}**!\n🎁 **Prize:** ${prize}\n⏱ **Hold timer:** ${formatCountdown(holdSec)}`,
+          `🚀 **${mode === 'race' ? 'Chat Race' : 'Staying Still'}** started in **${targetGroup.groupTitle}**!\n🎁 **Prize:** ${prize}\n⏱ **Timer:** ${formatCountdown(holdSec)}`,
           userMsgId,
-          [[{ label: 'End Event', callbackData: `evend:${evId}` }, { label: 'Open Group', callbackData: `nav:${targetGroup.groupId}` }]]
-        );
-        emitLog(
-          targetGroup.groupId,
-          'giveaway_start',
-          targetGroup.groupId,
-          targetGroup.groupUsername,
-          activeSender.id,
-          `@${activeSender.username}`,
-          `Started "${prize}" (hold ${formatCountdown(holdSec)})`
+          [
+            [
+              { label: 'End Event', callbackData: `evend:${evId}` },
+              { label: 'Open Group', callbackData: `nav:${targetGroup.groupId}` },
+            ],
+          ]
         );
         return;
       }
@@ -2046,23 +2650,28 @@ export default function TelegramBotPreview() {
       if (cmd === '/endgiveaway') {
         const ev = giveaways.find((item) => item.groupId === targetGroup.groupId && item.active);
         if (!ev) {
-          botReply(BOT_DM_ID, `No active giveaway event in **${targetGroup.groupTitle}**.`, userMsgId);
+          botReply(
+            BOT_DM_ID,
+            `No active giveaway event in **${targetGroup.groupTitle}**.`,
+            userMsgId
+          );
           return;
         }
-        setGiveaways((prev) => prev.map((item) => (item.id === ev.id ? { ...item, active: false } : item)));
+        setGiveaways((prev) =>
+          prev.map((item) => (item.id === ev.id ? { ...item, active: false } : item))
+        );
         setMessages((prev) =>
           prev.map((m) =>
             m.id === ev.bannerMsgId
               ? {
                   ...m,
-                  text: `🏁 **Event Cancelled** by group owner.\n🎁 **Prize:** ${ev.prize}`,
+                  text: `🏁 **Event Stopped** by group owner.\n🎁 **Prize:** ${ev.prize}`,
                   inlineButtons: undefined,
                 }
               : m
           )
         );
         botReply(BOT_DM_ID, `Cancelled giveaway in **${targetGroup.groupTitle}**.`, userMsgId);
-        emitLog(targetGroup.groupId, 'giveaway_end', targetGroup.groupId, targetGroup.groupUsername, activeSender.id, `@${activeSender.username}`, `Cancelled "${ev.prize}"`);
         return;
       }
 
@@ -2071,576 +2680,122 @@ export default function TelegramBotPreview() {
         botReply(BOT_DM_ID, panel.text, userMsgId, panel.buttons);
         return;
       }
-
-      if (cmd === '/airdrop') {
-        botReply(
-          BOT_DM_ID,
-          `🎁 **Gift Airdrop — Promo Drop Link**\n` +
-            `Create a shareable link (\`t.me/${BOT_USERNAME}?start=drop_...\`). The first N unique users who tap **Start** receive a gift automatically!\n\n` +
-            `• Fee rule: **0⭐** under 100⭐ · **10%** from 100⭐\n` +
-            `• Works in the live bot via \`/airdrop\` or inside \`/giveaway\`.`,
-          userMsgId
-        );
-        return;
-      }
     }
 
-    if (!activeGroup) {
-      botReply(activeChatId, 'Run group moderation commands inside **Linux ARM64 Builders** or **Security Research Desk**.', userMsgId);
+    if (cmd === '/dailyrace' || cmd === '/leaderboard' || cmd === '/rank') {
+      if (isBotDm || !activeGroup) {
+        botReply(activeChatId, `Run \`${cmd}\` inside a group chat where the bot is added.`, userMsgId);
+        return;
+      }
+      const groupTag = activeGroup.groupUsername
+        ? `@${activeGroup.groupUsername}`
+        : activeGroup.groupTitle;
+      const gMap = dailyCountsRef.current.get(activeGroup.groupId);
+      const rankedList = gMap
+        ? Array.from(gMap.entries())
+            .map(([uid, info]) => ({
+              uid,
+              firstName: info.firstName,
+              username: info.username,
+              count: info.count,
+            }))
+            .sort((a, b) => b.count - a.count)
+        : [];
+
+      if (cmd === '/dailyrace') {
+        const cfg = dailyGiveaways[activeGroup.groupId];
+        if (!cfg || !cfg.enabled) {
+          botReply(activeChatId, '', userMsgId, undefined, undefined, {
+            cardPreview: { kind: 'dailyrace_empty', groupTag },
+          });
+          return;
+        }
+        botReply(activeChatId, '', userMsgId, undefined, undefined, {
+          cardPreview: {
+            kind: 'top10',
+            variant: 'dailyrace',
+            groupTag,
+            bannerTitle: `Prize: ${cfg.giftLabel} · Top ${cfg.topN}`,
+            bannerBadge: formatRaceTimeLeft(cfg.endsAt, Date.now()),
+            highlightTopN: Math.max(1, Math.min(10, cfg.topN)),
+            entries: rankedList.slice(0, 10),
+            emptyText: 'Race is active — start chatting to take #1!',
+          },
+        });
+        return;
+      }
+
+      if (cmd === '/leaderboard') {
+        botReply(activeChatId, '', userMsgId, undefined, undefined, {
+          cardPreview: {
+            kind: 'top10',
+            variant: 'leaderboard',
+            groupTag,
+            bannerTitle: 'Top 10 Most Active Chatters',
+            bannerBadge: `${rankedList.length} ranked`,
+            highlightTopN: 3,
+            entries: rankedList.slice(0, 10),
+            emptyText: 'No group chat activity recorded yet.',
+          },
+        });
+        return;
+      }
+
+      // /rank (individual or replied / tagged member)
+      let targetUser = activeSender;
+      const replied = replyToId ? messages.find((m) => m.id === replyToId) : null;
+      if (replied && replied.senderRole !== 'bot') {
+        targetUser =
+          SIM_USERS.find((u) => u.id === replied.senderId) ?? {
+            id: replied.senderId,
+            firstName: replied.senderName,
+            username: replied.senderUsername ?? '',
+            role: replied.senderRole,
+          };
+      } else if (restParts[0]?.startsWith('@')) {
+        const handle = restParts[0].slice(1).toLowerCase();
+        const found = SIM_USERS.find((u) => u.username.toLowerCase() === handle);
+        if (!found) {
+          botReply(activeChatId, 'Could not find that member in this group.', userMsgId);
+          return;
+        }
+        targetUser = found;
+      }
+      const pos = rankedList.findIndex((r) => r.uid === targetUser.id);
+      const count = pos >= 0 ? rankedList[pos].count : 0;
+      botReply(activeChatId, '', userMsgId, undefined, undefined, {
+        cardPreview: {
+          kind: 'rank',
+          groupTag,
+          firstName: targetUser.firstName,
+          username: targetUser.username || undefined,
+          rank: pos >= 0 ? pos + 1 : null,
+          messagesSent: count,
+          totalMembers: rankedList.length,
+        },
+      });
       return;
     }
 
-    const resolveTarget = (): {
-      user: { id: number; username: string; firstName: string; role: 'owner' | 'admin' | 'trusted' | 'member' } | null;
-      tail: string;
-    } => {
-      if (replyTargetMsg) {
-        const found = SIM_USERS.find((u) => u.id === replyTargetMsg.senderId) ?? {
-          id: replyTargetMsg.senderId,
-          username: replyTargetMsg.senderUsername,
-          firstName: replyTargetMsg.senderName,
-          role: replyTargetMsg.senderRole === 'bot' ? ('admin' as const) : replyTargetMsg.senderRole,
-        };
-        return { user: found, tail: argText };
-      }
-      const tok = restParts[0];
-      if (!tok) return { user: null, tail: '' };
-      const tail = restParts.slice(1).join(' ');
-      if (tok.startsWith('@') && tok.length > 1) {
-        const uname = tok.slice(1).toLowerCase();
-        const found = SIM_USERS.find((u) => u.username.toLowerCase() === uname);
-        if (found) return { user: found, tail };
-        const msgMatch = messages.find((m) => m.senderUsername.toLowerCase() === uname);
-        if (msgMatch) {
-          return {
-            user: {
-              id: msgMatch.senderId,
-              username: msgMatch.senderUsername,
-              firstName: msgMatch.senderName,
-              role: msgMatch.senderRole === 'bot' ? 'admin' : msgMatch.senderRole,
-            },
-            tail,
-          };
-        }
-        return { user: null, tail };
-      }
-      if (/^\d+$/.test(tok)) {
-        const uid = Number(tok);
-        const found = SIM_USERS.find((u) => u.id === uid) ?? {
-          id: uid,
-          username: '',
-          firstName: `User ${uid}`,
-          role: 'member' as const,
-        };
-        return { user: found, tail };
-      }
-      return { user: null, tail: argText };
-    };
-
-    const { user: targetUser, tail: resolvedTail } = resolveTarget();
-    const formatMention = (u: { id: number; username: string; firstName: string }) =>
-      u.username ? `@${u.username}` : `[${u.firstName}](tg://user?id=${u.id})`;
-
-    const adminAutoReply = (text: string, buttons?: InlineBtn[][]) => {
-      const replyId = botReply(activeGroup.groupId, text, userMsgId, buttons);
-      window.setTimeout(() => {
-        markDeleted(userMsgId, 'Auto-deleted after 2m');
-        markDeleted(replyId, 'Auto-deleted after 2m');
-      }, 120_000);
-      return replyId;
-    };
-
-    const requireAdmin = () => {
-      if (!isAdmin) {
-        botReply(activeGroup.groupId, 'Administrator permissions required.', userMsgId);
-        return false;
-      }
-      return true;
-    };
-
-    switch (cmd) {
-      case '/id': {
-        const subject = targetUser ?? activeSender;
-        botReply(
-          activeGroup.groupId,
-          `**Chat ID:** \`${activeGroup.groupId}\`\n**User ID:** \`${subject.id}\``,
-          userMsgId
-        );
-        return;
-      }
-
-      case '/info': {
-        const subject = targetUser ?? activeSender;
-        const count = getActiveWarnings(activeGroup.groupId, subject.id).length;
-        botReply(
-          activeGroup.groupId,
-          `**User Information**\n` +
-            `**Name:** ${subject.firstName}\n` +
-            `**Username:** @${subject.username}\n` +
-            `**ID:** \`${subject.id}\`\n` +
-            `**Role:** ${subject.role}\n` +
-            `**Warnings:** ${count}/${activeGroup.warnThreshold}`,
-          userMsgId
-        );
-        return;
-      }
-
-      case '/admins': {
-        const list = SIM_USERS.filter((u) => isPrivilegedRole(u.role))
-          .map((u) => `• @${u.username} — ${u.role === 'owner' ? 'Owner' : 'Admin'}`)
-          .join('\n');
-        botReply(activeGroup.groupId, `**Group Administrators**\n${list}`, userMsgId);
-        return;
-      }
-
-      case '/rules':
-        botReply(
-          activeGroup.groupId,
-          `**Rules — ${activeGroup.groupTitle}**\n${activeGroup.rulesText}`,
-          userMsgId
-        );
-        return;
-
-      case '/summary': {
-        const now = Date.now();
-        const cooldownMs = (activeGroup.summaryCooldownSec || 60) * 1000;
-        const recent = summaryCooldownRef.current.get(activeGroup.groupId);
-        if (recent && now - recent.postedAt < cooldownMs) {
-          const remainingSec = Math.ceil((cooldownMs - (now - recent.postedAt)) / 1000);
-          botReply(
-            activeGroup.groupId,
-            `A summary was already posted recently. Check above to avoid flooding (\`${remainingSec}s\` cooldown).`,
-            recent.msgId
-          );
-          return;
-        }
-
-        const userKey = `${activeGroup.groupId}:${activeSender.id}`;
-        const prevSeen = lastSeenRef.current.get(userKey);
-        const groupMsgs = messages.filter((m) => m.groupId === activeGroup.groupId && m.id !== userMsgId);
-        const fallbackSince = groupMsgs.length > 0 ? groupMsgs[0].timestamp - 1000 : now - 3600000;
-        const sinceTs = prevSeen ?? fallbackSince;
-
-        const summaryText = buildChatSummary(groupMsgs, sinceTs, now);
-        const replyId = botReply(activeGroup.groupId, summaryText, userMsgId);
-        summaryCooldownRef.current.set(activeGroup.groupId, { postedAt: now, msgId: replyId });
-        lastSeenRef.current.set(userKey, now);
-        return;
-      }
-
-      case '/report': {
-        if (!targetUser) {
-          botReply(activeGroup.groupId, 'Reply to a message before running `/report [reason]`.', userMsgId);
-          return;
-        }
-        const reason = argText || 'Reported by group member';
-        emitLog(
-          activeGroup.groupId,
-          'report',
-          targetUser.id,
-          targetUser.username,
-          activeSender.id,
-          `@${activeSender.username}`,
-          reason
-        );
-        botReply(activeGroup.groupId, `Reported @${targetUser.username} to **${BOT_NAME} Logs**.`, userMsgId);
-        return;
-      }
-
-      case '/settings':
-        if (!requireAdmin()) return;
-        botReply(
-          activeGroup.groupId,
-          formatSettingsText(activeGroup),
-          userMsgId,
-          SettingsButtons(activeGroup)
-        );
-        return;
-
-      case '/antilink':
-      case '/antiflood':
-      case '/antispam':
-      case '/antiraid':
-      case '/captcha': {
-        if (!requireAdmin()) return;
-        const val = restParts[0]?.toLowerCase();
-        if (val !== 'on' && val !== 'off') {
-          adminAutoReply(`Usage: \`${cmd} on|off\``);
-          return;
-        }
-        const map: Record<string, keyof GroupSettings> = {
-          '/antilink': 'antiLinkEnabled',
-          '/antiflood': 'antiFloodEnabled',
-          '/antispam': 'antiSpamEnabled',
-          '/antiraid': 'antiRaidEnabled',
-          '/captcha': 'captchaEnabled',
-        };
-        const field = map[cmd];
-        updateGroup(activeGroup.groupId, { [field]: val === 'on' } as Partial<GroupSettings>);
-        emitLog(
-          activeGroup.groupId,
-          'config_change',
-          activeSender.id,
-          activeSender.username,
-          activeSender.id,
-          `@${activeSender.username}`,
-          `${cmd} → ${val.toUpperCase()}`
-        );
-        adminAutoReply(`${cmd.slice(1)} set to **${val.toUpperCase()}**.`);
-        return;
-      }
-
-      case '/lock':
-        if (!requireAdmin()) return;
-        updateGroup(activeGroup.groupId, { chatLocked: true });
-        emitLog(activeGroup.groupId, 'lock', activeGroup.groupId, activeGroup.groupUsername, activeSender.id, `@${activeSender.username}`, 'Chat locked');
-        botReply(activeGroup.groupId, 'Group chat locked. Only administrators may send messages.', userMsgId);
-        return;
-
-      case '/unlock':
-        if (!requireAdmin()) return;
-        updateGroup(activeGroup.groupId, { chatLocked: false, lockdownActive: false, lockdownUntil: null });
-        emitLog(activeGroup.groupId, 'unlock', activeGroup.groupId, activeGroup.groupUsername, activeSender.id, `@${activeSender.username}`, 'Chat unlocked');
-        botReply(activeGroup.groupId, 'Group chat unlocked and any raid lockdown cleared.', userMsgId);
-        return;
-
-      case '/filters': {
-        const sub = restParts[0]?.toLowerCase();
-        if (!sub || sub === 'list') {
-          if (activeGroup.wordFilters.length === 0) {
-            botReply(activeGroup.groupId, 'No word filters configured for this group.', userMsgId);
-            return;
-          }
-          botReply(
-            activeGroup.groupId,
-            `**Word Filters (${activeGroup.wordFilters.length})**\n` +
-              activeGroup.wordFilters.map((f) => `• \`${f.word}\` → ${f.action}`).join('\n'),
-            userMsgId
-          );
-          return;
-        }
-        if (!requireAdmin()) return;
-        if (sub === 'add' && restParts[1]) {
-          const actionRaw = (restParts[2] || 'delete').toLowerCase() as PunishmentAction;
-          const action: PunishmentAction = ['delete', 'warn', 'mute', 'kick', 'ban'].includes(actionRaw)
-            ? actionRaw
-            : 'delete';
-          const word = restParts[1].toLowerCase();
-          updateGroup(activeGroup.groupId, {
-            wordFilters: [
-              ...activeGroup.wordFilters.filter((f) => f.word !== word),
-              { word, action },
-            ],
-          });
-          emitLog(activeGroup.groupId, 'filter_add', activeSender.id, activeSender.username, activeSender.id, `@${activeSender.username}`, `Added "${word}" (${action})`);
-          botReply(activeGroup.groupId, `Added filter \`${word}\` → **${action}**.`, userMsgId);
-          return;
-        }
-        if (sub === 'remove' && restParts[1]) {
-          const word = restParts[1].toLowerCase();
-          updateGroup(activeGroup.groupId, {
-            wordFilters: activeGroup.wordFilters.filter((f) => f.word !== word),
-          });
-          botReply(activeGroup.groupId, `Removed filter \`${word}\`.`, userMsgId);
-          return;
-        }
-        botReply(activeGroup.groupId, 'Usage: `/filters list | add <word> [action] | remove <word>`', userMsgId);
-        return;
-      }
-
-      case '/setwarns': {
-        if (activeSender.role !== 'owner') {
-          botReply(activeGroup.groupId, 'Only the **group owner** can change the warning limit.', userMsgId);
-          return;
-        }
-        const rawNum = restParts[0];
-        const parsedLimit = rawNum && /^\d+$/.test(rawNum) ? Number(rawNum) : NaN;
-        if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 20) {
-          botReply(activeGroup.groupId, 'Usage: `/setwarns <1-20>` (e.g. `/setwarns 3` or `/setwarns 6`)', userMsgId);
-          return;
-        }
-        updateGroup(activeGroup.groupId, { warnThreshold: parsedLimit, warnOverflowAction: 'ban' });
-        emitLog(
-          activeGroup.groupId,
-          'setwarns',
-          activeGroup.groupId,
-          activeGroup.groupUsername,
-          activeSender.id,
-          `@${activeSender.username}`,
-          `Set warn limit to ${parsedLimit} (auto-ban)`
-        );
-        botReply(
-          activeGroup.groupId,
-          `Warning limit set to **${parsedLimit}**. Users will be **banned** on warning **${parsedLimit}/${parsedLimit}**.`,
-          userMsgId
-        );
-        return;
-      }
-
-      case '/warn':
-      case '/dwarn': {
-        if (!requireAdmin()) return;
-        if (!targetUser) {
-          adminAutoReply('Reply to a member or pass `@user` / `user_id` (e.g. `/warn @user reason`).');
-          return;
-        }
-        if (isPrivilegedRole(targetUser.role)) {
-          adminAutoReply('Cannot warn a group administrator.');
-          return;
-        }
-        if (cmd === '/dwarn' && replyTargetMsg) {
-          markDeleted(replyTargetMsg.id, 'Deleted via /dwarn');
-        }
-        const mention = formatMention(targetUser);
-        const alreadyBanned = restrictions.some(
-          (r) => r.groupId === activeGroup.groupId && r.userId === targetUser.id && r.type === 'ban'
-        );
-        if (alreadyBanned) {
-          adminAutoReply(`🚫 ${mention} is already banned from this group.`);
-          return;
-        }
-        const reason = resolvedTail || 'No reason provided';
-        const reasonBlock = resolvedTail ? `\n**Reason:**\n${resolvedTail}` : '';
-        const warnId = Date.now() + Math.floor(Math.random() * 1000);
-        const nextCount = getActiveWarnings(activeGroup.groupId, targetUser.id).length + 1;
-        setWarnings((prev) => [
-          ...prev,
-          {
-            id: warnId,
-            groupId: activeGroup.groupId,
-            userId: targetUser.id,
-            reason,
-            issuedBy: activeSender.id,
-            issuedAt: Date.now(),
-            expiresAt: Date.now() + activeGroup.warnExpiryHours * 3600 * 1000,
-          },
-        ]);
-        const esc = determineWarningEscalation(nextCount, activeGroup);
-        applyRestriction(activeGroup.groupId, targetUser.id, esc.action, reason, esc.durationSec);
-        if (esc.action === 'ban') {
-          setWarnings((prev) =>
-            prev.filter((w) => !(w.groupId === activeGroup.groupId && w.userId === targetUser.id))
-          );
-        }
-        emitLog(
-          activeGroup.groupId,
-          esc.action,
-          targetUser.id,
-          targetUser.username || null,
-          activeSender.id,
-          `@${activeSender.username}`,
-          `Warning ${nextCount}/${activeGroup.warnThreshold}: ${reason}`
-        );
-        const btn: InlineBtn[][] | undefined =
-          esc.action === 'mute'
-            ? [[{ label: 'Unmute User', callbackData: `unmute:${activeGroup.groupId}:${targetUser.id}` }]]
-            : esc.action === 'ban'
-            ? undefined
-            : [[{ label: 'Remove warn (admin only)', callbackData: `rmwarn:${warnId}:${activeGroup.groupId}:${targetUser.id}` }]];
-        adminAutoReply(
-          esc.action === 'ban'
-            ? `🚫 User ${mention} reached **${nextCount}/${activeGroup.warnThreshold}** warnings and has been **banned**.${reasonBlock}`
-            : esc.action === 'mute'
-            ? `🔇 User ${mention} reached **${nextCount}/${activeGroup.warnThreshold}** warnings and has been **muted**.${reasonBlock}`
-            : `User ${mention} has **${nextCount}/${activeGroup.warnThreshold}** warnings; be careful!${reasonBlock}`,
-          btn
-        );
-        return;
-      }
-
-      case '/warns': {
-        const subject = targetUser ?? activeSender;
-        const mention = formatMention(subject);
-        const list = getActiveWarnings(activeGroup.groupId, subject.id);
-        const msgText =
-          list.length === 0
-            ? `${mention} has **0/${activeGroup.warnThreshold}** active warnings.`
-            : `**Active Warnings — ${mention} (${list.length}/${activeGroup.warnThreshold})**\n` +
-              list.map((w, i) => `${i + 1}. ${w.reason}`).join('\n');
-        if (isAdmin) adminAutoReply(msgText);
-        else botReply(activeGroup.groupId, msgText, userMsgId);
-        return;
-      }
-
-      case '/resetwarns': {
-        if (!requireAdmin()) return;
-        if (!targetUser) {
-          adminAutoReply('Reply to a member or specify `@user` / `user_id` to reset warnings.');
-          return;
-        }
-        const count = getActiveWarnings(activeGroup.groupId, targetUser.id).length;
-        setWarnings((prev) =>
-          prev.filter((w) => !(w.groupId === activeGroup.groupId && w.userId === targetUser.id))
-        );
-        emitLog(activeGroup.groupId, 'resetwarns', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, `Cleared ${count} warning(s)`);
-        adminAutoReply(`Cleared **${count}** active warning(s) for ${formatMention(targetUser)}.`);
-        return;
-      }
-
-      case '/mute':
-      case '/dmute': {
-        if (!requireAdmin()) return;
-        if (!targetUser) {
-          adminAutoReply('Reply to a member or pass `@user` / `user_id` (e.g. `/mute @user 10m reason`).');
-          return;
-        }
-        if (isPrivilegedRole(targetUser.role)) {
-          adminAutoReply('Cannot mute an administrator.');
-          return;
-        }
-        if (cmd === '/dmute' && replyTargetMsg) {
-          markDeleted(replyTargetMsg.id, 'Deleted via /dmute');
-        }
-        const tailWords = resolvedTail ? resolvedTail.split(/\s+/) : [];
-        const parsed = tailWords[0] ? parseDuration(tailWords[0]) : null;
-        const durationSec = parsed ?? activeGroup.muteDurationMinutes * 60;
-        const reason = (parsed ? tailWords.slice(1).join(' ') : resolvedTail) || 'Manual mute';
-        applyRestriction(activeGroup.groupId, targetUser.id, 'mute', reason, durationSec);
-        emitLog(activeGroup.groupId, 'mute', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, `${reason} (${formatDuration(durationSec)})`);
-        adminAutoReply(
-          `🔇 Muted ${formatMention(targetUser)} for **${formatDuration(durationSec)}**.\nReason: ${reason}`,
-          [[{ label: 'Unmute User', callbackData: `unmute:${activeGroup.groupId}:${targetUser.id}` }]]
-        );
-        return;
-      }
-
-      case '/unmute': {
-        if (!requireAdmin()) return;
-        if (!targetUser) {
-          adminAutoReply('Reply to a member or specify `@user` / `user_id` to unmute.');
-          return;
-        }
-        setRestrictions((prev) =>
-          prev.filter((r) => !(r.groupId === activeGroup.groupId && r.userId === targetUser.id && r.type === 'mute'))
-        );
-        emitLog(activeGroup.groupId, 'unmute', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, 'Mute lifted');
-        adminAutoReply(`🔊 Unmuted ${formatMention(targetUser)}.`);
-        return;
-      }
-
-      case '/ban':
-      case '/dban': {
-        if (!requireAdmin()) return;
-        if (!targetUser) {
-          adminAutoReply(`Reply to a member or pass \`@user\` / \`user_id\` to ban.`);
-          return;
-        }
-        if (isPrivilegedRole(targetUser.role)) {
-          adminAutoReply('Cannot ban an administrator.');
-          return;
-        }
-        if (cmd === '/dban' && replyTargetMsg) {
-          markDeleted(replyTargetMsg.id, 'Deleted via /dban');
-        }
-        const reason = resolvedTail || 'No reason provided';
-        const reasonBlock = resolvedTail ? `\n**Reason:**\n${resolvedTail}` : '';
-        applyRestriction(activeGroup.groupId, targetUser.id, 'ban', reason, null);
-        setWarnings((prev) =>
-          prev.filter((w) => !(w.groupId === activeGroup.groupId && w.userId === targetUser.id))
-        );
-        emitLog(activeGroup.groupId, 'ban', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, reason);
-        adminAutoReply(`🚫 Banned ${formatMention(targetUser)}.${reasonBlock}`);
-        return;
-      }
-
-      case '/unban': {
-        if (!requireAdmin()) return;
-        if (!targetUser) {
-          adminAutoReply('Usage: `/unban <@user|user_id>`');
-          return;
-        }
-        setRestrictions((prev) =>
-          prev.filter((r) => !(r.groupId === activeGroup.groupId && r.userId === targetUser.id && r.type === 'ban'))
-        );
-        emitLog(activeGroup.groupId, 'unban', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, 'Ban revoked');
-        adminAutoReply(`✅ Unbanned ${formatMention(targetUser)}.`);
-        return;
-      }
-
-      case '/kick': {
-        if (!requireAdmin()) return;
-        if (!targetUser) {
-          adminAutoReply('Reply to a member or specify `@user` / `user_id` to kick.');
-          return;
-        }
-        if (isPrivilegedRole(targetUser.role)) {
-          adminAutoReply('Cannot kick an administrator.');
-          return;
-        }
-        const kickReasonBlock = resolvedTail ? `\n**Reason:**\n${resolvedTail}` : '';
-        emitLog(activeGroup.groupId, 'kick', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, resolvedTail || 'No reason provided');
-        adminAutoReply(`👢 Kicked ${formatMention(targetUser)}.${kickReasonBlock}`);
-        return;
-      }
-
-      case '/promote': {
-        if (!requireAdmin()) return;
-        if (!targetUser) {
-          adminAutoReply('Reply to a member or specify `@user` / `user_id` (e.g. `/promote @user Moderator`).');
-          return;
-        }
-        if (targetUser.role === 'owner') {
-          adminAutoReply('Cannot promote the group owner.');
-          return;
-        }
-        const title = resolvedTail ? resolvedTail.trim().slice(0, 16) : '';
-        const titleNote = title ? `\n**Title:** ${title}` : '';
-        emitLog(activeGroup.groupId, 'promote', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, title ? `Title: ${title}` : 'Promoted to admin');
-        botReply(activeGroup.groupId, `👑 ${formatMention(targetUser)} has been promoted by @${activeSender.username}!${titleNote}`, userMsgId);
-        return;
-      }
-
-      case '/demote': {
-        if (!requireAdmin()) return;
-        if (!targetUser) {
-          adminAutoReply('Reply to an admin or specify `@user` / `user_id` (e.g. `/demote @user`).');
-          return;
-        }
-        if (targetUser.role === 'owner') {
-          adminAutoReply('Cannot demote the group owner.');
-          return;
-        }
-        if (targetUser.role !== 'admin') {
-          adminAutoReply(`${formatMention(targetUser)} is not an administrator.`);
-          return;
-        }
-        const reasonText = resolvedTail ? resolvedTail.trim() : '';
-        const reasonBlock = reasonText ? `\n**Reason:**\n${reasonText}` : '';
-        emitLog(activeGroup.groupId, 'demote', targetUser.id, targetUser.username || null, activeSender.id, `@${activeSender.username}`, reasonText || 'Demoted from admin');
-        botReply(activeGroup.groupId, `👤 ${formatMention(targetUser)} has been demoted by @${activeSender.username}!${reasonBlock}`, userMsgId);
-        return;
-      }
-
-      case '/purge': {
-        if (!requireAdmin()) return;
-        if (!replyToId) {
-          botReply(activeGroup.groupId, 'Reply to the oldest message to purge.', userMsgId);
-          return;
-        }
-        let purged = 0;
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.groupId === activeGroup.groupId && m.id >= replyToId && m.id <= userMsgId) {
-              purged++;
-              return { ...m, deleted: true, deletedReason: 'Purged by administrator' };
-            }
-            return m;
-          })
-        );
-        emitLog(activeGroup.groupId, 'purge', activeGroup.groupId, activeGroup.groupUsername, activeSender.id, `@${activeSender.username}`, `Purged ${purged} message(s)`);
-        botReply(activeGroup.groupId, `Purged **${purged}** message(s).`);
-        setReplyToId(null);
-        return;
-      }
-
-      default:
-        botReply(activeGroup.groupId, `Unknown command \`${cmd}\`. Run \`/help\` for available commands.`, userMsgId);
+    if (cmd === '/id') {
+      botReply(
+        activeChatId,
+        `**Chat ID:** \`${activeChatId}\`\n**User ID:** \`${activeSender.id}\``,
+        userMsgId
+      );
+      return;
     }
+
+    botReply(
+      activeChatId,
+      `Unknown command \`${cmd}\`. Run \`/help\` for available commands.`,
+      userMsgId
+    );
   };
 
   const sendMessage = (text: string, overrideSenderId?: number) => {
     const trimmed = text.trim();
-    if (!trimmed || isLogChannel) return;
+    if (!trimmed) return;
 
     const sender = SIM_USERS.find((u) => u.id === (overrideSenderId ?? senderId)) ?? activeSender;
     const msgId = pushMessage({
@@ -2659,6 +2814,38 @@ export default function TelegramBotPreview() {
     if (trimmed.startsWith('/')) {
       executeCommand(trimmed, msgId);
       setReplyToId(null);
+      return;
+    }
+
+    if (isBotDm && broadcastWizard && broadcastWizard.step === 'compose' && sender.id === BOT_OWNER_ID) {
+      const userCount = Math.max(0, SIM_USERS.length - 1);
+      const groupCount = groups.length;
+      setBroadcastWizard({ step: 'confirm', preview: trimmed });
+      botReply(
+        BOT_DM_ID,
+        `📣 **Broadcast Ready — Choose Audience**\n\n` +
+          `• **Bot Users:** ${userCount}\n` +
+          `• **Connected Groups:** ${groupCount}\n` +
+          `• **Preview:** \`${trimmed.slice(0, 120)}\`\n\n` +
+          `_Users who blocked the bot or groups where bot lacks send access are safely skipped._`,
+        msgId,
+        [
+          [
+            { label: `👤 Bot Users (${userCount})`, callbackData: 'owner:bcast:users' },
+            { label: `👥 Groups (${groupCount})`, callbackData: 'owner:bcast:groups' },
+          ],
+          [
+            {
+              label: `🌐 Users & Groups (${userCount + groupCount})`,
+              callbackData: 'owner:bcast:both',
+            },
+          ],
+          [
+            { label: '✏️ Change Message', callbackData: 'owner:bcast:recompose' },
+            { label: '❌ Cancel', callbackData: 'owner:bcast:cancel' },
+          ],
+        ]
+      );
       return;
     }
 
@@ -2734,7 +2921,9 @@ export default function TelegramBotPreview() {
         return;
       }
       if (sendGiftsWizard.step === 'comment_text') {
-        const comment = ['none', 'no', '-'].includes(trimmed.toLowerCase()) ? '' : trimmed.slice(0, 128);
+        const comment = ['none', 'no', '-'].includes(trimmed.toLowerCase())
+          ? ''
+          : trimmed.slice(0, 128);
         const next: SendGiftsWizardState = { ...sendGiftsWizard, comment, step: 'ready' };
         setSendGiftsWizard(next);
         const prompt = buildSgPaymentPrompt(next);
@@ -2766,7 +2955,12 @@ export default function TelegramBotPreview() {
           botReply(BOT_DM_ID, gift.error, msgId);
           return;
         }
-        const next: DailyWizardState = { ...dailyWizard, giftLabel: gift.label, giftCost: gift.cost, step: 'comment' };
+        const next: DailyWizardState = {
+          ...dailyWizard,
+          giftLabel: gift.label,
+          giftCost: gift.cost,
+          step: 'comment',
+        };
         setDailyWizard(next);
         botReply(
           BOT_DM_ID,
@@ -2786,230 +2980,220 @@ export default function TelegramBotPreview() {
       }
     }
 
+    if (isBotDm && airdropWizard) {
+      const defaultHost = sender.username ? `@${sender.username}` : sender.firstName;
+      if (airdropWizard.step === 'slots') {
+        const n = Number(trimmed);
+        if (!/^\d+$/.test(trimmed) || n < 1 || n > 100) {
+          botReply(BOT_DM_ID, 'Enter a winner count between **1 and 100**.', msgId);
+          return;
+        }
+        setAirdropWizard({ ...airdropWizard, totalSlots: n, step: 'duration' });
+        botReply(
+          BOT_DM_ID,
+          `⏳ **Raffle Airdrop — Step 2/6: Duration**\n• **Winners:** **${n}**\n\nPick a duration below or tap **⏱ Custom Time** (e.g. \`45s\`, \`20m\`, \`2h\`, \`1d\`):`,
+          msgId,
+          [
+            [
+              { label: '2 min', callbackData: 'drop:dur:120' },
+              { label: '5 min', callbackData: 'drop:dur:300' },
+            ],
+            [
+              { label: '10 min', callbackData: 'drop:dur:600' },
+              { label: '15 min', callbackData: 'drop:dur:900' },
+            ],
+            [{ label: '⏱ Custom Time', callbackData: 'drop:dur:custom' }],
+            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
+        return;
+      }
+      if (airdropWizard.step === 'duration' || airdropWizard.step === 'dur_custom') {
+        const sec = parseAirdropDuration(trimmed);
+        if (sec === null) {
+          botReply(
+            BOT_DM_ID,
+            '⚠️ Enter a valid duration between **30s** and **7d** (e.g. `45s`, `20m`, `2h`, `1d`, or plain minutes like `25`).',
+            msgId
+          );
+          return;
+        }
+        setAirdropWizard({ ...airdropWizard, durationSec: sec, step: 'gift' });
+        botReply(
+          BOT_DM_ID,
+          `🎁 **Raffle Airdrop — Step 3/6: Choose Gift**\n• **Winners:** **${airdropWizard.totalSlots}** · **Duration:** **${formatAirdropDuration(sec)}**\n\nSelect a gift or type a Star amount (1–100):`,
+          msgId,
+          [
+            [
+              { label: '🧸 Teddy (15⭐)', callbackData: 'drop:gift:teddy' },
+              { label: '❤️ Heart (15⭐)', callbackData: 'drop:gift:heart' },
+            ],
+            [
+              { label: '🎁 Gift Box (25⭐)', callbackData: 'drop:gift:giftbox' },
+              { label: '💎 Diamond (100⭐)', callbackData: 'drop:gift:diamond' },
+            ],
+            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
+        return;
+      }
+      if (airdropWizard.step === 'gift') {
+        const gift = resolveGiftSpec(trimmed);
+        if (gift.error) {
+          botReply(BOT_DM_ID, gift.error, msgId);
+          return;
+        }
+        const hostVal = airdropWizard.hostName || defaultHost;
+        setAirdropWizard({
+          ...airdropWizard,
+          giftLabel: gift.label,
+          giftCost: gift.cost,
+          hostName: hostVal,
+          step: 'host',
+        });
+        botReply(
+          BOT_DM_ID,
+          `👤 **Raffle Airdrop — Step 4/6: Host Name**\n• **Current Host:** \`${hostVal}\`\n\nTap below to keep this name, or type any custom host / brand name:`,
+          msgId,
+          [
+            [{ label: `✅ Use ${hostVal.slice(0, 24)}`, callbackData: 'drop:host:keep' }],
+            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
+        return;
+      }
+      if (airdropWizard.step === 'host') {
+        const nextHost = trimmed.slice(0, 64);
+        setAirdropWizard({ ...airdropWizard, hostName: nextHost, step: 'required_chat' });
+        botReply(
+          BOT_DM_ID,
+          `📢 **Raffle Airdrop — Step 5/6: Required Channel / Group**\n• **Host:** ${nextHost}\n\nSend a \`@channel\` handle (e.g. \`@comworldwide\`) or tap **Skip**:`,
+          msgId,
+          [
+            [{ label: '⏭ Skip (Open to Everyone)', callbackData: 'drop:req:skip' }],
+            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
+        return;
+      }
+      if (airdropWizard.step === 'required_chat') {
+        const cond = ['skip', 'none', 'no'].includes(trimmed.toLowerCase()) ? null : trimmed.split(/\s+/)[0];
+        const next: AirdropWizardState = { ...airdropWizard, mustJoinChat: cond, step: 'ready' };
+        setAirdropWizard(next);
+        const subtotal = next.totalSlots * next.giftCost;
+        const fee = sender.id !== BOT_OWNER_ID && subtotal >= 100 ? Math.floor((subtotal * 10) / 100) : 0;
+        const total = subtotal + fee;
+        botReply(
+          BOT_DM_ID,
+          `💳 **Raffle Airdrop — Review & Launch**\n\n` +
+            `• **Host:** ${next.hostName}\n` +
+            `• **Prize:** ${next.totalSlots}× ${next.giftLabel}\n` +
+            `• **Duration:** ${formatAirdropDuration(next.durationSec)}\n` +
+            `• **Condition:** ${next.mustJoinChat ? `Join ${next.mustJoinChat}` : 'Open to everyone'}\n` +
+            `• **Total Required:** **${total}⭐**`,
+          msgId,
+          [
+            [{ label: `💳 Pay ${total}⭐ & Launch Airdrop`, callbackData: 'drop:launch' }],
+            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
+        return;
+      }
+    }
+
     if (!activeGroup) {
       return;
     }
 
-    // Check active King-of-the-Hill giveaway event (admins/owners also allowed to chat freely)
-    const liveEvent = giveaways.find((ev) => ev.groupId === activeGroup.groupId && ev.active);
-    const updateGiveawayLead = () => {
-      if (!liveEvent) return;
-      const now = Date.now();
-      if (liveEvent.mode === 'race') {
-        const counts = { ...(liveEvent.raceCounts || {}) };
-        const cur = counts[sender.id] || { username: sender.username, firstName: sender.firstName, count: 0 };
-        counts[sender.id] = { ...cur, count: cur.count + 1 };
-        const updatedEv: GiveawayEvent = { ...liveEvent, raceCounts: counts };
-        setGiveaways((prev) => prev.map((ev) => (ev.id === liveEvent.id ? updatedEv : ev)));
-        setMessages((prev) =>
-          prev.map((m) => (m.id === liveEvent.bannerMsgId ? { ...m, text: buildLiveEventText(updatedEv, now) } : m))
-        );
-        return;
-      }
-
-      // Mode "still"
-      if (liveEvent.leaderId === sender.id) return;
-      const prevLeader = liveEvent.leaderUsername;
-      const updatedEv: GiveawayEvent = {
-        ...liveEvent,
-        leaderId: sender.id,
-        leaderUsername: sender.username,
-        endsAt: now + liveEvent.holdDurationSec * 1000,
-      };
-      setGiveaways((prev) => prev.map((ev) => (ev.id === liveEvent.id ? updatedEv : ev)));
-      setMessages((prev) =>
-        prev.map((m) => (m.id === liveEvent.bannerMsgId ? { ...m, text: buildLiveEventText(updatedEv, now) } : m))
-      );
-      const alertText = prevLeader
-        ? `⏱ @${prevLeader} **lost the lead!**\n\n@${sender.username} has taken the top spot!\n\n🏴 Event ends in: **${formatCountdownLong(liveEvent.holdDurationSec)}**`
-        : `⏱ @${sender.username} **took the first lead!**\n\n🏴 Event ends in: **${formatCountdownLong(liveEvent.holdDurationSec)}**`;
-      botReply(activeGroup.groupId, alertText);
-    };
-
-    // ALL moderation restrictions are strictly bypassed for admins and owners
-    // Admins and owners are strictly EXCLUDED from giveaway races and lead tracking
+    // Admins and owners are strictly excluded from daily races and live giveaway contests
     if (isPrivilegedRole(sender.role)) {
       return;
     }
 
-    const restriction = isUserRestricted(activeGroup.groupId, sender.id);
-    if (restriction) {
-      markDeleted(msgId, `User is ${restriction.type}d`);
-      return;
-    }
-
-    if (activeGroup.chatLocked) {
-      markDeleted(msgId, 'Chat locked');
-      emitLog(activeGroup.groupId, 'delete', sender.id, sender.username, BOT_ID, BOT_NAME, 'Blocked while locked');
-      return;
-    }
-
-    const now = Date.now();
-    const key = `${activeGroup.groupId}:${sender.id}`;
-
-    // Track user activity timestamp for /summary offline-to-online window
-    lastSeenRef.current.set(key, now);
-
-    if (activeGroup.antiFloodEnabled) {
-      const current = floodMapRef.current.get(key) ?? [];
-      const flood = checkFloodWindow(current, activeGroup.antiFloodLimit, activeGroup.antiFloodWindowSec, now);
-      floodMapRef.current.set(key, flood.updated);
-      if (flood.exceeded) {
-        markDeleted(msgId, `Anti-Flood (${flood.count}/${activeGroup.antiFloodLimit})`);
-        applyRestriction(activeGroup.groupId, sender.id, activeGroup.antiFloodAction, 'Flood trigger', activeGroup.muteDurationMinutes * 60);
-        emitLog(activeGroup.groupId, 'antiflood_' + activeGroup.antiFloodAction, sender.id, sender.username, BOT_ID, BOT_NAME, `${flood.count} msgs in ${activeGroup.antiFloodWindowSec}s`);
-        botReply(
-          activeGroup.groupId,
-          `Auto-mod deleted flood from @${sender.username} (**${flood.count}** msgs in ${activeGroup.antiFloodWindowSec}s) · Action: **${activeGroup.antiFloodAction.toUpperCase()}**.`,
-          undefined,
-          activeGroup.antiFloodAction === 'mute'
-            ? [[{ label: 'Unmute User', callbackData: `unmute:${activeGroup.groupId}:${sender.id}` }]]
-            : undefined
-        );
-        return;
-      }
-    }
-
-    if (activeGroup.antiLinkEnabled) {
-      const link = inspectLinks(trimmed, activeGroup.allowedDomains, sender.role === 'trusted');
-      if (link.blocked) {
-        markDeleted(msgId, link.reason || 'Blocked link');
-        applyRestriction(activeGroup.groupId, sender.id, activeGroup.antiLinkAction, link.reason || 'Blocked link', activeGroup.muteDurationMinutes * 60);
-        emitLog(activeGroup.groupId, 'antilink_' + activeGroup.antiLinkAction, sender.id, sender.username, BOT_ID, BOT_NAME, link.reason || 'Blocked URL');
-        botReply(
-          activeGroup.groupId,
-          `Deleted message from @${sender.username}: ${link.reason} · Action: **${activeGroup.antiLinkAction.toUpperCase()}**.`
-        );
-        return;
-      }
-    }
-
-    const filter = matchWordFilter(trimmed, activeGroup.wordFilters);
-    if (filter.matched && filter.action) {
-      markDeleted(msgId, `Word filter "${filter.word}"`);
-      applyRestriction(activeGroup.groupId, sender.id, filter.action, `Filter: ${filter.word}`, activeGroup.muteDurationMinutes * 60);
-      emitLog(activeGroup.groupId, 'filter_' + filter.action, sender.id, sender.username, BOT_ID, BOT_NAME, `Matched "${filter.word}"`);
-      botReply(
-        activeGroup.groupId,
-        `Word filter matched (\`${filter.word}\`) for @${sender.username} · Action: **${filter.action.toUpperCase()}**.`
-      );
-      return;
-    }
-
-    if (activeGroup.antiSpamEnabled) {
-      const hist = spamHistoryRef.current.get(key) ?? [];
-      const spam = inspectSpam(trimmed, hist, activeGroup.antiSpamRepeatThreshold, activeGroup.antiSpamMaxMentions, now);
-      spamHistoryRef.current.set(key, [...hist.slice(-10), { text: trimmed, ts: now }]);
-      if (spam.flagged) {
-        markDeleted(msgId, spam.reason || 'Anti-Spam');
-        applyRestriction(activeGroup.groupId, sender.id, activeGroup.antiSpamAction, spam.reason || 'Anti-Spam', activeGroup.muteDurationMinutes * 60);
-        emitLog(activeGroup.groupId, 'antispam_' + activeGroup.antiSpamAction, sender.id, sender.username, BOT_ID, BOT_NAME, spam.reason || 'Spam rule');
-        botReply(
-          activeGroup.groupId,
-          `Anti-Spam removed message from @${sender.username}: ${spam.reason} · Action: **${activeGroup.antiSpamAction.toUpperCase()}**.`
-        );
-        return;
-      }
-    }
-
-    // Clean message from non-admin member counts toward daily leaderboard & steals giveaway lead
     recordDailyChatCount(activeGroup.groupId, sender);
-    updateGiveawayLead();
-  };
 
-  const triggerMemberJoin = (g: GroupSettings) => {
-    if (g.antiRaidEnabled) {
-      const current = raidJoinsRef.current.get(g.groupId) ?? [];
-      const raid = checkRaidWindow(current, g.antiRaidJoinThreshold, g.antiRaidWindowSec, Date.now());
-      raidJoinsRef.current.set(g.groupId, raid.updated);
-      if (raid.triggered) {
-        updateGroup(g.groupId, { lockdownActive: true, lockdownUntil: Date.now() + g.antiRaidLockdownMinutes * 60 * 1000, captchaEnabled: true });
-        emitLog(g.groupId, 'antiraid_lockdown', g.groupId, g.groupUsername, BOT_ID, BOT_NAME, `${raid.count} joins in ${g.antiRaidWindowSec}s`);
-        botReply(
-          g.groupId,
-          `**ANTI-RAID LOCKDOWN**\n${raid.count} joins detected within ${g.antiRaidWindowSec}s. New joins locked for ${g.antiRaidLockdownMinutes}m. Run \`/unlock\` to lift early.`
-        );
-        return;
-      }
-    }
-
-    const joiner = SIM_USERS[3];
-    const newId = joiner.id;
-    const handle = joiner.username;
-    const welcome = renderTemplate(g.welcomeMessage, joiner.firstName, handle, newId, g.groupTitle);
-    if (g.captchaEnabled) {
-      const token = Math.random().toString(36).slice(2, 10);
-      setCaptchas((prev) => [
-        ...prev,
-        {
-          id: token,
-          groupId: g.groupId,
-          userId: newId,
-          username: handle,
-          token,
-          createdAt: Date.now(),
-          expiresAt: Date.now() + g.captchaTimeoutSec * 1000,
-          status: 'pending',
-        },
-      ]);
-      // Switch active viewer to the joiner so they immediately see the private ephemeral CAPTCHA
-      setSenderId(joiner.id);
-      botReply(
-        g.groupId,
-        `${welcome}\nClick below within **${g.captchaTimeoutSec}s** to verify and unlock messaging.`,
-        undefined,
-        [[{ label: 'Click to Verify', callbackData: `captcha:${g.groupId}:${token}` }]],
-        undefined,
-        { ephemeral: true, visibleToUserId: newId }
+    const liveEvent = giveaways.find((ev) => ev.groupId === activeGroup.groupId && ev.active);
+    if (!liveEvent) return;
+    const now = Date.now();
+    if (liveEvent.mode === 'race') {
+      const counts = { ...(liveEvent.raceCounts || {}) };
+      const cur = counts[sender.id] || {
+        username: sender.username,
+        firstName: sender.firstName,
+        count: 0,
+      };
+      counts[sender.id] = { ...cur, count: cur.count + 1 };
+      const updatedEv: GiveawayEvent = { ...liveEvent, raceCounts: counts };
+      setGiveaways((prev) => prev.map((ev) => (ev.id === liveEvent.id ? updatedEv : ev)));
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === liveEvent.bannerMsgId ? { ...m, text: buildLiveEventText(updatedEv, now) } : m
+        )
       );
-    } else {
-      botReply(g.groupId, welcome);
+      return;
     }
+
+    if (liveEvent.leaderId === sender.id) return;
+    const prevLeader = liveEvent.leaderUsername;
+    const updatedEv: GiveawayEvent = {
+      ...liveEvent,
+      leaderId: sender.id,
+      leaderUsername: sender.username,
+      endsAt: now + liveEvent.holdDurationSec * 1000,
+    };
+    setGiveaways((prev) => prev.map((ev) => (ev.id === liveEvent.id ? updatedEv : ev)));
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === liveEvent.bannerMsgId ? { ...m, text: buildLiveEventText(updatedEv, now) } : m
+      )
+    );
+    const alertText = prevLeader
+      ? `⏱ @${prevLeader} **lost the lead!**\n\n@${sender.username} has taken the top spot!\n\n🏴 Event ends in: **${formatCountdownLong(liveEvent.holdDurationSec)}**`
+      : `⏱ @${sender.username} **took the first lead!**\n\n🏴 Event ends in: **${formatCountdownLong(liveEvent.holdDurationSec)}**`;
+    botReply(activeGroup.groupId, alertText);
   };
 
   const triggerEvent = (
-    kind:
-      | 'join'
-      | 'link'
-      | 'flood'
-      | 'word'
-      | 'raid'
-      | 'summary'
-      | 'giveaway'
-      | 'daily'
+    kind: 'still' | 'race' | 'daily' | 'member_chat' | 'rank' | 'leaderboard' | 'dailyrace'
   ) => {
     setShowMoreMenu(false);
     if (!activeGroup) return;
-    if (kind === 'join') triggerMemberJoin(activeGroup);
-    if (kind === 'link') sendMessage('Join free channel t.me/+ScamGroup99', SIM_USERS[4].id);
-    if (kind === 'word') sendMessage('Claim FREE CRYPTO airdrop right now', SIM_USERS[4].id);
-    if (kind === 'summary') sendMessage('/summary', activeSender.id);
-    if (kind === 'giveaway') sendMessage('/giveaway 2m 300 stars', BOT_OWNER_ID);
-    if (kind === 'daily') sendMessage('/daily', BOT_OWNER_ID);
-    if (kind === 'flood') {
-      for (let i = 1; i <= activeGroup.antiFloodLimit + 1; i++) {
-        sendMessage(`spam burst ${i}`, SIM_USERS[4].id);
-      }
+    if (kind === 'still') {
+      setActiveChatId(BOT_DM_ID);
+      setSelectedGiveawayGroupId(activeGroup.groupId);
+      setTimeout(() => executeCommand('/giveaway 2m 300 stars', Date.now()), 50);
     }
-    if (kind === 'raid') {
-      for (let i = 0; i < activeGroup.antiRaidJoinThreshold; i++) {
-        triggerMemberJoin(activeGroup);
-      }
+    if (kind === 'race') {
+      setActiveChatId(BOT_DM_ID);
+      setSelectedGiveawayGroupId(activeGroup.groupId);
+      setTimeout(() => executeCommand('/giveaway race 2m 300 stars', Date.now()), 50);
+    }
+    if (kind === 'daily') {
+      setActiveChatId(BOT_DM_ID);
+      setSelectedGiveawayGroupId(activeGroup.groupId);
+      setTimeout(() => executeCommand('/daily', Date.now()), 50);
+    }
+    if (kind === 'member_chat') {
+      const nextMember = Math.random() > 0.5 ? SIM_USERS[3] : SIM_USERS[4];
+      sendMessage('Count me in for the giveaway!', nextMember.id);
+    }
+    if (kind === 'rank') {
+      sendMessage('/rank', SIM_USERS[3].id);
+    }
+    if (kind === 'leaderboard') {
+      sendMessage('/leaderboard');
+    }
+    if (kind === 'dailyrace') {
+      sendMessage('/dailyrace');
     }
   };
 
-  const currentChatTitle = isBotDm
-    ? BOT_NAME
-    : isLogChannel
-    ? `${BOT_NAME} Logs`
-    : activeGroup?.groupTitle ?? BOT_NAME;
+  const currentChatTitle = isBotDm ? BOT_NAME : activeGroup?.groupTitle ?? BOT_NAME;
 
   const currentChatSubtitle = isBotDm
-    ? 'bot'
-    : isLogChannel
-    ? `${logs.length} moderation events`
+    ? `@${BOT_USERNAME} · Gifting & Giveaways`
     : activeGroup
-    ? `${activeGroup.memberCount} members${activeGroup.chatLocked ? ' · locked' : ''}`
+    ? `${activeGroup.memberCount} members · Vault ${starVaults[activeGroup.groupId] ?? activeGroup.starBalance}⭐`
     : '';
 
   return (
@@ -3022,7 +3206,7 @@ export default function TelegramBotPreview() {
       >
         <div className="h-14 px-3 flex items-center gap-2.5 border-b border-[#27272a]">
           <div className="w-8 h-8 rounded-full bg-[#dc2626] flex items-center justify-center shrink-0">
-            <Shield className="w-4 h-4 text-white" />
+            <Gift className="w-4 h-4 text-white" />
           </div>
           <div className="relative flex-1">
             <Search className="w-3.5 h-3.5 text-[#71717a] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -3054,17 +3238,11 @@ export default function TelegramBotPreview() {
               >
                 <div
                   className={`w-11 h-11 rounded-full shrink-0 flex items-center justify-center ${
-                    chat.type === 'bot'
-                      ? 'bg-[#dc2626] text-white'
-                      : chat.type === 'channel'
-                      ? 'bg-[#18181b] border border-[#dc2626]/60 text-[#ef4444]'
-                      : 'bg-[#27272a] text-white'
+                    chat.type === 'bot' ? 'bg-[#dc2626] text-white' : 'bg-[#27272a] text-white'
                   }`}
                 >
                   {chat.type === 'bot' ? (
-                    <Shield className="w-5 h-5" />
-                  ) : chat.type === 'channel' ? (
-                    <Terminal className="w-5 h-5" />
+                    <Gift className="w-5 h-5" />
                   ) : (
                     <Users className="w-5 h-5" />
                   )}
@@ -3104,20 +3282,10 @@ export default function TelegramBotPreview() {
             </button>
             <div
               className={`w-9 h-9 rounded-full shrink-0 flex items-center justify-center ${
-                isBotDm
-                  ? 'bg-[#dc2626] text-white'
-                  : isLogChannel
-                  ? 'bg-[#18181b] border border-[#dc2626]/60 text-[#ef4444]'
-                  : 'bg-[#27272a] text-white'
+                isBotDm ? 'bg-[#dc2626] text-white' : 'bg-[#27272a] text-white'
               }`}
             >
-              {isBotDm ? (
-                <Shield className="w-4 h-4" />
-              ) : isLogChannel ? (
-                <Terminal className="w-4 h-4" />
-              ) : (
-                <Users className="w-4 h-4" />
-              )}
+              {isBotDm ? <Gift className="w-4 h-4" /> : <Users className="w-4 h-4" />}
             </div>
             <div className="min-w-0">
               <p className="text-[14px] font-semibold text-white truncate">{currentChatTitle}</p>
@@ -3130,60 +3298,54 @@ export default function TelegramBotPreview() {
               <button
                 onClick={() => setShowMoreMenu((prev) => !prev)}
                 className="w-9 h-9 rounded-full flex items-center justify-center text-[#a1a1aa] hover:text-white hover:bg-[#18181b] transition-colors cursor-pointer"
-                aria-label="Group actions"
+                aria-label="Group giveaway actions"
               >
                 <MoreVertical className="w-5 h-5" />
               </button>
 
               {showMoreMenu && (
-                <div className="absolute right-0 mt-1 w-56 bg-[#141418] border border-[#27272a] py-1 z-30">
+                <div className="absolute right-0 mt-1 w-60 bg-[#141418] border border-[#27272a] py-1 z-30">
                   <button
-                    onClick={() => triggerEvent('join')}
+                    onClick={() => triggerEvent('still')}
                     className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
                   >
-                    Simulate member join (CAPTCHA)
+                    Start Hold Still (2m · 300 stars)
                   </button>
                   <button
-                    onClick={() => triggerEvent('link')}
+                    onClick={() => triggerEvent('race')}
                     className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
                   >
-                    Simulate invite link spam
-                  </button>
-                  <button
-                    onClick={() => triggerEvent('word')}
-                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
-                  >
-                    Simulate banned word filter
-                  </button>
-                  <button
-                    onClick={() => triggerEvent('flood')}
-                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
-                  >
-                    Simulate flood burst
-                  </button>
-                  <button
-                    onClick={() => triggerEvent('raid')}
-                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
-                  >
-                    Simulate raid wave
-                  </button>
-                  <button
-                    onClick={() => triggerEvent('summary')}
-                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
-                  >
-                    Run /summary (offline recap)
-                  </button>
-                  <button
-                    onClick={() => triggerEvent('giveaway')}
-                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
-                  >
-                    Start giveaway event (2m · 300 stars)
+                    Start Chat Race (2m · 300 stars)
                   </button>
                   <button
                     onClick={() => triggerEvent('daily')}
                     className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
                   >
-                    Open /daily Giveaway & Balance
+                    Open /daily 24h Race Vault
+                  </button>
+                  <button
+                    onClick={() => triggerEvent('member_chat')}
+                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
+                  >
+                    Simulate Member Chat Message
+                  </button>
+                  <button
+                    onClick={() => triggerEvent('dailyrace')}
+                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
+                  >
+                    Run /dailyrace (PNG Card)
+                  </button>
+                  <button
+                    onClick={() => triggerEvent('leaderboard')}
+                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
+                  >
+                    Run /leaderboard (PNG Card)
+                  </button>
+                  <button
+                    onClick={() => triggerEvent('rank')}
+                    className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
+                  >
+                    Run /rank (Member Rank Card)
                   </button>
                   <div className="my-1 border-t border-[#27272a]" />
                   <button
@@ -3216,12 +3378,6 @@ export default function TelegramBotPreview() {
           onClick={() => showMoreMenu && setShowMoreMenu(false)}
         >
           <div className="max-w-[780px] mx-auto space-y-2.5">
-            {visibleMessages.length === 0 && isLogChannel && (
-              <div className="mx-auto w-fit px-4 py-2 rounded-full bg-[#18181b] text-xs text-[#a1a1aa]">
-                Moderation actions from groups will be logged here automatically.
-              </div>
-            )}
-
             {visibleMessages.map((msg) => {
               if (msg.isService) {
                 return (
@@ -3234,7 +3390,7 @@ export default function TelegramBotPreview() {
               }
 
               const isBot = msg.senderRole === 'bot';
-              const isSelf = !isBot && msg.senderId === activeSender.id && !isLogChannel;
+              const isSelf = !isBot && msg.senderId === activeSender.id;
               const quoted = msg.replyToId
                 ? visibleMessages.find((m) => m.id === msg.replyToId)
                 : null;
@@ -3249,15 +3405,13 @@ export default function TelegramBotPreview() {
                       isSelf ? 'flex-row-reverse' : 'flex-row'
                     }`}
                   >
-                    {!isSelf && !isLogChannel && (
+                    {!isSelf && (
                       <div
                         className={`w-8 h-8 rounded-full shrink-0 flex items-center justify-center text-xs font-semibold ${
-                          isBot
-                            ? 'bg-[#dc2626] text-white'
-                            : 'bg-[#27272a] text-[#e4e4e7]'
+                          isBot ? 'bg-[#dc2626] text-white' : 'bg-[#27272a] text-[#e4e4e7]'
                         }`}
                       >
-                        {isBot ? <Shield className="w-4 h-4" /> : msg.senderName[0]}
+                        {isBot ? <Gift className="w-4 h-4" /> : msg.senderName[0]}
                       </div>
                     )}
 
@@ -3271,7 +3425,7 @@ export default function TelegramBotPreview() {
                             : 'bg-[#121216] border-[#27272a] rounded-bl-sm'
                         }`}
                       >
-                        {!isSelf && !isLogChannel && (
+                        {!isSelf && (
                           <div className="mb-1 space-y-1">
                             <div className="flex items-center gap-2">
                               <span
@@ -3286,9 +3440,7 @@ export default function TelegramBotPreview() {
                                 {msg.senderName}
                               </span>
                               {msg.senderRole !== 'bot' && isPrivilegedRole(msg.senderRole) && (
-                                <span className="text-[11px] text-[#71717a]">
-                                  {msg.senderRole}
-                                </span>
+                                <span className="text-[11px] text-[#71717a]">{msg.senderRole}</span>
                               )}
                             </div>
                             {msg.ephemeral && (
@@ -3306,7 +3458,9 @@ export default function TelegramBotPreview() {
                               {quoted.senderName}
                             </span>
                             <span className="text-[#a1a1aa]">
-                              {quoted.deleted ? 'Deleted message' : quoted.text.replace(/\*\*|`/g, '').split('\n')[0]}
+                              {quoted.deleted
+                                ? 'Removed message'
+                                : quoted.text.replace(/\*\*|`/g, '').split('\n')[0]}
                             </span>
                           </div>
                         )}
@@ -3320,7 +3474,7 @@ export default function TelegramBotPreview() {
                                 loop
                                 muted
                                 playsInline
-                                className="w-full h-44 object-cover"
+                                className="w-full aspect-video object-contain bg-black"
                               />
                             ) : (
                               <img
@@ -3335,8 +3489,205 @@ export default function TelegramBotPreview() {
 
                         {msg.deleted ? (
                           <p className="text-[12.5px] italic text-[#71717a]">
-                            Message deleted — {msg.deletedReason}
+                            Message cleared — {msg.deletedReason}
                           </p>
+                        ) : msg.cardPreview ? (
+                          <div
+                            className={`rounded-xl bg-gradient-to-b from-[#1b1b1e] to-[#121214] text-[#111114] border border-[#2a2a2f] ${
+                              msg.cardPreview.kind === 'rank'
+                                ? 'w-[304px] sm:w-[376px] aspect-[2560/1136] p-2.5 sm:p-3 flex flex-col justify-between'
+                                : 'w-full min-w-[280px] sm:w-[376px] p-3'
+                            }`}
+                          >
+                            <div
+                              className={`flex items-center justify-between gap-2 ${
+                                msg.cardPreview.kind === 'rank' ? 'mb-1' : 'mb-2'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <div
+                                  className={`rounded-[6px] overflow-hidden border border-[#e8e2d6]/30 shadow-sm shrink-0 bg-[#1b1b1e] ${
+                                    msg.cardPreview.kind === 'rank'
+                                      ? 'w-[18px] h-[18px] sm:w-5 sm:h-5'
+                                      : 'w-6 h-6'
+                                  }`}
+                                >
+                                  <img
+                                    src="/assets/aistudio/giftbot_logo_5b32a279.png"
+                                    alt="Elite Gifts Logo"
+                                    className="w-full h-full object-cover scale-[1.46]"
+                                  />
+                                </div>
+                                {msg.cardPreview.kind === 'dailyrace_empty' && (
+                                  <div className="text-[12.5px] leading-none truncate">
+                                    <span className="font-bold text-[#f7f4ed]">Daily Race </span>
+                                    <span className="text-[#8e8e95]">Status</span>
+                                  </div>
+                                )}
+                                {msg.cardPreview.kind === 'top10' && (
+                                  <div className="text-[12.5px] leading-none truncate">
+                                    <span className="font-bold text-[#f7f4ed]">
+                                      {msg.cardPreview.variant === 'dailyrace' ? 'Daily Race ' : 'Group '}
+                                    </span>
+                                    <span className="text-[#8e8e95]">
+                                      {msg.cardPreview.variant === 'dailyrace' ? 'Top 10' : 'Leaderboard'}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                              <span
+                                className={`rounded-full bg-gradient-to-br from-[#b61620] to-[#7e0911] text-white font-semibold truncate max-w-[140px] ${
+                                  msg.cardPreview.kind === 'rank'
+                                    ? 'px-2.5 py-[2px] text-[9.5px]'
+                                    : 'px-2.5 py-0.5 text-[10px]'
+                                }`}
+                              >
+                                {msg.cardPreview.groupTag}
+                              </span>
+                            </div>
+
+                            {msg.cardPreview.kind === 'rank' && (
+                              <div className="flex-1 flex flex-col justify-between gap-1.5 min-h-0">
+                                <div className="flex-1 rounded-[12px] bg-[#f7f4ed] border border-[#e8e2d6] px-2.5 sm:px-3 py-1.5 flex items-center justify-between gap-2.5 min-h-0">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-gradient-to-br from-[#b61620] to-[#7e0911] text-white font-bold text-sm sm:text-base flex items-center justify-center shrink-0">
+                                      {msg.cardPreview.firstName[0]?.toUpperCase() || 'U'}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="text-[13.5px] sm:text-[15px] font-bold text-[#111114] truncate leading-tight">
+                                        {msg.cardPreview.firstName}
+                                      </p>
+                                      <p className="text-[10px] sm:text-[10.5px] text-[#7e7b74] truncate leading-tight">
+                                        {msg.cardPreview.username ? `@${msg.cardPreview.username}` : 'Member'}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-[10px] bg-gradient-to-br from-[#b61620] to-[#7e0911] text-white flex flex-col items-center justify-center shrink-0">
+                                    <span className="text-[8px] text-white/80 font-semibold leading-none">
+                                      Rank
+                                    </span>
+                                    <span className="text-[15px] sm:text-[17px] font-bold leading-tight">
+                                      {msg.cardPreview.rank !== null ? `#${msg.cardPreview.rank}` : '#—'}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-1.5 shrink-0">
+                                  <div className="rounded-[11px] bg-[#f7f4ed] border border-[#e8e2d6] px-2 sm:px-2.5 py-1.5 flex items-center gap-2">
+                                    <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-[7px] bg-gradient-to-br from-[#b61620] to-[#7e0911] text-white flex items-center justify-center shrink-0 text-[10px] font-bold">
+                                      💬
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="text-[8.5px] text-[#7e7b74] leading-tight">Messages Sent</p>
+                                      <p className="text-[12px] sm:text-[13px] font-bold text-[#111114] leading-tight">
+                                        {msg.cardPreview.messagesSent}{' '}
+                                        <span className="text-[9.5px] font-normal text-[#7e7b74]">
+                                          {msg.cardPreview.messagesSent === 1 ? 'message' : 'messages'}
+                                        </span>
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="rounded-[11px] bg-[#f7f4ed] border border-[#e8e2d6] px-2 sm:px-2.5 py-1.5 flex items-center gap-2">
+                                    <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-[7px] bg-gradient-to-br from-[#b61620] to-[#7e0911] text-white flex items-center justify-center shrink-0 text-[11px] font-bold">
+                                      #
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="text-[8.5px] text-[#7e7b74] leading-tight">Standing</p>
+                                      <p className="text-[12px] sm:text-[13px] font-bold text-[#111114] leading-tight">
+                                        {msg.cardPreview.rank !== null ? `#${msg.cardPreview.rank}` : 'Unranked'}{' '}
+                                        <span className="text-[9.5px] font-normal text-[#7e7b74]">
+                                          of {msg.cardPreview.totalMembers}
+                                        </span>
+                                      </p>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+
+                            {msg.cardPreview.kind === 'dailyrace_empty' && (
+                              <div className="rounded-2xl bg-[#f7f4ed] border border-[#e8e2d6] py-7 px-4 flex flex-col items-center text-center gap-2">
+                                <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-[#b61620] to-[#7e0911] text-white flex items-center justify-center text-xl">
+                                  🏆
+                                </div>
+                                <p className="text-[16px] font-bold text-[#111114]">
+                                  There&apos;s no active daily race
+                                </p>
+                                <p className="text-[11.5px] text-[#7e7b74]">
+                                  Group owners can launch a 24-hour race via /daily in bot DM.
+                                </p>
+                              </div>
+                            )}
+
+                            {msg.cardPreview.kind === 'top10' && (
+                              <div className="space-y-2">
+                                <div className="rounded-xl bg-[#f7f4ed] border border-[#e8e2d6] px-3 py-2 flex items-center justify-between gap-2">
+                                  <span className="text-[12px] font-bold text-[#111114] truncate">
+                                    {msg.cardPreview.bannerTitle}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-full bg-[#f5e4e1] text-[#9e141b] text-[10.5px] font-semibold shrink-0">
+                                    {msg.cardPreview.bannerBadge}
+                                  </span>
+                                </div>
+                                {msg.cardPreview.entries.length === 0 ? (
+                                  <div className="rounded-xl bg-[#f7f4ed] border border-[#e8e2d6] py-6 px-3 text-center text-[12px] font-semibold text-[#7e7b74]">
+                                    {msg.cardPreview.emptyText}
+                                  </div>
+                                ) : (
+                                  <div className="space-y-1.5">
+                                    {(() => {
+                                      const highlightTopN = msg.cardPreview.highlightTopN;
+                                      return msg.cardPreview.entries.map((entry, idx) => {
+                                        const pos = idx + 1;
+                                        const featured = pos <= highlightTopN;
+                                        return (
+                                        <div
+                                          key={`${entry.firstName}-${pos}`}
+                                          className="rounded-xl bg-[#f7f4ed] border border-[#e8e2d6] px-2.5 py-1.5 flex items-center justify-between gap-2"
+                                        >
+                                          <div className="flex items-center gap-2 min-w-0">
+                                            <span
+                                              className={`w-7 h-5 rounded-md text-[10.5px] font-bold flex items-center justify-center shrink-0 ${
+                                                featured
+                                                  ? 'bg-gradient-to-br from-[#b61620] to-[#7e0911] text-white'
+                                                  : 'bg-[#eae5da] text-[#4a4740]'
+                                              }`}
+                                            >
+                                              #{pos}
+                                            </span>
+                                            <span className="w-6 h-6 rounded-full bg-gradient-to-br from-[#b61620] to-[#7e0911] text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                                              {entry.firstName[0]?.toUpperCase() || 'U'}
+                                            </span>
+                                            <div className="min-w-0">
+                                              <p className="text-[12px] font-bold text-[#111114] truncate leading-tight">
+                                                {entry.firstName}
+                                              </p>
+                                              {entry.username && (
+                                                <p className="text-[10px] text-[#7e7b74] truncate leading-tight">
+                                                  @{entry.username}
+                                                </p>
+                                              )}
+                                            </div>
+                                          </div>
+                                          <span
+                                            className={`text-[12px] font-bold shrink-0 ${
+                                              featured ? 'text-[#b61620]' : 'text-[#111114]'
+                                            }`}
+                                          >
+                                            {entry.count}{' '}
+                                            <span className="text-[10px] font-normal text-[#7e7b74]">
+                                              msgs
+                                            </span>
+                                          </span>
+                                        </div>
+                                        );
+                                      });
+                                    })()}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         ) : (
                           <MessageText text={msg.text} />
                         )}
@@ -3347,14 +3698,15 @@ export default function TelegramBotPreview() {
                         </div>
                       </div>
 
-                      {/* Telegram Inline Keyboard Buttons */}
                       {msg.inlineButtons && !msg.deleted && (
                         <div className="space-y-1">
                           {msg.inlineButtons.map((row, rIdx) => (
                             <div
                               key={rIdx}
                               className="grid gap-1"
-                              style={{ gridTemplateColumns: `repeat(${row.length}, minmax(0, 1fr))` }}
+                              style={{
+                                gridTemplateColumns: `repeat(${row.length}, minmax(0, 1fr))`,
+                              }}
                             >
                               {row.map((btn) => (
                                 <button
@@ -3371,7 +3723,7 @@ export default function TelegramBotPreview() {
                       )}
                     </div>
 
-                    {!isLogChannel && !isBot && (
+                    {!isBot && (
                       <button
                         onClick={() => {
                           setReplyToId(msg.id);
@@ -3393,105 +3745,96 @@ export default function TelegramBotPreview() {
         </div>
 
         {/* Composer */}
-        {!isLogChannel ? (
-          <div className="bg-[#0e0e11] border-t border-[#27272a] px-3 sm:px-6 py-2.5 shrink-0 relative">
-            <div className="max-w-[780px] mx-auto relative">
-              {/* Slash Command Popup */}
-              {(showSlashMenu || slashSuggestions.length > 0) && (
-                <div className="absolute bottom-full left-0 right-0 mb-2 bg-[#141418] border border-[#27272a] max-h-64 overflow-y-auto z-30">
-                  {(slashSuggestions.length > 0
-                    ? slashSuggestions
-                    : BOT_COMMANDS.filter((c) => isBotDm || !GIVEAWAY_DM_COMMANDS.has(c.command))
-                  ).map((cmd) => (
-                    <button
-                      key={cmd.command}
-                      onClick={() => {
-                        setInputText(cmd.command + ' ');
-                        setShowSlashMenu(false);
-                        inputRef.current?.focus();
-                      }}
-                      className="w-full px-4 py-2 flex items-center justify-between gap-4 text-left hover:bg-[#1f1f24] transition-colors cursor-pointer"
-                    >
-                      <span className="font-mono text-xs text-[#ef4444] shrink-0">
-                        {cmd.command}
-                      </span>
-                      <span className="text-xs text-[#a1a1aa] truncate">{cmd.description}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {replyTargetMsg && (
-                <div className="mb-2 px-3 py-1.5 rounded-lg bg-[#18181b] flex items-center justify-between gap-3 text-xs">
-                  <div className="min-w-0 truncate">
-                    <span className="text-[#ef4444] font-medium mr-2">
-                      Reply to {replyTargetMsg.senderName}:
-                    </span>
-                    <span className="text-[#a1a1aa]">{replyTargetMsg.text.split('\n')[0]}</span>
-                  </div>
+        <div className="bg-[#0e0e11] border-t border-[#27272a] px-3 sm:px-6 py-2.5 shrink-0 relative">
+          <div className="max-w-[780px] mx-auto relative">
+            {(showSlashMenu || slashSuggestions.length > 0) && (
+              <div className="absolute bottom-full left-0 right-0 mb-2 bg-[#141418] border border-[#27272a] max-h-64 overflow-y-auto z-30">
+                {(slashSuggestions.length > 0
+                  ? slashSuggestions
+                  : BOT_COMMANDS.filter((c) => isBotDm || !GIVEAWAY_DM_COMMANDS.has(c.command))
+                ).map((cmd) => (
                   <button
-                    onClick={() => setReplyToId(null)}
-                    className="text-[#71717a] hover:text-white shrink-0 cursor-pointer"
-                    aria-label="Cancel reply"
+                    key={cmd.command}
+                    onClick={() => {
+                      setInputText(cmd.command + ' ');
+                      setShowSlashMenu(false);
+                      inputRef.current?.focus();
+                    }}
+                    className="w-full px-4 py-2 flex items-center justify-between gap-4 text-left hover:bg-[#1f1f24] transition-colors cursor-pointer"
                   >
-                    <X className="w-4 h-4" />
+                    <span className="font-mono text-xs text-[#ef4444] shrink-0">{cmd.command}</span>
+                    <span className="text-xs text-[#a1a1aa] truncate">{cmd.description}</span>
                   </button>
+                ))}
+              </div>
+            )}
+
+            {replyTargetMsg && (
+              <div className="mb-2 px-3 py-1.5 rounded-lg bg-[#18181b] flex items-center justify-between gap-3 text-xs">
+                <div className="min-w-0 truncate">
+                  <span className="text-[#ef4444] font-medium mr-2">
+                    Reply to {replyTargetMsg.senderName}:
+                  </span>
+                  <span className="text-[#a1a1aa]">{replyTargetMsg.text.split('\n')[0]}</span>
                 </div>
-              )}
-
-              <div className="flex items-center gap-2">
                 <button
-                  onClick={() => setShowSlashMenu((prev) => !prev)}
-                  className="px-2.5 h-10 rounded-full bg-[#18181b] hover:bg-[#27272a] text-xs font-mono text-[#ef4444] transition-colors shrink-0 cursor-pointer"
-                  title="Bot commands"
+                  onClick={() => setReplyToId(null)}
+                  className="text-[#71717a] hover:text-white shrink-0 cursor-pointer"
+                  aria-label="Cancel reply"
                 >
-                  /
-                </button>
-
-                <select
-                  value={senderId}
-                  onChange={(e) => setSenderId(Number(e.target.value))}
-                  aria-label="Sender account"
-                  className="hidden sm:block h-10 px-2.5 rounded-full bg-[#18181b] text-xs text-[#d4d4d8] focus:outline-none focus:ring-1 focus:ring-[#dc2626] shrink-0 cursor-pointer"
-                >
-                  {SIM_USERS.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.firstName} ({u.role})
-                    </option>
-                  ))}
-                </select>
-
-                <input
-                  ref={inputRef}
-                  type="text"
-                  value={inputText}
-                  onChange={(e) => {
-                    setInputText(e.target.value);
-                    if (showSlashMenu && !e.target.value.startsWith('/')) setShowSlashMenu(false);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') sendMessage(inputText);
-                    if (e.key === 'Escape') setShowSlashMenu(false);
-                  }}
-                  placeholder="Write a message or /command..."
-                  className="flex-1 min-w-0 h-10 px-4 rounded-full bg-[#18181b] text-[13.5px] text-white placeholder:text-[#71717a] focus:outline-none focus:ring-1 focus:ring-[#dc2626]"
-                />
-
-                <button
-                  onClick={() => sendMessage(inputText)}
-                  className="w-10 h-10 rounded-full bg-[#dc2626] hover:bg-[#ef4444] text-white flex items-center justify-center transition-colors shrink-0 cursor-pointer"
-                  aria-label="Send message"
-                >
-                  <Send className="w-4 h-4" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setShowSlashMenu((prev) => !prev)}
+                className="px-2.5 h-10 rounded-full bg-[#18181b] hover:bg-[#27272a] text-xs font-mono text-[#ef4444] transition-colors shrink-0 cursor-pointer"
+                title="Bot commands"
+              >
+                /
+              </button>
+
+              <select
+                value={senderId}
+                onChange={(e) => setSenderId(Number(e.target.value))}
+                aria-label="Sender account"
+                className="hidden sm:block h-10 px-2.5 rounded-full bg-[#18181b] text-xs text-[#d4d4d8] focus:outline-none focus:ring-1 focus:ring-[#dc2626] shrink-0 cursor-pointer"
+              >
+                {SIM_USERS.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.firstName} ({u.role})
+                  </option>
+                ))}
+              </select>
+
+              <input
+                ref={inputRef}
+                type="text"
+                value={inputText}
+                onChange={(e) => {
+                  setInputText(e.target.value);
+                  if (showSlashMenu && !e.target.value.startsWith('/')) setShowSlashMenu(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') sendMessage(inputText);
+                  if (e.key === 'Escape') setShowSlashMenu(false);
+                }}
+                placeholder="Write a message or /command..."
+                className="flex-1 min-w-0 h-10 px-4 rounded-full bg-[#18181b] text-[13.5px] text-white placeholder:text-[#71717a] focus:outline-none focus:ring-1 focus:ring-[#dc2626]"
+              />
+
+              <button
+                onClick={() => sendMessage(inputText)}
+                className="w-10 h-10 rounded-full bg-[#dc2626] hover:bg-[#ef4444] text-white flex items-center justify-center transition-colors shrink-0 cursor-pointer"
+                aria-label="Send message"
+              >
+                <Send className="w-4 h-4" />
+              </button>
             </div>
           </div>
-        ) : (
-          <div className="h-12 bg-[#0e0e11] border-t border-[#27272a] flex items-center justify-center text-xs text-[#71717a] shrink-0">
-            Read-only moderation log channel
-          </div>
-        )}
+        </div>
       </main>
     </div>
   );

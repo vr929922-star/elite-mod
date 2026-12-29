@@ -127,27 +127,44 @@ _AIRDROP_BROADCAST_HOLD_SEC = 60.0
 _DRAW_RUNNING_CODES: set[str] = set()
 _AIRDROP_BROADCAST_MSGS: dict[str, list[tuple[int, int]]] = {}
 _BACKGROUND_TASKS: set[asyncio.Task[object]] = set()
+_ACTIVE_DRAW_TASKS: set[asyncio.Task[object]] = set()
 AIRDROP_DURATIONS: tuple[int, ...] = (120, 300, 600, 900)
+MIN_AIRDROP_DURATION_SEC = 30
+MAX_AIRDROP_DURATION_SEC = 7 * 86400
+_AIRDROP_CARD_REFRESH_INTERVAL_SEC = 30.0
+_AIRDROP_LAST_CARD_REFRESH: dict[str, float] = {}
+_AIRDROP_LAST_RENDERED: dict[str, str] = {}
+_AIRDROP_REFRESH_SWEEP_AT: float = 0.0
 
 
-def _track_bg_task(coro) -> asyncio.Task[object] | None:
+def _track_bg_task(coro, *, is_draw: bool = False) -> asyncio.Task[object] | None:
     try:
         task = asyncio.create_task(coro)
     except RuntimeError:
         return None
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
+    if is_draw:
+        _ACTIVE_DRAW_TASKS.add(task)
+        task.add_done_callback(_ACTIVE_DRAW_TASKS.discard)
     return task
 
 
 async def cancel_background_tasks() -> None:
+    draw_tasks = [t for t in _ACTIVE_DRAW_TASKS if not t.done()]
+    if draw_tasks:
+        with suppress(Exception):
+            await asyncio.wait(draw_tasks, timeout=8.0)
+
     tasks = list(_BACKGROUND_TASKS)
     for task in tasks:
-        task.cancel()
+        if not task.done():
+            task.cancel()
     for task in tasks:
         with suppress(asyncio.CancelledError):
             await task
     _BACKGROUND_TASKS.clear()
+    _ACTIVE_DRAW_TASKS.clear()
 
 
 async def _ensure_dm_user(session: AsyncSession | None, user) -> None:
@@ -170,8 +187,30 @@ def _normalize_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _parse_airdrop_duration(raw: str) -> int | None:
+    tok = raw.strip()
+    if not tok:
+        return None
+    if tok.isdigit():
+        sec = int(tok) * 60
+    else:
+        parsed = parse_duration(tok)
+        sec = parsed if parsed is not None else -1
+    if sec < MIN_AIRDROP_DURATION_SEC or sec > MAX_AIRDROP_DURATION_SEC:
+        return None
+    return sec
+
+
 def _format_duration_label(seconds: int) -> str:
     sec = max(0, int(seconds))
+    if sec >= 86400:
+        days, rem_s = divmod(sec, 86400)
+        hrs = rem_s // 3600
+        return f"{days}d {hrs}h" if hrs > 0 else f"{days}d"
+    if sec >= 3600:
+        hrs, rem_s = divmod(sec, 3600)
+        mins = rem_s // 60
+        return f"{hrs}h {mins}m" if mins > 0 else f"{hrs}h"
     if sec >= 60 and sec % 60 == 0:
         mins = sec // 60
         return f"{mins} min"
@@ -311,13 +350,15 @@ async def _delete_messages_safe(bot: Bot, chat_id: int, msg_ids: list[int]) -> i
 
 def _schedule_delete_after(bot: Bot, chat_id: int, msg_id: int, delay_sec: float = 4.0) -> None:
     async def _worker() -> None:
-        await asyncio.sleep(delay_sec)
         try:
+            await asyncio.sleep(delay_sec)
             await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        except asyncio.CancelledError:
+            return
         except TelegramAPIError:
             pass
 
-    asyncio.create_task(_worker())
+    _track_bg_task(_worker())
 
 
 def _cancel_user_pending_orders(user_id: int) -> tuple[int, list[int]]:
@@ -359,6 +400,10 @@ async def _cancel_all_for_user(
         had_wizard = True
     if AIRDROP_POST_WIZARD.pop(user_id, None) is not None:
         had_wizard = True
+    from handlers.owner import clear_owner_broadcast
+
+    if clear_owner_broadcast(user_id):
+        had_wizard = True
 
     cancelled_orders, inv_msg_ids = _cancel_user_pending_orders(user_id)
     to_delete.extend(inv_msg_ids)
@@ -369,6 +414,9 @@ async def _cancel_all_for_user(
 
 
 def _clear_other_wizards(user_id: int, keep: str | None = None) -> None:
+    from handlers.owner import clear_owner_broadcast
+
+    clear_owner_broadcast(user_id)
     if keep != "daily":
         DAILY_WIZARD.pop(user_id, None)
     if keep != "giveaway":
@@ -1408,20 +1456,23 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
             )
             return
 
-        duration_sec = int(order.get("duration_sec", 300))
-        if duration_sec not in AIRDROP_DURATIONS:
-            duration_sec = 300
+        duration_sec = max(
+            MIN_AIRDROP_DURATION_SEC,
+            min(MAX_AIRDROP_DURATION_SEC, int(order.get("duration_sec", 300))),
+        )
         ends_at = datetime.now(timezone.utc) + timedelta(seconds=duration_sec)
         raw_req_id = order.get("required_chat_id")
         required_chat_id = int(raw_req_id) if raw_req_id is not None else None
         required_chat_title = str(order.get("required_chat_title") or "").strip() or None
         required_chat_url = str(order.get("required_chat_url") or "").strip() or None
+        host_name = str(order.get("host_name") or "").strip()[:64] or None
 
         code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
         drop = await repo.create_gift_airdrop(
             code=code,
             creator_id=payer_id,
             creator_username=payer_uname,
+            host_name=host_name,
             gift_id=gift_id,
             gift_label=gift_label,
             gift_cost=cost,
@@ -1450,10 +1501,12 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
         )
         await session.commit()
 
-        # Send the clean static raffle airdrop card with a DM URL button
+        # Send the clean live raffle airdrop card with a DM URL button
         bot_username = await _get_bot_username(message.bot)
         card_text, claim_markup = _build_airdrop_card(drop, [], bot_username=bot_username)
         sent_card = await message.answer(card_text, reply_markup=claim_markup)
+        _AIRDROP_LAST_CARD_REFRESH[drop.code] = time.monotonic()
+        _AIRDROP_LAST_RENDERED[drop.code] = card_text
         await repo.set_airdrop_card_target(
             drop.id,
             card_chat_id=sent_card.chat.id,
@@ -2950,6 +3003,8 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             )
             return
 
+        _AIRDROP_LAST_CARD_REFRESH[drop.code] = time.monotonic()
+        _AIRDROP_LAST_RENDERED[drop.code] = text
         await repo.set_airdrop_card_target(
             drop.id,
             card_chat_id=posted.chat.id,
@@ -3144,10 +3199,30 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             wiz_ad["step"] = "duration"
             await _reply_tracked(
                 message,
-                f"⏳ <b>Raffle Airdrop — Step 2/5: Duration</b>\n"
+                f"⏳ <b>Raffle Airdrop — Step 2/6: Duration</b>\n"
                 f"• <b>Winners:</b> <b>{wiz_ad['total_slots']}</b> random lucky winner(s)\n\n"
-                f"How long should entries stay open?",
+                f"Pick a duration below or tap <b>⏱ Custom Time</b> (e.g. <code>30s</code>, <code>20m</code>, <code>2h</code>, <code>1d</code>):",
                 reply_markup=_airdrop_duration_keyboard(),
+            )
+            return
+
+        if ad_step in {"duration", "dur_custom"}:
+            parsed_sec = _parse_airdrop_duration(raw)
+            if parsed_sec is None:
+                await _reply_tracked(
+                    message,
+                    "⚠️ Enter a valid duration between <b>30s</b> and <b>7d</b> "
+                    "(e.g. <code>45s</code>, <code>15m</code>, <code>2h</code>, <code>1d</code>, or plain minutes like <code>20</code>).",
+                )
+                return
+            wiz_ad["duration_sec"] = parsed_sec
+            wiz_ad["step"] = "gift"
+            await _reply_tracked(
+                message,
+                f"🎁 <b>Raffle Airdrop — Step 3/6: Choose Gift</b>\n"
+                f"• <b>Winners:</b> <b>{wiz_ad['total_slots']}</b> · <b>Duration:</b> <b>{_format_duration_label(parsed_sec)}</b>\n\n"
+                f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
+                reply_markup=await _airdrop_gift_keyboard(message.bot),
             )
             return
 
@@ -3159,6 +3234,13 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             wiz_ad["gift_label"] = label
             wiz_ad["gift_cost"] = cost
             wiz_ad["gift_id"] = gift_id
+            wiz_ad["step"] = "host"
+            text, markup = _airdrop_host_prompt(wiz_ad, fallback_user=message.from_user)
+            await _reply_tracked(message, text, reply_markup=markup)
+            return
+
+        if ad_step == "host":
+            wiz_ad["host_name"] = raw[:64]
             wiz_ad["step"] = "comment"
             text, markup = _airdrop_comment_prompt(wiz_ad)
             await _reply_tracked(message, text, reply_markup=markup)
@@ -3286,7 +3368,20 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
 # ---------------------------------------------------------------------------
 
 
-def _airdrop_default_state() -> dict[str, object]:
+def _default_user_host_name(user) -> str:
+    if user is None:
+        return "Community Host"
+    username = getattr(user, "username", None)
+    if username:
+        return f"@{str(username).strip()[:62]}"
+    first = (getattr(user, "first_name", None) or "").strip()
+    if first:
+        return first[:64]
+    uid = getattr(user, "id", None)
+    return f"User {uid}" if uid else "Community Host"
+
+
+def _airdrop_default_state(host_name: str | None = None) -> dict[str, object]:
     return {
         "step": "slots",
         "total_slots": 10,
@@ -3294,6 +3389,7 @@ def _airdrop_default_state() -> dict[str, object]:
         "gift_label": "🧸 Teddy (15⭐)",
         "gift_cost": 15,
         "gift_id": None,
+        "host_name": (host_name or "").strip()[:64],
         "comment": "",
         "required_chat_id": None,
         "required_chat_title": None,
@@ -3330,6 +3426,9 @@ def _airdrop_duration_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="15 min", callback_data="ad:dur:900"),
             ],
             [
+                InlineKeyboardButton(text="⏱ Custom Time", callback_data="ad:dur:custom"),
+            ],
+            [
                 InlineKeyboardButton(text="« Back", callback_data="ad:step_slots"),
                 InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
             ],
@@ -3356,13 +3455,46 @@ async def _airdrop_gift_keyboard(bot: Bot) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _airdrop_host_prompt(
+    wiz: dict[str, object], fallback_user=None
+) -> tuple[str, InlineKeyboardMarkup]:
+    slots = int(wiz.get("total_slots", 5))
+    dur_label = _format_duration_label(int(wiz.get("duration_sec", 300)))
+    gift_label = html.escape(str(wiz.get("gift_label", "🧸 Teddy (15⭐)")))
+    cur_host = str(wiz.get("host_name") or "").strip() or _default_user_host_name(fallback_user)
+    wiz["host_name"] = cur_host[:64]
+    text = (
+        f"👤 <b>Raffle Airdrop — Step 4/6: Host Name</b>\n"
+        f"• <b>Winners:</b> {slots} random · <b>Duration:</b> {dur_label} · <b>Gift:</b> {gift_label}\n"
+        f"• <b>Current Host:</b> <code>{html.escape(cur_host[:64])}</code>\n\n"
+        f"Tap below to keep this host name, or type any custom host name / brand to show on the airdrop card:"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"✅ Use {cur_host[:28]}",
+                    callback_data="ad:host:keep",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="« Back", callback_data="ad:step_gift"),
+                InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
+            ],
+        ]
+    )
+    return text, markup
+
+
 def _airdrop_comment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboardMarkup]:
     slots = int(wiz.get("total_slots", 5))
     dur_label = _format_duration_label(int(wiz.get("duration_sec", 300)))
     gift_label = html.escape(str(wiz.get("gift_label", "🧸 Teddy (15⭐)")))
+    host_name = html.escape(str(wiz.get("host_name") or "Community Host"))
     text = (
-        f"💬 <b>Raffle Airdrop — Step 4/5: Gift Comment</b>\n"
-        f"• <b>Winners:</b> {slots} random · <b>Duration:</b> {dur_label} · <b>Gift:</b> {gift_label}\n\n"
+        f"💬 <b>Raffle Airdrop — Step 5/6: Gift Comment</b>\n"
+        f"• <b>Winners:</b> {slots} random · <b>Duration:</b> {dur_label} · <b>Gift:</b> {gift_label}\n"
+        f"• <b>Host:</b> {host_name}\n\n"
         f"Would you like to attach a short message to every winner's gift?"
     )
     markup = InlineKeyboardMarkup(
@@ -3372,7 +3504,7 @@ def _airdrop_comment_prompt(wiz: dict[str, object]) -> tuple[str, InlineKeyboard
                 InlineKeyboardButton(text="Not Required", callback_data="ad:cmt:no"),
             ],
             [
-                InlineKeyboardButton(text="« Back", callback_data="ad:step_gift"),
+                InlineKeyboardButton(text="« Back", callback_data="ad:step_host"),
                 InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
             ],
         ]
@@ -3384,9 +3516,11 @@ def _airdrop_required_chat_prompt(wiz: dict[str, object]) -> tuple[str, InlineKe
     slots = int(wiz.get("total_slots", 5))
     dur_label = _format_duration_label(int(wiz.get("duration_sec", 300)))
     gift_label = html.escape(str(wiz.get("gift_label", "🧸 Teddy (15⭐)")))
+    host_name = html.escape(str(wiz.get("host_name") or "Community Host"))
     text = (
-        f"📢 <b>Raffle Airdrop — Step 5/5: Required Channel / Group</b>\n"
-        f"• <b>Winners:</b> {slots} random · <b>Duration:</b> {dur_label} · <b>Gift:</b> {gift_label}\n\n"
+        f"📢 <b>Raffle Airdrop — Step 6/6: Required Channel / Group</b>\n"
+        f"• <b>Winners:</b> {slots} random · <b>Duration:</b> {dur_label} · <b>Gift:</b> {gift_label}\n"
+        f"• <b>Host:</b> {host_name}\n\n"
         f"Want users to join your channel or group to enter (and automatically broadcast this raffle in the bot for traffic)?\n\n"
         f"Send the chat's <code>@username</code>, public <code>t.me/</code> link, chat ID (<code>-100...</code>), "
         f"or <b>forward</b> any message from that channel/group.\n"
@@ -3416,6 +3550,7 @@ def _airdrop_payment_prompt(
     subtotal = slots * cost
     fee, total = _calculate_sendgifts_pricing(subtotal, user_id=user_id)
     gift_label = html.escape(str(wiz.get("gift_label", "🧸 Teddy (15⭐)")))
+    host_name = html.escape(str(wiz.get("host_name") or "Community Host"))
     comment = str(wiz.get("comment") or "").strip()
     comment_line = f"<code>{html.escape(comment)}</code>" if comment else "<i>(none)</i>"
     req_title = str(wiz.get("required_chat_title") or "").strip()
@@ -3432,6 +3567,7 @@ def _airdrop_payment_prompt(
     win_word = "winner" if slots == 1 else "winners"
     text = (
         f"💳 <b>Raffle Airdrop — Review &amp; Pay</b>\n\n"
+        f"• <b>Host:</b> {host_name}\n"
         f"• <b>Winners:</b> <b>{slots}</b> random lucky {win_word}\n"
         f"• <b>Duration:</b> <b>{dur_label}</b>\n"
         f"• <b>Gift Each:</b> {gift_label}\n"
@@ -3452,7 +3588,10 @@ def _airdrop_payment_prompt(
                 )
             ],
             [
-                InlineKeyboardButton(text="« Edit Required Chat", callback_data="ad:step_req"),
+                InlineKeyboardButton(text="✏️ Edit Host", callback_data="ad:step_host"),
+                InlineKeyboardButton(text="« Edit Gate", callback_data="ad:step_req"),
+            ],
+            [
                 InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
             ],
         ]
@@ -3590,28 +3729,21 @@ async def _broadcast_airdrop_task(bot: Bot, airdrop_id: int) -> None:
         return
 
     bot_username = await _get_bot_username(bot)
-    dur_label = _format_time_remaining(drop.ends_at)
-    gift_html = html.escape(drop.gift_label)
-    win_word = "winner" if drop.total_slots == 1 else "winners"
-    req_line = ""
     btn_rows: list[list[InlineKeyboardButton]] = []
-    if drop.required_chat_id:
-        req_name = html.escape(drop.required_chat_title or "Required Channel")
-        req_line = f"📢 <b>Must Join:</b> {req_name}\n"
-        if drop.required_chat_url:
-            btn_rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"📢 Join {(drop.required_chat_title or 'Channel')[:28]}",
-                        url=drop.required_chat_url,
-                    )
-                ]
-            )
+    if drop.required_chat_id and drop.required_chat_url:
+        btn_rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📢 Join {(drop.required_chat_title or 'Channel')[:28]}",
+                    url=drop.required_chat_url,
+                )
+            ]
+        )
     if bot_username:
         btn_rows.append(
             [
                 InlineKeyboardButton(
-                    text="🎟 Enter Airdrop",
+                    text="Enter the Airdrop",
                     url=f"https://t.me/{bot_username}?start=drop_{drop.code}",
                 )
             ]
@@ -3620,7 +3752,7 @@ async def _broadcast_airdrop_task(bot: Bot, airdrop_id: int) -> None:
         btn_rows.append(
             [
                 InlineKeyboardButton(
-                    text="🎟 Enter Airdrop",
+                    text="Enter the Airdrop",
                     callback_data=f"adclaim:{drop.code}",
                 )
             ]
@@ -3635,13 +3767,7 @@ async def _broadcast_airdrop_task(bot: Bot, airdrop_id: int) -> None:
             ]
         )
     markup = InlineKeyboardMarkup(inline_keyboard=btn_rows)
-    text = (
-        f"🎉 <b>Live Gift Raffle Airdrop!</b>\n\n"
-        f"🎁 <b>Prize:</b> {drop.total_slots}× {gift_html} ({drop.total_slots} random {win_word})\n"
-        f"⏳ <b>Time Left:</b> {dur_label}\n"
-        f"{req_line}\n"
-        f"<i>100% luck-based draw · 1 entry per account. Tap below to enter before the timer ends!</i>"
-    )
+    text, _ = _build_airdrop_card(drop, [], bot_username=bot_username)
 
     ends_utc = _normalize_utc(drop.ends_at)
     sent_batch: list[tuple[int, int]] = []
@@ -3854,11 +3980,11 @@ async def start_airdrop_flow(message: Message) -> None:
         return
     user_id = message.from_user.id
     _clear_other_wizards(user_id, keep="airdrop")
-    AIRDROP_WIZARD[user_id] = _airdrop_default_state()
+    AIRDROP_WIZARD[user_id] = _airdrop_default_state(_default_user_host_name(message.from_user))
     await _reply_tracked(
         message,
-        f"🎁 <b>Raffle Airdrop — Step 1/5: Number of Winners</b>\n"
-        f"Run a timed luck-based Star gift raffle (2–15 min)! Everyone enters via DM and random winners receive gifts automatically.\n\n"
+        f"🎁 <b>Raffle Airdrop — Step 1/6: Number of Winners</b>\n"
+        f"Run a timed luck-based Star gift raffle! Everyone enters via DM and random winners receive gifts automatically.\n\n"
         f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>",
         reply_markup=_airdrop_slots_keyboard(),
     )
@@ -3922,25 +4048,28 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         return
 
     _clear_other_wizards(user_id, keep="airdrop")
+    default_host = _default_user_host_name(callback.from_user)
     if action == "start":
-        AIRDROP_WIZARD[user_id] = _airdrop_default_state()
+        AIRDROP_WIZARD[user_id] = _airdrop_default_state(default_host)
         _track_msg(user_id, callback.message.message_id)
         await callback.message.edit_text(
-            f"🎁 <b>Raffle Airdrop — Step 1/5: Number of Winners</b>\n"
-            f"Run a timed luck-based Star gift raffle (2–15 min)! Everyone enters via DM and random winners receive gifts automatically.\n\n"
+            f"🎁 <b>Raffle Airdrop — Step 1/6: Number of Winners</b>\n"
+            f"Run a timed luck-based Star gift raffle! Everyone enters via DM and random winners receive gifts automatically.\n\n"
             f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>",
             reply_markup=_airdrop_slots_keyboard(),
         )
         await callback.answer()
         return
 
-    wiz = AIRDROP_WIZARD.setdefault(user_id, _airdrop_default_state())
+    wiz = AIRDROP_WIZARD.setdefault(user_id, _airdrop_default_state(default_host))
+    if not str(wiz.get("host_name") or "").strip():
+        wiz["host_name"] = default_host
     _track_msg(user_id, callback.message.message_id)
 
     if action == "step_slots":
         wiz["step"] = "slots"
         await callback.message.edit_text(
-            f"🎁 <b>Raffle Airdrop — Step 1/5: Number of Winners</b>\n"
+            f"🎁 <b>Raffle Airdrop — Step 1/6: Number of Winners</b>\n"
             f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>",
             reply_markup=_airdrop_slots_keyboard(),
         )
@@ -3956,9 +4085,9 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         wiz["total_slots"] = slots
         wiz["step"] = "duration"
         await callback.message.edit_text(
-            f"⏳ <b>Raffle Airdrop — Step 2/5: Duration</b>\n"
+            f"⏳ <b>Raffle Airdrop — Step 2/6: Duration</b>\n"
             f"• <b>Winners:</b> <b>{slots}</b> random lucky winner(s)\n\n"
-            f"How long should entries stay open?",
+            f"Pick a duration below or tap <b>⏱ Custom Time</b> (e.g. <code>30s</code>, <code>20m</code>, <code>2h</code>, <code>1d</code>):",
             reply_markup=_airdrop_duration_keyboard(),
         )
         await callback.answer()
@@ -3967,27 +4096,45 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
     if action == "step_dur":
         wiz["step"] = "duration"
         await callback.message.edit_text(
-            f"⏳ <b>Raffle Airdrop — Step 2/5: Duration</b>\n"
+            f"⏳ <b>Raffle Airdrop — Step 2/6: Duration</b>\n"
             f"• <b>Winners:</b> <b>{wiz['total_slots']}</b> random lucky winner(s)\n\n"
-            f"How long should entries stay open?",
+            f"Pick a duration below or tap <b>⏱ Custom Time</b> (e.g. <code>30s</code>, <code>20m</code>, <code>2h</code>, <code>1d</code>):",
             reply_markup=_airdrop_duration_keyboard(),
         )
         await callback.answer()
         return
 
     if action == "dur":
+        if arg == "custom":
+            wiz["step"] = "dur_custom"
+            await callback.message.edit_text(
+                f"⏱ <b>Enter Custom Airdrop Duration</b>\n\n"
+                f"Send your own duration between <b>30s</b> and <b>7d</b>:\n"
+                f"• Examples: <code>45s</code>, <code>3m</code>, <code>20m</code>, <code>1h</code>, <code>6h</code>, <code>1d</code>\n"
+                f"• Or send a plain number for minutes (e.g. <code>25</code> = 25 min)",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(text="« Back", callback_data="ad:step_dur"),
+                            InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
+                        ]
+                    ]
+                ),
+            )
+            await callback.answer()
+            return
         try:
             dur = int(arg)
         except ValueError:
-            await callback.answer("Choose 2, 5, 10, or 15 minutes.", show_alert=True)
+            await callback.answer("Invalid duration.", show_alert=True)
             return
-        if dur not in AIRDROP_DURATIONS:
-            await callback.answer("Choose 2, 5, 10, or 15 minutes.", show_alert=True)
+        if dur < MIN_AIRDROP_DURATION_SEC or dur > MAX_AIRDROP_DURATION_SEC:
+            await callback.answer("Duration must be between 30s and 7d.", show_alert=True)
             return
         wiz["duration_sec"] = dur
         wiz["step"] = "gift"
         await callback.message.edit_text(
-            f"🎁 <b>Raffle Airdrop — Step 3/5: Choose Gift</b>\n"
+            f"🎁 <b>Raffle Airdrop — Step 3/6: Choose Gift</b>\n"
             f"• <b>Winners:</b> <b>{wiz['total_slots']}</b> · <b>Duration:</b> <b>{_format_duration_label(dur)}</b>\n\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
             reply_markup=await _airdrop_gift_keyboard(callback.bot),
@@ -3999,7 +4146,7 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         wiz["step"] = "gift"
         dur_label = _format_duration_label(int(wiz.get("duration_sec", 300)))
         await callback.message.edit_text(
-            f"🎁 <b>Raffle Airdrop — Step 3/5: Choose Gift</b>\n"
+            f"🎁 <b>Raffle Airdrop — Step 3/6: Choose Gift</b>\n"
             f"• <b>Winners:</b> <b>{wiz['total_slots']}</b> · <b>Duration:</b> <b>{dur_label}</b>\n\n"
             f"Choose any gift up to <b>{MAX_GIFT_STARS}⭐</b> below, or type a Star amount (1–{MAX_GIFT_STARS}):",
             reply_markup=await _airdrop_gift_keyboard(callback.bot),
@@ -4018,6 +4165,22 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         wiz["gift_label"] = label
         wiz["gift_cost"] = cost
         wiz["gift_id"] = gift_id
+        wiz["step"] = "host"
+        text, markup = _airdrop_host_prompt(wiz, fallback_user=callback.from_user)
+        await callback.message.edit_text(text, reply_markup=markup)
+        await callback.answer()
+        return
+
+    if action == "step_host":
+        wiz["step"] = "host"
+        text, markup = _airdrop_host_prompt(wiz, fallback_user=callback.from_user)
+        await callback.message.edit_text(text, reply_markup=markup)
+        await callback.answer()
+        return
+
+    if action == "host":
+        if not str(wiz.get("host_name") or "").strip():
+            wiz["host_name"] = default_host
         wiz["step"] = "comment"
         text, markup = _airdrop_comment_prompt(wiz)
         await callback.message.edit_text(text, reply_markup=markup)
@@ -4071,15 +4234,17 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
 
     if action == "dispatch":
         slots = max(1, min(MAX_SENDGIFT_RECIPIENTS, int(wiz.get("total_slots", 10))))
-        duration_sec = int(wiz.get("duration_sec", 300))
-        if duration_sec not in AIRDROP_DURATIONS:
-            duration_sec = 300
+        duration_sec = max(
+            MIN_AIRDROP_DURATION_SEC,
+            min(MAX_AIRDROP_DURATION_SEC, int(wiz.get("duration_sec", 300))),
+        )
         dur_label = _format_duration_label(duration_sec)
         cost = max(1, min(MAX_GIFT_STARS, int(wiz.get("gift_cost", 15))))
         subtotal = slots * cost
         fee, total = _calculate_sendgifts_pricing(subtotal, user_id=user_id)
         gift_label = str(wiz.get("gift_label", "🧸 Teddy (15⭐)"))
         explicit_gift_id = wiz.get("gift_id")
+        host_name = str(wiz.get("host_name") or default_host).strip()[:64]
 
         available_id = await pick_available_gift_id(
             callback.bot,
@@ -4103,6 +4268,7 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             "gift_cost": cost,
             "gift_label": gift_label,
             "gift_id": available_id,
+            "host_name": host_name,
             "subtotal_stars": subtotal,
             "fee_stars": fee,
             "total_stars": total,
@@ -4149,38 +4315,95 @@ def _format_claimant(claim: GiftAirdropClaim) -> str:
     return f'<a href="tg://user?id={claim.user_id}">{html.escape(raw_name[:40])}</a>'
 
 
+def _format_ended_item_name(gift_label: str, total_slots: int) -> str:
+    clean = (gift_label or "").strip()
+    clean = re.sub(r"\([^)]*⭐[^)]*\)", "", clean).strip()
+    clean = re.sub(r"^[^\w]+", "", clean).strip()
+    clean = re.sub(r"^\d+\s*⭐\s*", "", clean).strip()
+    base = clean.upper() or "GIFT"
+    if total_slots == 1:
+        return f"1 {base}"
+    if base.endswith("'S"):
+        return f"{total_slots} {base}"
+    return f"{total_slots} {base}'S"
+
+
 def _format_airdrop_results_chunks(
     drop: GiftAirdrop,
     winners: list[GiftAirdropClaim],
     *,
     total_entries: int | None = None,
 ) -> list[str]:
-    gift_html = html.escape(drop.gift_label)
     total_slots = int(drop.total_slots)
     entries_count = max(int(total_entries if total_entries is not None else drop.claimed_slots), len(winners))
-    header = (
-        f"🎉 <b>Airdrop Complete!</b>\n\n"
-        f"🎁 <b>Gift:</b> {gift_html}\n"
-        f"🎟 <b>Total Entrants:</b> {entries_count}\n"
-        f"🏆 <b>Winners ({len(winners)}/{total_slots}):</b>"
+    ended_item = _format_ended_item_name(drop.gift_label, total_slots)
+    host_html = html.escape(_format_airdrop_host(drop), quote=False)
+    prefix = (
+        f"Giveaway for <b>{html.escape(ended_item, quote=False)}</b> Ended!\n"
+        f"<b>Hosted By:</b> {host_html}\n"
+        f"<b>Entries:</b> {entries_count}\n"
+        f"<b>Winners:</b> "
     )
     if not winners:
-        return [f"{header}\n<i>No eligible winners for this raffle.</i>"]
+        return [f"{prefix}<i>No eligible entries</i>"]
+
+    winner_tags = [_format_claimant(w) for w in winners]
+    full_single = prefix + ", ".join(winner_tags)
+    if len(full_single) <= 3900:
+        return [full_single]
 
     chunks: list[str] = []
-    current_lines = [header]
-    current_len = len(header)
-    for idx, winner in enumerate(winners, start=1):
-        line = f"{idx}. {_format_claimant(winner)}"
-        if current_len + len(line) + 1 > 3800 and len(current_lines) > 1:
-            chunks.append("\n".join(current_lines))
-            current_lines = ["<b>Winners (cont.):</b>", line]
-            current_len = sum(len(x) + 1 for x in current_lines)
+    cur_header = prefix
+    cur_items: list[str] = []
+    cur_len = len(cur_header)
+    for tag in winner_tags:
+        sep = ", " if cur_items else ""
+        if cur_len + len(sep) + len(tag) > 3800 and cur_items:
+            chunks.append(cur_header + ", ".join(cur_items))
+            cur_header = "<b>Winners (cont.):</b> "
+            cur_items = [tag]
+            cur_len = len(cur_header) + len(tag)
         else:
-            current_lines.append(line)
-            current_len += len(line) + 1
-    chunks.append("\n".join(current_lines))
+            cur_items.append(tag)
+            cur_len += len(sep) + len(tag)
+    if cur_items:
+        chunks.append(cur_header + ", ".join(cur_items))
     return chunks
+
+
+def _extract_gift_badge(gift_label: str) -> str:
+    emoji = preferred_emoji_from_label(gift_label)
+    if emoji:
+        return emoji
+    first_tok = (gift_label or "").strip().split(" ")[0]
+    if first_tok and any(ord(ch) > 127 for ch in first_tok):
+        return first_tok
+    return "🎁"
+
+
+def _format_airdrop_host(drop: GiftAirdrop) -> str:
+    custom = (getattr(drop, "host_name", None) or "").strip()
+    if custom:
+        return custom
+    if drop.creator_username:
+        return f"@{drop.creator_username.strip()}"
+    return f"User {drop.creator_id}"
+
+
+def _format_airdrop_condition(drop: GiftAirdrop) -> str:
+    if not drop.required_chat_id:
+        return "Open to everyone"
+    url = (drop.required_chat_url or "").strip()
+    title = (drop.required_chat_title or "").strip()
+    if url.startswith("https://t.me/"):
+        slug = url[len("https://t.me/") :].split("?", 1)[0].strip("/")
+        if slug and not slug.startswith("+") and not slug.startswith("joinchat") and "/" not in slug:
+            return f"Join @{html.escape(slug)}"
+    if title.startswith("@"):
+        return f"Join {html.escape(title)}"
+    if url:
+        return f'Join <a href="{html.escape(url, quote=True)}">{html.escape(title or "Channel")}</a>'
+    return f"Join {html.escape(title or 'Required Chat')}"
 
 
 def _build_airdrop_card(
@@ -4189,7 +4412,6 @@ def _build_airdrop_card(
     *,
     bot_username: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
-    gift_html = html.escape(drop.gift_label)
     total = int(drop.total_slots)
     completed = not drop.is_active
 
@@ -4197,39 +4419,44 @@ def _build_airdrop_card(
         winners = [c for c in claims if getattr(c, "is_winner", False)] or claims
         return _format_airdrop_results_chunks(drop, winners, total_entries=len(claims))[0], None
 
-    win_word = "winner" if total == 1 else "winners"
-    time_left = _format_time_remaining(drop.ends_at) if drop.ends_at else _format_duration_label(drop.duration_sec)
-    req_line = ""
+    badge = _extract_gift_badge(drop.gift_label)
+    host_html = html.escape(_format_airdrop_host(drop))
+    cond_html = _format_airdrop_condition(drop)
+    entries_count = max(int(drop.claimed_slots), len(claims))
+    time_left = (
+        _format_time_remaining(drop.ends_at)
+        if drop.ends_at
+        else _format_duration_label(drop.duration_sec)
+    )
+
     rows: list[list[InlineKeyboardButton]] = []
-    if drop.required_chat_id:
-        req_name = html.escape(drop.required_chat_title or "Required Channel")
-        req_line = f"📢 <b>Must Join:</b> {req_name}\n"
-        if drop.required_chat_url:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"📢 Join {(drop.required_chat_title or 'Channel')[:28]}",
-                        url=drop.required_chat_url,
-                    )
-                ]
-            )
+    if drop.required_chat_id and drop.required_chat_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📢 Join {(drop.required_chat_title or 'Channel')[:28]}",
+                    url=drop.required_chat_url,
+                )
+            ]
+        )
 
     text = (
-        f"🎁 <b>Timed Gift Raffle Airdrop!</b>\n\n"
-        f"• <b>Prize:</b> {total}× {gift_html} ({total} lucky {win_word})\n"
-        f"• <b>Duration:</b> {time_left}\n"
-        f"{req_line}\n"
-        f"<i>100% luck-based draw · 1 entry per account. Winners are picked automatically when the timer ends and results are DMed to everyone!</i>"
+        f"<b>{total}x {html.escape(badge)} airdrop</b>\n\n"
+        f"Host - {host_html}\n\n"
+        f"Airdrop condition : {cond_html}\n\n"
+        f"Entries - {entries_count}\n\n"
+        f"Airdrop ends in - {time_left}\n\n"
+        f"Click the link below to join the airdrop 👇🏻"
     )
     resolved_username = bot_username or _BOT_USERNAME_CACHE
     if resolved_username:
         entry_btn = InlineKeyboardButton(
-            text="🎟 Join Airdrop",
+            text="Enter the Airdrop",
             url=f"https://t.me/{resolved_username}?start=drop_{drop.code}",
         )
     else:
         entry_btn = InlineKeyboardButton(
-            text="🎟 Join Airdrop",
+            text="Enter the Airdrop",
             callback_data=f"adclaim:{drop.code}",
         )
     rows.append([entry_btn])
@@ -4278,7 +4505,7 @@ async def _finalize_airdrop_post(
     fallback_message_id: int | None = None,
     fallback_inline_id: str | None = None,
 ) -> None:
-    """Closes the inline button on the raffle card, posts winners, and DMs the creator."""
+    """Edits the posted raffle card directly into the ended summary message and DMs the creator."""
     _AIRDROP_CLOSED_CODES.add(drop.code)
     if drop.code in _AIRDROP_FINALIZED_CODES:
         return
@@ -4288,32 +4515,45 @@ async def _finalize_airdrop_post(
 
     primary_chat_id = drop.card_chat_id
     primary_msg_id = drop.card_message_id
-    closed_targets: set[tuple[int, int]] = set()
+    edited_targets: set[tuple[int, int]] = set()
+    primary_edited = False
     notified_creator_dm = False
 
     for cid, mid in (
         (primary_chat_id, primary_msg_id),
         (fallback_chat_id, fallback_message_id),
     ):
-        if cid is None or mid is None or (cid, mid) in closed_targets:
+        if cid is None or mid is None or (cid, mid) in edited_targets:
             continue
-        closed_targets.add((cid, mid))
         try:
             await _retry_telegram_call(
-                lambda c=cid, m=mid: bot.edit_message_reply_markup(
+                lambda c=cid, m=mid, t=chunks[0]: bot.edit_message_text(
                     chat_id=c,
                     message_id=m,
+                    text=t,
                     reply_markup=None,
+                    disable_web_page_preview=True,
                 )
             )
+            edited_targets.add((cid, mid))
+            if cid == primary_chat_id and mid == primary_msg_id:
+                primary_edited = True
+                if cid == drop.creator_id:
+                    notified_creator_dm = True
         except TelegramAPIError as exc:
-            logger.warning("Could not close airdrop button in %s/%s: %s", cid, mid, exc)
+            if "message is not modified" in str(exc).lower():
+                edited_targets.add((cid, mid))
+                if cid == primary_chat_id and mid == primary_msg_id:
+                    primary_edited = True
+            else:
+                logger.warning("Could not edit ended airdrop message in %s/%s: %s", cid, mid, exc)
 
     if primary_chat_id is not None:
-        if primary_chat_id == drop.creator_id:
+        if primary_chat_id == drop.creator_id and primary_edited:
             notified_creator_dm = True
-        for i, chunk in enumerate(chunks):
-            reply_to = primary_msg_id if (i == 0 and primary_msg_id is not None) else None
+        extra_chunks = chunks[1:] if primary_edited else chunks
+        for i, chunk in enumerate(extra_chunks):
+            reply_to = primary_msg_id if (i == 0 and primary_msg_id is not None and not primary_edited) else None
             try:
                 await _retry_telegram_call(
                     lambda c=primary_chat_id, t=chunk, r=reply_to: bot.send_message(
@@ -4338,7 +4578,9 @@ async def _finalize_airdrop_post(
     elif fallback_chat_id is not None:
         if fallback_chat_id == drop.creator_id:
             notified_creator_dm = True
-        for chunk in chunks:
+        fallback_edited = (fallback_chat_id, fallback_message_id) in edited_targets if fallback_message_id else False
+        extra_chunks = chunks[1:] if fallback_edited else chunks
+        for chunk in extra_chunks:
             try:
                 await _retry_telegram_call(
                     lambda c=fallback_chat_id, t=chunk: bot.send_message(
@@ -4655,6 +4897,82 @@ async def _run_airdrop_draw_job(bot: Bot, airdrop_id: int, drop_code: str) -> No
         _DRAW_RUNNING_CODES.discard(drop_code)
 
 
+async def _edit_airdrop_card_target(
+    bot: Bot, drop: GiftAirdrop, bot_username: str | None
+) -> None:
+    text, markup = _build_airdrop_card(drop, [], bot_username=bot_username)
+    if _AIRDROP_LAST_RENDERED.get(drop.code) == text:
+        return
+    updated = False
+    if drop.card_chat_id is not None and drop.card_message_id is not None:
+        try:
+            await bot.edit_message_text(
+                chat_id=drop.card_chat_id,
+                message_id=drop.card_message_id,
+                text=text,
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+            updated = True
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                updated = True
+    if drop.inline_message_id:
+        try:
+            await bot.edit_message_text(
+                text=text,
+                inline_message_id=drop.inline_message_id,
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+            updated = True
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                updated = True
+    if updated:
+        _AIRDROP_LAST_RENDERED[drop.code] = text
+
+
+async def refresh_active_airdrop_cards(bot: Bot) -> None:
+    """Refreshes active airdrop participant counts and remaining time every 30 seconds."""
+    global _AIRDROP_REFRESH_SWEEP_AT
+    now_mono = time.monotonic()
+    if now_mono - _AIRDROP_REFRESH_SWEEP_AT < 5.0:
+        return
+    _AIRDROP_REFRESH_SWEEP_AT = now_mono
+
+    from database.engine import get_session_factory
+
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        repo = GuardianRepository(session)
+        active_drops = await repo.list_active_airdrops()
+    if not active_drops:
+        return
+
+    now_utc = datetime.now(timezone.utc)
+    bot_username = await _get_bot_username(bot)
+    for drop in active_drops:
+        ends_utc = _normalize_utc(drop.ends_at)
+        if ends_utc and ends_utc <= now_utc:
+            continue
+        has_target = bool(
+            (drop.card_chat_id is not None and drop.card_message_id is not None)
+            or drop.inline_message_id
+        )
+        if not has_target:
+            continue
+        last_ts = _AIRDROP_LAST_CARD_REFRESH.get(drop.code, 0.0)
+        if now_mono - last_ts < _AIRDROP_CARD_REFRESH_INTERVAL_SEC:
+            continue
+        _AIRDROP_LAST_CARD_REFRESH[drop.code] = now_mono
+        await _edit_airdrop_card_target(bot, drop, bot_username)
+
+
 async def process_due_airdrop_raffles(bot: Bot) -> None:
     """Ticker entry point: draws any timed raffle airdrops whose timer expired."""
     from database.engine import get_session_factory
@@ -4674,8 +4992,12 @@ async def process_due_airdrop_raffles(bot: Bot) -> None:
             if not closed:
                 continue
             _AIRDROP_CLOSED_CODES.add(drop.code)
+            _AIRDROP_LAST_CARD_REFRESH.pop(drop.code, None)
+            _AIRDROP_LAST_RENDERED.pop(drop.code, None)
             _DRAW_RUNNING_CODES.add(drop.code)
-            task = _track_bg_task(_run_airdrop_draw_job(bot, drop.id, drop.code))
+            task = _track_bg_task(
+                _run_airdrop_draw_job(bot, drop.id, drop.code), is_draw=True
+            )
             if task is None:
                 try:
                     await _execute_airdrop_raffle_draw(bot, session, drop)
@@ -4775,6 +5097,8 @@ async def cb_airdrop_post_to_group(callback: CallbackQuery, session: AsyncSessio
         await callback.answer(f"Could not post to group: {str(exc)[:120]}", show_alert=True)
         return
 
+    _AIRDROP_LAST_CARD_REFRESH[drop.code] = time.monotonic()
+    _AIRDROP_LAST_RENDERED[drop.code] = text
     await repo.set_airdrop_card_target(
         drop.id,
         card_chat_id=posted.chat.id,
@@ -4877,6 +5201,7 @@ async def on_airdrop_inline_chosen(chosen: ChosenInlineResult, session: AsyncSes
     drop = await repo.get_gift_airdrop_by_code(code)
     if drop is None or drop.creator_id != chosen.from_user.id:
         return
+    _AIRDROP_LAST_CARD_REFRESH[drop.code] = time.monotonic()
     await repo.set_airdrop_card_target(
         drop.id, inline_message_id=chosen.inline_message_id
     )
@@ -4938,12 +5263,12 @@ async def launch_start_action(
 
     if action == "airdrop":
         _clear_other_wizards(user_id, keep="airdrop")
-        AIRDROP_WIZARD[user_id] = _airdrop_default_state()
+        AIRDROP_WIZARD[user_id] = _airdrop_default_state(_default_user_host_name(callback.from_user))
         sent = await bot.send_message(
             chat_id=chat_id,
             text=(
-                f"🎁 <b>Raffle Airdrop — Step 1/5: Number of Winners</b>\n"
-                f"Run a timed luck-based Star gift raffle (2–15 min)! Everyone enters via DM and random winners receive gifts automatically.\n\n"
+                f"🎁 <b>Raffle Airdrop — Step 1/6: Number of Winners</b>\n"
+                f"Run a timed luck-based Star gift raffle! Everyone enters via DM and random winners receive gifts automatically.\n\n"
                 f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>"
             ),
             reply_markup=_airdrop_slots_keyboard(),

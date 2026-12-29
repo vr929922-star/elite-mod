@@ -29,24 +29,6 @@ class Settings(BaseSettings):
     redis_url: str = Field(default="")
     redis_prefix: str = Field(default="tgg")
 
-    # Moderation Defaults
-    default_warn_limit: int = Field(default=3, ge=1, le=20)
-    default_warn_expiry_hours: int = Field(default=168, ge=1, le=720)
-    default_mute_minutes: int = Field(default=60, ge=1, le=43200)
-    default_captcha_timeout_sec: int = Field(default=120, ge=30, le=600)
-    default_flood_limit: int = Field(default=5, ge=2, le=30)
-    default_flood_window_sec: int = Field(default=5, ge=1, le=60)
-    default_raid_threshold: int = Field(default=8, ge=3, le=100)
-    default_raid_window_sec: int = Field(default=10, ge=2, le=120)
-
-    # Optional AI summary (Groq free tier, OpenRouter free tier, Gemini, or built-in offline fallback)
-    groq_api_key: SecretStr = Field(default=SecretStr(""))
-    groq_model: str = Field(default="llama-3.3-70b-versatile")
-    openrouter_api_key: SecretStr = Field(default=SecretStr(""))
-    openrouter_model: str = Field(default="meta-llama/llama-3.3-70b-instruct:free")
-    gemini_api_key: SecretStr = Field(default=SecretStr(""))
-    gemini_model: str = Field(default="gemini-helium")
-
     # Operational
     log_level: str = Field(default="INFO")
     health_host: str = Field(default="127.0.0.1")
