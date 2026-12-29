@@ -3772,6 +3772,8 @@ async def _broadcast_airdrop_task(bot: Bot, airdrop_id: int) -> None:
 
     ends_utc = _normalize_utc(drop.ends_at)
     sent_batch: list[tuple[int, int]] = []
+    dm_reachable: list[int] = []
+    dm_unreachable: list[int] = []
     mem_bucket = _AIRDROP_BROADCAST_MSGS.setdefault(drop.code, [])
     for uid in user_ids:
         if drop.code in _AIRDROP_CLOSED_CODES or (
@@ -3786,6 +3788,8 @@ async def _broadcast_airdrop_task(bot: Bot, airdrop_id: int) -> None:
                     reply_markup=markup,
                     disable_web_page_preview=True,
                 )
+                if uid > 0:
+                    dm_reachable.append(uid)
                 mid = getattr(sent_msg, "message_id", None)
                 chat_obj = getattr(sent_msg, "chat", None)
                 cid = getattr(chat_obj, "id", uid)
@@ -3802,12 +3806,31 @@ async def _broadcast_airdrop_task(bot: Bot, airdrop_id: int) -> None:
                     await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
                 else:
                     break
-            except TelegramAPIError:
+            except TelegramAPIError as exc:
+                err_l = str(exc).lower()
+                if uid > 0 and (
+                    "can't initiate" in err_l
+                    or "chat not found" in err_l
+                    or "blocked" in err_l
+                    or "user is deactivated" in err_l
+                ):
+                    dm_unreachable.append(uid)
                 break
         await asyncio.sleep(0.05)
 
     if sent_batch:
         await _flush_broadcast_targets(drop.id, sent_batch)
+    if dm_reachable or dm_unreachable:
+        try:
+            async with session_factory() as db_session:
+                repo = GuardianRepository(db_session)
+                if dm_reachable:
+                    await repo.bulk_set_users_has_dm(dm_reachable, True)
+                if dm_unreachable:
+                    await repo.bulk_set_users_has_dm(dm_unreachable, False)
+                await db_session.commit()
+        except Exception:
+            logger.exception("Failed updating has_dm status after airdrop broadcast %s", airdrop_id)
 
 
 async def _cleanup_airdrop_broadcast_messages(
@@ -4654,6 +4677,7 @@ async def _process_airdrop_entry(
     username: str | None,
     first_name: str | None,
     *,
+    from_private: bool = False,
     fallback_chat_id: int | None = None,
     fallback_message_id: int | None = None,
     fallback_inline_id: str | None = None,
@@ -4669,6 +4693,7 @@ async def _process_airdrop_entry(
             user_id=user_id,
             first_name=first_name or f"User {user_id}",
             username=username,
+            has_dm=True if from_private else None,
         )
     drop = await repo.get_gift_airdrop_by_code(clean_code)
     if drop is None:
@@ -4906,34 +4931,46 @@ async def _edit_airdrop_card_target(
         return
     updated = False
     if drop.card_chat_id is not None and drop.card_message_id is not None:
-        try:
-            await bot.edit_message_text(
-                chat_id=drop.card_chat_id,
-                message_id=drop.card_message_id,
-                text=text,
-                reply_markup=markup,
-                disable_web_page_preview=True,
-            )
-            updated = True
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
-        except TelegramAPIError as exc:
-            if "message is not modified" in str(exc).lower():
+        for attempt in range(2):
+            try:
+                await bot.edit_message_text(
+                    chat_id=drop.card_chat_id,
+                    message_id=drop.card_message_id,
+                    text=text,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
                 updated = True
+                break
+            except TelegramRetryAfter as exc:
+                if attempt == 0:
+                    await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
+                else:
+                    break
+            except TelegramAPIError as exc:
+                if "message is not modified" in str(exc).lower():
+                    updated = True
+                break
     if drop.inline_message_id:
-        try:
-            await bot.edit_message_text(
-                text=text,
-                inline_message_id=drop.inline_message_id,
-                reply_markup=markup,
-                disable_web_page_preview=True,
-            )
-            updated = True
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
-        except TelegramAPIError as exc:
-            if "message is not modified" in str(exc).lower():
+        for attempt in range(2):
+            try:
+                await bot.edit_message_text(
+                    text=text,
+                    inline_message_id=drop.inline_message_id,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
                 updated = True
+                break
+            except TelegramRetryAfter as exc:
+                if attempt == 0:
+                    await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
+                else:
+                    break
+            except TelegramAPIError as exc:
+                if "message is not modified" in str(exc).lower():
+                    updated = True
+                break
     if updated:
         _AIRDROP_LAST_RENDERED[drop.code] = text
 
@@ -5019,6 +5056,7 @@ async def cb_airdrop_check(callback: CallbackQuery, session: AsyncSession) -> No
         user.id,
         user.username,
         user.first_name,
+        from_private=bool(callback.message and callback.message.chat.type == "private"),
     )
     if status == "join_required":
         plain = re.sub(r"<[^>]+>", "", html.unescape(msg_html))
@@ -5043,6 +5081,7 @@ async def cb_airdrop_claim(callback: CallbackQuery, session: AsyncSession) -> No
         user.id,
         user.username,
         user.first_name,
+        from_private=bool(callback.message and callback.message.chat.type == "private"),
         fallback_chat_id=callback.message.chat.id if callback.message else None,
         fallback_message_id=callback.message.message_id if callback.message else None,
         fallback_inline_id=callback.inline_message_id,
@@ -5220,6 +5259,7 @@ async def claim_airdrop_deep_link(
         message.from_user.id,
         message.from_user.username,
         message.from_user.first_name,
+        from_private=message.chat.type == "private",
     )
     await message.reply(reply_html, reply_markup=markup)
 

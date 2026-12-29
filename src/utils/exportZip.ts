@@ -47,7 +47,10 @@ export async function downloadGuardianZip(groups: GroupSettings[]): Promise<void
     // Skip binary banner if unavailable offline
   }
   try {
-    const logoRes = await fetch('/assets/aistudio/giftbot_logo_5b32a279.png');
+    let logoRes = await fetch('/assets/aistudio/giftbot_logo_5b32a279.png');
+    if (!logoRes.ok) {
+      logoRes = await fetch('/assets/giftbot_logo.png');
+    }
     if (logoRes.ok) {
       zip.file('assets/giftbot_logo.png', await logoRes.arrayBuffer());
     }

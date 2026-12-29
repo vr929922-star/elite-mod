@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from pathlib import Path
 from aiogram import F, Router
@@ -33,11 +34,38 @@ from utils.rank_cards import (
     render_no_active_daily_race_png,
 )
 
+logger = logging.getLogger("elitemoderationbot.commands")
 router = Router(name="commands")
 
 START_BANNER_PATH = Path(__file__).resolve().parent.parent / "assets" / "start_banner.mp4"
 _START_BANNER_FILE_ID: str | None = None
 _CACHED_BOT_USERNAME: str | None = None
+
+
+async def _send_card_photo(
+    message: Message,
+    render_fn,
+    filename: str,
+    fallback_text: str,
+) -> None:
+    try:
+        png = await asyncio.to_thread(render_fn)
+    except RuntimeError as exc:
+        logger.warning("Card renderer unavailable (%s): %s", filename, exc)
+        await message.reply(f"⚠️ Unable to render card right now ({exc}).\n{fallback_text}")
+        return
+    except Exception:
+        logger.exception("Unexpected error rendering %s", filename)
+        await message.reply(f"⚠️ Failed to generate card image.\n{fallback_text}")
+        return
+
+    try:
+        await message.reply_photo(BufferedInputFile(png, filename=filename))
+    except TelegramAPIError as exc:
+        logger.warning("Failed to send card photo %s in %s: %s", filename, message.chat.id, exc)
+        await message.reply(
+            f"⚠️ I couldn't send a photo in this group (check Send Photos permission).\n{fallback_text}"
+        )
 
 
 async def _reply_cmd(message: Message, text: str, is_admin: bool = False) -> Message:
@@ -391,12 +419,15 @@ async def cmd_dailyrace(message: Message, session: AsyncSession) -> None:
         is_active = False
 
     if not is_active:
-        png = await asyncio.to_thread(
-            render_no_active_daily_race_png,
-            group_title=group_title,
-            group_username=group_username,
+        await _send_card_photo(
+            message,
+            lambda: render_no_active_daily_race_png(
+                group_title=group_title,
+                group_username=group_username,
+            ),
+            "daily_race.png",
+            "There's no active daily race.",
         )
-        await message.reply_photo(BufferedInputFile(png, filename="daily_race.png"))
         return
 
     if marker.startswith("t:"):
@@ -418,17 +449,20 @@ async def cmd_dailyrace(message: Message, session: AsyncSession) -> None:
     ]
     avatars = await fetch_avatars_map(message.bot, [int(e["user_id"]) for e in entries])
     time_left = format_race_remaining(marker)
-    png = await asyncio.to_thread(
-        render_daily_race_top10_png,
-        group_title=group_title,
-        group_username=group_username,
-        gift_label=settings.daily_gift_label,
-        top_n=int(settings.daily_top_n or 5),
-        time_left_label=time_left,
-        entries=entries,
-        avatars=avatars,
+    await _send_card_photo(
+        message,
+        lambda: render_daily_race_top10_png(
+            group_title=group_title,
+            group_username=group_username,
+            gift_label=settings.daily_gift_label,
+            top_n=int(settings.daily_top_n or 5),
+            time_left_label=time_left,
+            entries=entries,
+            avatars=avatars,
+        ),
+        "daily_race.png",
+        f"Daily Race Top {int(settings.daily_top_n or 5)} — {time_left}",
     )
-    await message.reply_photo(BufferedInputFile(png, filename="daily_race.png"))
 
 
 @router.message(Command("leaderboard"))
@@ -449,15 +483,18 @@ async def cmd_leaderboard(message: Message, session: AsyncSession) -> None:
 
     entries, total_members = await repo.get_group_leaderboard(message.chat.id, limit=10)
     avatars = await fetch_avatars_map(message.bot, [int(e["user_id"]) for e in entries])
-    png = await asyncio.to_thread(
-        render_group_leaderboard_png,
-        group_title=group_title,
-        group_username=group_username,
-        total_members=total_members,
-        entries=entries,
-        avatars=avatars,
+    await _send_card_photo(
+        message,
+        lambda: render_group_leaderboard_png(
+            group_title=group_title,
+            group_username=group_username,
+            total_members=total_members,
+            entries=entries,
+            avatars=avatars,
+        ),
+        "leaderboard.png",
+        f"Group Leaderboard — {total_members} ranked member(s).",
     )
-    await message.reply_photo(BufferedInputFile(png, filename="leaderboard.png"))
 
 
 @router.message(Command("rank"))
@@ -486,16 +523,20 @@ async def cmd_rank(message: Message, session: AsyncSession) -> None:
         message.chat.id, target_id
     )
     avatar_bytes = await fetch_user_avatar_bytes(message.bot, target_id)
-    png = await asyncio.to_thread(
-        render_member_rank_card_png,
-        group_title=group_title,
-        group_username=group_username,
-        user_id=target_id,
-        first_name=first_name or f"User {target_id}",
-        username=username,
-        rank=rank_pos,
-        messages_sent=msg_count,
-        total_members=total_members,
-        avatar_bytes=avatar_bytes,
+    rank_label = f"#{rank_pos}" if rank_pos is not None else "Unranked"
+    await _send_card_photo(
+        message,
+        lambda: render_member_rank_card_png(
+            group_title=group_title,
+            group_username=group_username,
+            user_id=target_id,
+            first_name=first_name or f"User {target_id}",
+            username=username,
+            rank=rank_pos,
+            messages_sent=msg_count,
+            total_members=total_members,
+            avatar_bytes=avatar_bytes,
+        ),
+        "rank_card.png",
+        f"Rank: {rank_label} of {total_members} · Messages: {msg_count}",
     )
-    await message.reply_photo(BufferedInputFile(png, filename="rank_card.png"))

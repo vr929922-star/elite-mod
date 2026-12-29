@@ -621,6 +621,14 @@ class GuardianRepository:
         )
         await self.session.flush()
 
+    async def bulk_set_users_has_dm(self, user_ids: list[int], has_dm: bool) -> None:
+        if not user_ids:
+            return
+        await self.session.execute(
+            update(User).where(User.user_id.in_(user_ids)).values(has_dm=bool(has_dm))
+        )
+        await self.session.flush()
+
     async def count_dm_users(self) -> int:
         res = await self.session.execute(
             select(func.count(User.user_id)).where(User.is_bot.is_(False), User.has_dm.is_(True))

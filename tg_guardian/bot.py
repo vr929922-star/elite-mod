@@ -276,6 +276,60 @@ async def main() -> None:
                         f'ALTER TABLE gift_airdrop_claims ADD COLUMN "{col_name}" {col_ddl}'
                     )
 
+            # Rebuild leaf tables if an older DB left behind removed NOT NULL columns
+            # (e.g. legacy group_settings.antilink_enabled) that break new inserts.
+            safe_rebuild_tables = (
+                "group_settings",
+                "users",
+                "daily_chat_counts",
+                "star_payments",
+                "gift_airdrop_claims",
+                "gift_airdrop_broadcasts",
+            )
+            for tbl_name in safe_rebuild_tables:
+                table_obj = Base.metadata.tables.get(tbl_name)
+                if table_obj is None:
+                    continue
+                pragma_rows = sync_conn.exec_driver_sql(
+                    f'PRAGMA table_info("{tbl_name}")'
+                ).fetchall()
+                if not pragma_rows:
+                    continue
+                model_cols = list(table_obj.columns.keys())
+                model_col_set = set(model_cols)
+                stale_notnull = [
+                    str(c[1])
+                    for c in pragma_rows
+                    if str(c[1]) not in model_col_set
+                    and int(c[3] or 0) == 1
+                    and c[4] is None
+                ]
+                if not stale_notnull:
+                    continue
+                old_col_names = [str(c[1]) for c in pragma_rows]
+                copy_cols = [c for c in model_cols if c in old_col_names]
+                backup_name = f"{tbl_name}__legacy"
+                sync_conn.exec_driver_sql(f'DROP TABLE IF EXISTS "{backup_name}"')
+                sync_conn.exec_driver_sql(
+                    f'ALTER TABLE "{tbl_name}" RENAME TO "{backup_name}"'
+                )
+                for idx_row in sync_conn.exec_driver_sql(
+                    f"SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='{backup_name}' AND sql IS NOT NULL"
+                ).fetchall():
+                    sync_conn.exec_driver_sql(f'DROP INDEX IF EXISTS "{idx_row[0]}"')
+                table_obj.create(sync_conn)
+                if copy_cols:
+                    col_list = ", ".join(f'"{c}"' for c in copy_cols)
+                    sync_conn.exec_driver_sql(
+                        f'INSERT INTO "{tbl_name}" ({col_list}) SELECT {col_list} FROM "{backup_name}"'
+                    )
+                sync_conn.exec_driver_sql(f'DROP TABLE "{backup_name}"')
+                logger.info(
+                    "Migrated legacy SQLite table %s (dropped stale NOT NULL columns: %s)",
+                    tbl_name,
+                    ", ".join(stale_notnull),
+                )
+
         async with engine.begin() as conn:
             await conn.run_sync(_ensure_sqlite_schema)
         logger.info("SQLite schema ready (Bot-Hosting single-container mode)")
@@ -308,6 +362,29 @@ async def main() -> None:
             ]
             for stmt in pg_migrations:
                 sync_conn.exec_driver_sql(stmt)
+
+            from sqlalchemy import text as sa_text
+
+            for tbl_name, table_obj in Base.metadata.tables.items():
+                model_col_set = set(table_obj.columns.keys())
+                rows = sync_conn.execute(
+                    sa_text(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = :tbl "
+                        "AND is_nullable = 'NO' AND column_default IS NULL"
+                    ),
+                    {"tbl": tbl_name},
+                ).fetchall()
+                for (col_name,) in rows:
+                    if str(col_name) not in model_col_set:
+                        sync_conn.exec_driver_sql(
+                            f'ALTER TABLE "{tbl_name}" ALTER COLUMN "{col_name}" DROP NOT NULL'
+                        )
+                        logger.info(
+                            "Relaxed legacy PostgreSQL column %s.%s to DROP NOT NULL",
+                            tbl_name,
+                            col_name,
+                        )
 
         async with engine.begin() as conn:
             await conn.run_sync(_ensure_postgres_schema)

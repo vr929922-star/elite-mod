@@ -123,18 +123,19 @@ def _render_groups_tab(rows) -> tuple[str, InlineKeyboardMarkup]:
 
 async def _render_people_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
     total = await repo.count_users()
+    dm_count = await repo.count_dm_users()
     users = await repo.list_recent_users(limit=15)
     if not users:
         text = (
             "👤 <b>Owner Dashboard — People</b>\n\n"
-            f"Total Users: <b>{total}</b>\n"
+            f"Total Users: <b>{total}</b> · DM Reachable: <b>{dm_count}</b>\n"
             "No users recorded yet."
         )
         return text, _dashboard_nav_keyboard("people")
 
     lines = [
         "👤 <b>Owner Dashboard — People</b>",
-        f"Total Seen: <b>{total}</b> · Showing latest {len(users)}\n",
+        f"Total Seen: <b>{total}</b> · DM Reachable: <b>{dm_count}</b> · Showing latest {len(users)}\n",
     ]
     for idx, u in enumerate(users, start=1):
         handle = f"@{html.escape(u.username)}" if u.username else "no username"
@@ -319,6 +320,8 @@ async def _deliver_broadcast(
     bot,
     chat_ids: list[int],
     draft: dict[str, object],
+    *,
+    dm_status_out: dict[int, bool] | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     sent = 0
     failed = 0
@@ -344,6 +347,8 @@ async def _deliver_broadcast(
                         message_id=int(src_msg_id),  # type: ignore[arg-type]
                     )
                 sent += 1
+                if dm_status_out is not None and target_id > 0:
+                    dm_status_out[target_id] = True
                 break
             except TelegramRetryAfter as exc:
                 if attempt == 0:
@@ -356,8 +361,12 @@ async def _deliver_broadcast(
                 err_l = str(exc).lower()
                 if "can't initiate" in err_l or "chat not found" in err_l:
                     breakdown["never_opened"] += 1
+                    if dm_status_out is not None and target_id > 0:
+                        dm_status_out[target_id] = False
                 elif "blocked" in err_l or "user is deactivated" in err_l:
                     breakdown["blocked"] += 1
+                    if dm_status_out is not None and target_id > 0:
+                        dm_status_out[target_id] = False
                 else:
                     breakdown["other"] += 1
                 break
@@ -374,7 +383,26 @@ async def _run_broadcast_job(
     chat_ids: list[int],
     draft: dict[str, object],
 ) -> None:
-    sent, failed, breakdown = await _deliver_broadcast(bot, chat_ids, draft)
+    dm_status: dict[int, bool] = {}
+    sent, failed, breakdown = await _deliver_broadcast(
+        bot, chat_ids, draft, dm_status_out=dm_status
+    )
+    if dm_status:
+        try:
+            from database.engine import get_session_factory
+
+            reachable_ids = [uid for uid, ok in dm_status.items() if ok]
+            unreachable_ids = [uid for uid, ok in dm_status.items() if not ok]
+            session_factory = get_session_factory()
+            async with session_factory() as db_session:
+                repo = GuardianRepository(db_session)
+                if reachable_ids:
+                    await repo.bulk_set_users_has_dm(reachable_ids, True)
+                if unreachable_ids:
+                    await repo.bulk_set_users_has_dm(unreachable_ids, False)
+                await db_session.commit()
+        except Exception:
+            logger.exception("Failed updating has_dm status after broadcast")
     summary_lines = [
         "✅ <b>Broadcast Complete!</b>\n",
         f"• <b>Audience:</b> {html.escape(audience_label)}",
@@ -588,7 +616,7 @@ async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) 
     targets: list[int] = []
     seen: set[int] = set()
 
-    if action == "dm_users":
+    if action in {"dm_users", "both"}:
         user_ids = await repo.list_broadcast_user_ids(
             exclude_user_id=owner_id,
             limit=10000,
@@ -599,7 +627,7 @@ async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) 
             if uid not in seen:
                 seen.add(uid)
                 targets.append(uid)
-    elif action in {"users", "both"}:
+    elif action == "users":
         user_ids = await repo.list_broadcast_user_ids(
             exclude_user_id=owner_id,
             limit=10000,
@@ -622,14 +650,15 @@ async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) 
         "dm_users": "Bot DM Users (100% Reachable)",
         "users": "All Bot Users",
         "groups": "Connected Groups",
-        "both": "Users & Connected Groups",
+        "both": "DM Starters & Connected Groups",
     }[action]
+    audience_html = html.escape(audience_label)
 
     if not targets:
         if callback.message:
             with suppress(TelegramAPIError):
                 await callback.message.edit_text(
-                    f"No recipients found for <b>{audience_label}</b>.",
+                    f"No recipients found for <b>{audience_html}</b>.",
                     reply_markup=None,
                 )
         await callback.answer("No recipients")
@@ -639,12 +668,12 @@ async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) 
         status_msg = callback.message
         with suppress(TelegramAPIError):
             await status_msg.edit_text(
-                f"⏳ <b>Broadcasting to {len(targets)} {audience_label}...</b>",
+                f"⏳ <b>Broadcasting to {len(targets)} {audience_html}...</b>",
                 reply_markup=None,
             )
     else:
         status_msg = await callback.bot.send_message(
-            owner_id, f"⏳ <b>Broadcasting to {len(targets)} {audience_label}...</b>"
+            owner_id, f"⏳ <b>Broadcasting to {len(targets)} {audience_html}...</b>"
         )
 
     await callback.answer("Sending broadcast...")
