@@ -232,6 +232,16 @@ def _format_time_remaining(ends_at: datetime | None, now: datetime | None = None
     return _format_duration_label(rem)
 
 
+def _format_tg_time_relative(ends_at: datetime | None, fallback: str | None = None) -> str:
+    """Renders Telegram's native live clickable relative timestamp (<tg-time format='r'>)."""
+    target = _normalize_utc(ends_at)
+    if target is None:
+        return html.escape(fallback or "—")
+    unix_ts = int(target.timestamp())
+    fb_text = fallback if fallback is not None else _format_time_remaining(target)
+    return f'<tg-time unix="{unix_ts}" format="r">{html.escape(fb_text)}</tg-time>'
+
+
 def _get_airdrop_send_sem() -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
     key = id(loop)
@@ -1389,6 +1399,20 @@ async def handle_star_pre_checkout(query: PreCheckoutQuery) -> None:
         if isinstance(expected_total, int) and query.total_amount != expected_total:
             await query.answer(ok=False, error_message="Invoice amount mismatch. Run /airdrop again.")
             return
+        raw_req_id = order.get("required_chat_id")
+        if raw_req_id is None:
+            await query.answer(
+                ok=False,
+                error_message="Choose a channel or group where you're an admin and I'm added.",
+            )
+            return
+        req_id, _, _, err_html = await _resolve_required_chat(
+            query.bot, int(raw_req_id), host_user_id=query.from_user.id
+        )
+        if err_html or req_id is None:
+            plain_err = re.sub(r"<[^>]+>", "", err_html or "You must be an admin in the target chat.")
+            await query.answer(ok=False, error_message=plain_err[:190])
+            return
         await query.answer(ok=True)
         return
 
@@ -1539,16 +1563,8 @@ async def handle_star_payment(message: Message, session: AsyncSession) -> None:
         post_rows.append(
             [
                 InlineKeyboardButton(
-                    text="📢 Post to Channel",
+                    text="📢 Post to Channel / Group",
                     callback_data=f"adchan:{code}",
-                )
-            ]
-        )
-        post_rows.append(
-            [
-                InlineKeyboardButton(
-                    text="📢 Post Anywhere (Inline)",
-                    switch_inline_query=f"drop_{code}",
                 )
             ]
         )
@@ -2931,6 +2947,8 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         origin = getattr(message, "forward_origin", None)
         if isinstance(origin, MessageOriginChannel) and origin.chat:
             target_ref = origin.chat.id
+        elif isinstance(origin, MessageOriginChat) and origin.sender_chat:
+            target_ref = origin.sender_chat.id
         elif message.text:
             cand = message.text.strip()
             if cand.startswith("https://t.me/") or cand.startswith("http://t.me/") or cand.startswith("t.me/"):
@@ -2961,31 +2979,16 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             await message.reply("🏁 That airdrop has already ended and can no longer be posted.")
             return
 
-        try:
-            chat = await message.bot.get_chat(target_ref)
-        except TelegramAPIError as exc:
+        chat_id_ok, _, _, err_html = await _resolve_required_chat(
+            message.bot, target_ref, host_user_id=user_id
+        )
+        if err_html or chat_id_ok is None:
             await _reply_tracked(
                 message,
-                f"⚠️ Could not find that channel ({html.escape(str(exc)[:100])}). "
-                "Make sure I'm added as an admin in the channel first!",
+                err_html or "⚠️ You must be an admin/owner in that channel or group and I must be added there.",
             )
             return
-
-        try:
-            member = await message.bot.get_chat_member(chat.id, user_id)
-            if member.status not in {"creator", "administrator"}:
-                await _reply_tracked(
-                    message,
-                    "⚠️ You must be an admin or owner of that channel to post there.",
-                )
-                return
-        except TelegramAPIError as exc:
-            await _reply_tracked(
-                message,
-                f"⚠️ Could not verify your admin status ({html.escape(str(exc)[:100])}). "
-                "Add me as an admin in that channel first.",
-            )
-            return
+        chat = await message.bot.get_chat(chat_id_ok)
 
         claims = await repo.list_airdrop_claims(drop.id)
         bot_username = await _get_bot_username(message.bot)
@@ -3053,12 +3056,11 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         elif message.text:
             cand = message.text.strip()
             if cand.lower() in {"skip", "none", "no"}:
-                wiz_ad_pre["required_chat_id"] = None
-                wiz_ad_pre["required_chat_title"] = None
-                wiz_ad_pre["required_chat_url"] = None
-                wiz_ad_pre["step"] = "ready"
-                text, markup = _airdrop_payment_prompt(wiz_ad_pre, user_id=user_id)
-                await _reply_tracked(message, text, reply_markup=markup)
+                await _reply_tracked(
+                    message,
+                    "⚠️ A target channel or group is required. Send a chat where <b>you are an admin/owner</b> "
+                    "and <b>I am added</b> (<code>@username</code>, <code>t.me/</code> link, ID, or forwarded post).",
+                )
                 return
             if cand.startswith("https://t.me/") or cand.startswith("http://t.me/") or cand.startswith("t.me/"):
                 slug = cand.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
@@ -3073,12 +3075,14 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             await _reply_tracked(
                 message,
                 "Please send a channel/group <code>@username</code>, public <code>t.me/</code> link, "
-                "chat ID (like <code>-100...</code>), or <b>forward</b> a message from that channel/group — "
-                "or tap <b>Skip (Open to Everyone)</b>.",
+                "chat ID (like <code>-100...</code>), or <b>forward</b> a message from that channel/group.\n"
+                "<i>You must be an admin/owner there and I must be added!</i>",
             )
             return
 
-        req_id, req_title, req_url, err_html = await _resolve_required_chat(message.bot, req_ref)
+        req_id, req_title, req_url, err_html = await _resolve_required_chat(
+            message.bot, req_ref, host_user_id=user_id
+        )
         if err_html or req_id is None:
             await _reply_tracked(message, err_html or "⚠️ Could not access that channel/group.")
             return
@@ -3519,19 +3523,16 @@ def _airdrop_required_chat_prompt(wiz: dict[str, object]) -> tuple[str, InlineKe
     gift_label = html.escape(str(wiz.get("gift_label", "🧸 Teddy (15⭐)")))
     host_name = html.escape(str(wiz.get("host_name") or "Community Host"))
     text = (
-        f"📢 <b>Raffle Airdrop — Step 6/6: Required Channel / Group</b>\n"
+        f"📢 <b>Raffle Airdrop — Step 6/6: Hosting Channel / Group</b>\n"
         f"• <b>Winners:</b> {slots} random · <b>Duration:</b> {dur_label} · <b>Gift:</b> {gift_label}\n"
         f"• <b>Host:</b> {host_name}\n\n"
-        f"Want users to join your channel or group to enter (and automatically broadcast this raffle in the bot for traffic)?\n\n"
+        f"Choose the channel or group where you're hosting this airdrop (users must join it to enter):\n\n"
         f"Send the chat's <code>@username</code>, public <code>t.me/</code> link, chat ID (<code>-100...</code>), "
         f"or <b>forward</b> any message from that channel/group.\n"
-        f"<i>Make sure I'm added as an admin in that chat so I can verify membership!</i>"
+        f"<i>Required: <b>you must be an admin/owner</b> in that chat, and <b>I must be added</b> there as an admin.</i>"
     )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text="⏭ Skip (Open to Everyone)", callback_data="ad:req:skip"),
-            ],
             [
                 InlineKeyboardButton(text="« Back", callback_data="ad:step_cmt"),
                 InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
@@ -3558,7 +3559,7 @@ def _airdrop_payment_prompt(
     if wiz.get("required_chat_id"):
         req_line = f"🔒 <b>{html.escape(req_title or str(wiz['required_chat_id']))}</b> <i>(+ auto-broadcast)</i>"
     else:
-        req_line = "<i>None (locks automatically if posted to a channel/group)</i>"
+        req_line = "<i>⚠️ Required — tap Edit Gate to select your channel/group</i>"
     if fee > 0:
         fee_line = f"• <b>Service Fee ({SENDGIFT_FEE_PERCENT}%):</b> <b>{fee}⭐</b>\n"
     elif _is_bot_owner(user_id):
@@ -3616,7 +3617,10 @@ async def _chat_info_to_required_meta(bot: Bot, chat) -> tuple[int, str, str | N
 
 
 async def _resolve_required_chat(
-    bot: Bot, ref: int | str
+    bot: Bot,
+    ref: int | str,
+    *,
+    host_user_id: int | None = None,
 ) -> tuple[int | None, str | None, str | None, str | None]:
     try:
         chat = await bot.get_chat(ref)
@@ -3628,31 +3632,60 @@ async def _resolve_required_chat(
             f"⚠️ Could not find that channel or group ({html.escape(str(exc)[:100])}). "
             "Make sure I'm added there first!",
         )
-    if getattr(chat, "type", None) not in {"channel", "supergroup", "group"}:
+    chat_type = getattr(chat, "type", None)
+    if chat_type not in {"channel", "supergroup", "group"}:
         return (
             None,
             None,
             None,
             "⚠️ Please pick a Telegram <b>channel</b> or <b>group</b> (not a private user chat).",
         )
+    chat_label = html.escape(getattr(chat, "title", None) or str(ref))
     try:
         me = await bot.get_me()
         bot_member = await bot.get_chat_member(chat.id, me.id)
-        if getattr(bot_member, "status", None) in {"left", "kicked"}:
+        bot_status = getattr(bot_member, "status", None)
+        if bot_status in {"left", "kicked"}:
             return (
                 None,
                 None,
                 None,
-                "⚠️ I need to be added as an admin in that channel/group so I can verify members!",
+                f"⚠️ I need to be added in <b>{chat_label}</b> before you can host an airdrop there!",
+            )
+        if chat_type == "channel" and bot_status not in {"creator", "administrator"}:
+            return (
+                None,
+                None,
+                None,
+                f"⚠️ Please make me an <b>admin</b> in <b>{chat_label}</b> so I can post and verify members!",
             )
     except TelegramAPIError as exc:
         return (
             None,
             None,
             None,
-            f"⚠️ Please add me as an admin in <b>{html.escape(getattr(chat, 'title', None) or str(ref))}</b> "
+            f"⚠️ Please add me as an admin in <b>{chat_label}</b> "
             f"first so I can check membership ({html.escape(str(exc)[:90])}).",
         )
+    if host_user_id is not None:
+        try:
+            host_member = await bot.get_chat_member(chat.id, host_user_id)
+            if getattr(host_member, "status", None) not in {"creator", "administrator"}:
+                return (
+                    None,
+                    None,
+                    None,
+                    f"⛔ You can only host an airdrop in <b>{chat_label}</b> if "
+                    "<b>you are an admin or owner</b> there.",
+                )
+        except TelegramAPIError as exc:
+            return (
+                None,
+                None,
+                None,
+                f"⚠️ Could not verify that you're an admin in <b>{chat_label}</b> "
+                f"({html.escape(str(exc)[:90])}). Make sure I'm an admin there first!",
+            )
     chat_id, title, url = await _chat_info_to_required_meta(bot, chat)
     return chat_id, title, url, None
 
@@ -4247,16 +4280,39 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         return
 
     if action == "req" and arg == "skip":
-        wiz["required_chat_id"] = None
-        wiz["required_chat_title"] = None
-        wiz["required_chat_url"] = None
-        wiz["step"] = "ready"
-        text, markup = _airdrop_payment_prompt(wiz, user_id=user_id)
-        await callback.message.edit_text(text, reply_markup=markup)
-        await callback.answer()
+        await callback.answer(
+            "You must pick a channel/group where you're an admin and I'm added.",
+            show_alert=True,
+        )
         return
 
     if action == "dispatch":
+        raw_req_id = wiz.get("required_chat_id")
+        if raw_req_id is None:
+            wiz["step"] = "required_chat"
+            text, markup = _airdrop_required_chat_prompt(wiz)
+            await callback.message.edit_text(text, reply_markup=markup)
+            await callback.answer(
+                "Pick a channel or group where you're an admin and I'm added first.",
+                show_alert=True,
+            )
+            return
+        req_id, req_title, req_url, err_html = await _resolve_required_chat(
+            callback.bot, int(raw_req_id), host_user_id=user_id
+        )
+        if err_html or req_id is None:
+            wiz["required_chat_id"] = None
+            wiz["required_chat_title"] = None
+            wiz["required_chat_url"] = None
+            wiz["step"] = "required_chat"
+            text, markup = _airdrop_required_chat_prompt(wiz)
+            await callback.message.edit_text(f"{err_html or ''}\n\n{text}".strip(), reply_markup=markup)
+            await callback.answer("Admin check failed for that channel/group.", show_alert=True)
+            return
+        wiz["required_chat_id"] = req_id
+        wiz["required_chat_title"] = req_title
+        wiz["required_chat_url"] = req_url
+
         slots = max(1, min(MAX_SENDGIFT_RECIPIENTS, int(wiz.get("total_slots", 10))))
         duration_sec = max(
             MIN_AIRDROP_DURATION_SEC,
@@ -4448,9 +4504,9 @@ def _build_airdrop_card(
     cond_html = _format_airdrop_condition(drop)
     entries_count = max(int(drop.claimed_slots), len(claims))
     time_left = (
-        _format_time_remaining(drop.ends_at)
+        _format_tg_time_relative(drop.ends_at)
         if drop.ends_at
-        else _format_duration_label(drop.duration_sec)
+        else html.escape(_format_duration_label(drop.duration_sec))
     )
 
     rows: list[list[InlineKeyboardButton]] = []
@@ -4721,7 +4777,7 @@ async def _process_airdrop_entry(
             None,
         )
 
-    time_left = _format_time_remaining(drop.ends_at)
+    time_left = _format_tg_time_relative(drop.ends_at)
     if existing is not None:
         return (
             "already_entered",
@@ -4976,10 +5032,10 @@ async def _edit_airdrop_card_target(
 
 
 async def refresh_active_airdrop_cards(bot: Bot) -> None:
-    """Refreshes active airdrop participant counts and remaining time every 30 seconds."""
+    """Refreshes active airdrop participant counts and countdown (30s normally, 10s <5m, 5s <1m)."""
     global _AIRDROP_REFRESH_SWEEP_AT
     now_mono = time.monotonic()
-    if now_mono - _AIRDROP_REFRESH_SWEEP_AT < 5.0:
+    if now_mono - _AIRDROP_REFRESH_SWEEP_AT < 2.0:
         return
     _AIRDROP_REFRESH_SWEEP_AT = now_mono
 
@@ -4996,16 +5052,25 @@ async def refresh_active_airdrop_cards(bot: Bot) -> None:
     bot_username = await _get_bot_username(bot)
     for drop in active_drops:
         ends_utc = _normalize_utc(drop.ends_at)
-        if ends_utc and ends_utc <= now_utc:
-            continue
+        remaining_sec: float | None = None
+        if ends_utc:
+            remaining_sec = (ends_utc - now_utc).total_seconds()
+            if remaining_sec <= 0:
+                continue
         has_target = bool(
             (drop.card_chat_id is not None and drop.card_message_id is not None)
             or drop.inline_message_id
         )
         if not has_target:
             continue
+        if remaining_sec is not None and remaining_sec <= 60.0:
+            interval = 5.0
+        elif remaining_sec is not None and remaining_sec <= 300.0:
+            interval = 10.0
+        else:
+            interval = _AIRDROP_CARD_REFRESH_INTERVAL_SEC
         last_ts = _AIRDROP_LAST_CARD_REFRESH.get(drop.code, 0.0)
-        if now_mono - last_ts < _AIRDROP_CARD_REFRESH_INTERVAL_SEC:
+        if now_mono - last_ts < interval:
             continue
         _AIRDROP_LAST_CARD_REFRESH[drop.code] = now_mono
         await _edit_airdrop_card_target(bot, drop, bot_username)
@@ -5124,6 +5189,14 @@ async def cb_airdrop_post_to_group(callback: CallbackQuery, session: AsyncSessio
         await callback.answer("Only the creator can post this airdrop.", show_alert=True)
         return
 
+    ok_chat_id, _, _, err_html = await _resolve_required_chat(
+        callback.bot, group_id, host_user_id=callback.from_user.id
+    )
+    if err_html or ok_chat_id is None:
+        plain_err = re.sub(r"<[^>]+>", "", err_html or "You must be an admin in that group and I must be added there.")
+        await callback.answer(plain_err[:190], show_alert=True)
+        return
+
     claims = await repo.list_airdrop_claims(drop.id)
     bot_username = await _get_bot_username(callback.bot)
     text, markup = _build_airdrop_card(drop, claims, bot_username=bot_username)
@@ -5198,10 +5271,10 @@ async def cb_airdrop_post_to_channel(callback: CallbackQuery, session: AsyncSess
     _clear_other_wizards(callback.from_user.id, keep="airdrop_post")
     AIRDROP_POST_WIZARD[callback.from_user.id] = code
     sent = await callback.message.answer(
-        f"📢 <b>Post Raffle Airdrop to Channel</b>\n\n"
-        f"Send your channel's <code>@username</code> (or ID like <code>-100...</code>), "
-        f"or <b>forward</b> any post from your channel here.\n\n"
-        f"<i>Make sure I'm added as an admin in the channel with Post Messages permission.</i>\n"
+        f"📢 <b>Post Raffle Airdrop to Channel / Group</b>\n\n"
+        f"Send your channel or group's <code>@username</code> (or ID like <code>-100...</code>), "
+        f"or <b>forward</b> any post from it here.\n\n"
+        f"<i>Required: <b>you must be an admin/owner</b> there, and <b>I must be added</b> (as admin with Post Messages permission in channels).</i>\n"
         f"<i>Type /cancel to stop.</i>"
     )
     _track_msg(callback.from_user.id, sent.message_id)
@@ -5213,7 +5286,14 @@ async def inline_airdrop_query(inline_query: InlineQuery, session: AsyncSession)
     code = (inline_query.query or "")[5:].strip()
     repo = GuardianRepository(session)
     drop = await repo.get_gift_airdrop_by_code(code)
-    if drop is None or drop.creator_id != inline_query.from_user.id:
+    # Telegram inline mode doesn't expose the target chat ID, so restrict inline cards
+    # to the bot owner on airdrops whose hosting chat was already admin-verified.
+    if (
+        drop is None
+        or drop.creator_id != inline_query.from_user.id
+        or drop.required_chat_id is None
+        or not _is_bot_owner(inline_query.from_user.id)
+    ):
         await inline_query.answer([], cache_time=1, is_personal=True)
         return
     claims = await repo.list_airdrop_claims(drop.id)
