@@ -36,7 +36,10 @@ export async function downloadGuardianZip(groups: GroupSettings[]): Promise<void
   }
   zip.file('database/seed_groups.sql', buildGroupSeedSql(groups));
   try {
-    const res = await fetch('/assets/aistudio/giftbot_opening_f66f0a52.mp4');
+    let res = await fetch('/assets/aistudio/giftbot_opening_f66f0a52.mp4');
+    if (!res.ok) {
+      res = await fetch('/assets/start_banner.mp4');
+    }
     if (res.ok) {
       zip.file('assets/start_banner.mp4', await res.arrayBuffer());
     }
