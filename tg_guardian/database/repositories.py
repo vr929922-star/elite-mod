@@ -13,6 +13,7 @@ from database.models import (
     GiftAirdrop,
     GiftAirdropBroadcast,
     GiftAirdropClaim,
+    GiftAirdropPost,
     Group,
     GroupSettings,
     PendingAutoDelete,
@@ -938,6 +939,65 @@ class GuardianRepository:
         if inline_message_id is not None:
             drop.inline_message_id = inline_message_id[:128]
         await self.session.flush()
+
+    async def upsert_airdrop_post_target(
+        self,
+        airdrop_id: int,
+        chat_id: int,
+        message_id: int,
+        title: str | None = None,
+    ) -> None:
+        clean_title = title.strip()[:255] if title and title.strip() else None
+        stmt = self._upsert_stmt(GiftAirdropPost).values(
+            airdrop_id=int(airdrop_id),
+            chat_id=int(chat_id),
+            message_id=int(message_id),
+            title=clean_title,
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[GiftAirdropPost.airdrop_id, GiftAirdropPost.chat_id],
+            set_={
+                "message_id": int(message_id),
+                "title": clean_title,
+            },
+        )
+        await self.session.execute(stmt)
+        await self.session.flush()
+
+    async def list_airdrop_post_targets(
+        self, airdrop_id: int
+    ) -> list[tuple[int, int, str | None]]:
+        stmt = (
+            select(
+                GiftAirdropPost.chat_id,
+                GiftAirdropPost.message_id,
+                GiftAirdropPost.title,
+            )
+            .where(GiftAirdropPost.airdrop_id == int(airdrop_id))
+            .order_by(GiftAirdropPost.id.asc())
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [(int(cid), int(mid), (str(t) if t else None)) for cid, mid, t in rows]
+
+    async def list_airdrop_post_targets_map(
+        self, airdrop_ids: list[int]
+    ) -> dict[int, list[tuple[int, int]]]:
+        clean_ids = [int(aid) for aid in airdrop_ids if aid]
+        if not clean_ids:
+            return {}
+        stmt = (
+            select(
+                GiftAirdropPost.airdrop_id,
+                GiftAirdropPost.chat_id,
+                GiftAirdropPost.message_id,
+            )
+            .where(GiftAirdropPost.airdrop_id.in_(clean_ids))
+            .order_by(GiftAirdropPost.id.asc())
+        )
+        grouped: dict[int, list[tuple[int, int]]] = {}
+        for aid, cid, mid in (await self.session.execute(stmt)).all():
+            grouped.setdefault(int(aid), []).append((int(cid), int(mid)))
+        return grouped
 
     async def list_airdrop_claims(self, airdrop_id: int) -> list[GiftAirdropClaim]:
         stmt = (

@@ -97,7 +97,7 @@ export const schemaTables: SchemaTable[] = [
   },
   {
     name: 'gift_airdrops',
-    description: 'Free timed luck-based raffle giveaways (30s–7d) with optional Must-Join chat verification.',
+    description: 'Free timed luck-based raffle giveaways (30s–7d) with up to 5 Must-Join channel/group verifications.',
     modelFile: 'tg_guardian/database/models.py',
     indexes: ['PRIMARY KEY (id)', 'UNIQUE (code)', 'ix_gift_airdrops_creator (creator_id)'],
     columns: [
@@ -109,7 +109,8 @@ export const schemaTables: SchemaTable[] = [
       { name: 'gift_cost', type: 'INTEGER', nullable: false, note: '0 for free giveaways' },
       { name: 'total_gifts', type: 'INTEGER', nullable: false, note: 'Total winners' },
       { name: 'duration_seconds', type: 'INTEGER', nullable: false, note: 'Custom duration (30s–7d)' },
-      { name: 'must_join_chat', type: 'VARCHAR(128)', nullable: true, note: 'Optional required channel/group' },
+      { name: 'must_join_chat', type: 'VARCHAR(128)', nullable: true, note: 'Primary required channel/group' },
+      { name: 'extra_required_chats', type: 'TEXT', nullable: true, note: 'JSON list of up to 4 additional required chats (5 total)' },
       { name: 'broadcast_enabled', type: 'BOOLEAN', nullable: false, defaultValue: 'true', note: 'Auto-broadcast in bot' },
       { name: 'ends_at', type: 'TIMESTAMPTZ', nullable: true, note: 'Scheduled raffle draw UTC timestamp' },
       { name: 'status', type: 'VARCHAR(16)', nullable: false, defaultValue: "'active'", note: 'active | closed | finalized' },
@@ -126,6 +127,20 @@ export const schemaTables: SchemaTable[] = [
       { name: 'user_id', type: 'BIGINT', nullable: false, note: 'Participant user ID' },
       { name: 'delivery_status', type: 'VARCHAR(16)', nullable: false, defaultValue: "'entered'", note: 'entered | sent | lost | failed' },
       { name: 'claimed_at', type: 'TIMESTAMPTZ', nullable: false, defaultValue: 'now()', note: 'Entry timestamp' },
+    ],
+  },
+  {
+    name: 'gift_airdrop_posts',
+    description: 'Tracks up to 5 permanent channel/group giveaway cards per raffle for live countdown sync, winner finalization, and reroll updates.',
+    modelFile: 'tg_guardian/database/models.py',
+    indexes: ['PRIMARY KEY (id)', 'UNIQUE (airdrop_id, chat_id)', 'ix_gift_airdrop_posts_airdrop (airdrop_id)'],
+    columns: [
+      { name: 'id', type: 'BIGINT', nullable: false, pk: true, note: 'Auto-increment post target ID' },
+      { name: 'airdrop_id', type: 'BIGINT', nullable: false, fk: 'gift_airdrops.id', note: 'Parent giveaway ID (CASCADE delete)' },
+      { name: 'chat_id', type: 'BIGINT', nullable: false, note: 'Target channel or group chat ID' },
+      { name: 'message_id', type: 'BIGINT', nullable: false, note: 'Posted giveaway card message ID' },
+      { name: 'title', type: 'VARCHAR(255)', nullable: true, note: 'Channel or group title' },
+      { name: 'created_at', type: 'TIMESTAMPTZ', nullable: false, defaultValue: 'now()', note: 'Post timestamp' },
     ],
   },
   {

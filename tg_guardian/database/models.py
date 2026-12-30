@@ -209,6 +209,25 @@ class GiftAirdropBroadcast(Base):
     )
 
 
+class GiftAirdropPost(Base):
+    __tablename__ = "gift_airdrop_posts"
+    __table_args__ = (
+        UniqueConstraint("airdrop_id", "chat_id", name="uq_airdrop_post_chat"),
+        Index("ix_airdrop_posts_airdrop", "airdrop_id"),
+    )
+
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
+    airdrop_id: Mapped[int] = mapped_column(
+        PKInt, ForeignKey("gift_airdrops.id", ondelete="CASCADE"), nullable=False
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class PendingAutoDelete(Base):
     __tablename__ = "pending_auto_deletes"
     __table_args__ = (

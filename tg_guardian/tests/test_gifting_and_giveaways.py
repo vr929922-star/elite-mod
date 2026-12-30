@@ -73,6 +73,65 @@ def test_hold_still_lead_swap_and_winner() -> None:
     asyncio.run(_run())
 
 
+def test_giveaway_bonus_channels_and_weighting():
+    from tg_guardian.handlers.giveaway import (
+        MAX_BONUS_CHANNELS,
+        _parse_bonus_channels,
+        _weighted_shuffle_entrants,
+        _build_airdrop_card,
+    )
+    from tg_guardian.database.models import GiftAirdropClaim
+    from types import SimpleNamespace
+    import json
+
+    assert MAX_BONUS_CHANNELS == 2
+
+    # Verify capping at 2
+    raw = [
+        {"id": -100111, "title": "Bonus1", "url": "https://t.me/Bonus1"},
+        {"id": -100222, "title": "Bonus2", "url": "https://t.me/Bonus2"},
+        {"id": -100333, "title": "Bonus3", "url": "https://t.me/Bonus3"},
+    ]
+    parsed = _parse_bonus_channels(json.dumps(raw))
+    assert len(parsed) == 2
+    assert parsed[0]["id"] == -100111
+    assert parsed[1]["id"] == -100222
+
+    # Verify weighted shuffle accounts for channel_bonus even when ref_bonus_max == 0
+    e1 = SimpleNamespace(user_id=1, bonus_entries=0, channel_bonus=0)
+    e2 = SimpleNamespace(user_id=2, bonus_entries=0, channel_bonus=2)
+    pool = _weighted_shuffle_entrants([e1, e2], ref_bonus_max=0, bonus_channel_count=2)
+    assert len(pool) == 2
+    assert {e.user_id for e in pool} == {1, 2}
+
+    # Verify card formatting under Bonus Entries
+    drop = SimpleNamespace(
+        code="TEST",
+        total_slots=1,
+        is_active=True,
+        gift_label="NFT",
+        host_name="winolol",
+        claimed_slots=5,
+        ends_at=None,
+        duration_sec=300,
+        required_chat_id=-100999,
+        required_chat_title="MainGroup",
+        required_chat_url="https://t.me/MainGroup",
+        extra_required_chats=None,
+        bonus_channels=json.dumps([
+            {"id": -100111, "title": "Bonus1", "url": "https://t.me/Bonus1"},
+            {"id": -100222, "title": "Bonus2", "url": "https://t.me/Bonus2"},
+        ]),
+        ref_bonus_max=3,
+        banner_file_id=None,
+    )
+    text, markup = _build_airdrop_card(drop, [])
+    assert "<b>Bonus Entries:</b>" in text
+    assert "• +1 entry: Join @Bonus1" in text
+    assert "• +1 entry: Join @Bonus2" in text
+    assert "• +1 per friend invited (max 3)" in text
+
+
 def test_chat_race_counts_and_winner() -> None:
     async def _run() -> None:
         svc = GiveawayService()
@@ -288,8 +347,11 @@ def test_owner_broadcast_permissions_and_delivery(monkeypatch) -> None:
 
 
 def test_airdrop_custom_time_card_ui_and_30s_refresh(monkeypatch) -> None:
+    import json
     from handlers import giveaway as gw_mod
 
+    assert gw_mod.MAX_EXTRA_JOIN_CHATS == 4
+    assert gw_mod.MAX_AIRDROP_POST_TARGETS == 5
     assert gw_mod._parse_airdrop_duration("45s") == 45
     assert gw_mod._parse_airdrop_duration("2h") == 7200
     assert gw_mod._parse_airdrop_duration("25") == 1500
@@ -309,17 +371,30 @@ def test_airdrop_custom_time_card_ui_and_30s_refresh(monkeypatch) -> None:
         required_chat_id=-100777,
         required_chat_title="Com Worldwide",
         required_chat_url="https://t.me/comworldwide",
+        extra_required_chats=json.dumps(
+            [
+                {"id": -100778, "title": "Cwwotc", "url": "https://t.me/Cwwotc"},
+                {"id": -100779, "title": "comspirit", "url": "https://t.me/comspirit"},
+                {"id": -100780, "title": "channel4", "url": "https://t.me/channel4"},
+                {"id": -100781, "title": "channel5", "url": "https://t.me/channel5"},
+            ]
+        ),
         card_chat_id=-100777,
         card_message_id=55,
         inline_message_id=None,
         is_active=True,
     )
     text, markup = gw_mod._build_airdrop_card(drop, [], bot_username="elitemoderationbot")
-    assert "<b>🎉(     15× 🧸     )🎉</b>" in text
-    assert "Host - Com Worldwide" in text
-    assert "Condition : Join @comworldwide" in text
-    assert "Entries - 7" in text
-    assert "Giveaway ends in -" in text
+    assert "<b>🎉 15× 🧸 Teddy (15⭐) 🎉</b>" in text
+    assert "<b>Hosted By:</b> Com Worldwide" in text
+    assert "<b>Giveaway Conditions:</b>" in text
+    assert "• Must be a member of @comworldwide" in text
+    assert "• Must be a member of @Cwwotc" in text
+    assert "• Must be a member of @comspirit" in text
+    assert "• Must be a member of @channel4" in text
+    assert "• Must be a member of @channel5" in text
+    assert "<b>Entries:</b> 7" in text
+    assert "<b>Giveaway ends in:</b>" in text
     assert "Click the button below to enter the giveaway 👇" in text
     assert markup is not None
     flat_btns = [btn for row in markup.inline_keyboard for btn in row]
@@ -334,6 +409,9 @@ def test_airdrop_custom_time_card_ui_and_30s_refresh(monkeypatch) -> None:
 
             async def list_active_airdrops(self):
                 return [drop]
+
+            async def list_airdrop_post_targets_map(self, _ids):
+                return {1: [(-100777, 55), (-100778, 88), (-100779, 99)]}
 
         class _FakeSessionCtx:
             async def __aenter__(self):
@@ -355,21 +433,21 @@ def test_airdrop_custom_time_card_ui_and_30s_refresh(monkeypatch) -> None:
         bot.edit_message_text = AsyncMock()
 
         await gw_mod.refresh_active_airdrop_cards(bot)
-        assert bot.edit_message_text.await_count == 1
-        assert "Entries - 7" in bot.edit_message_text.call_args.kwargs["text"]
+        assert bot.edit_message_text.await_count == 3
+        assert "<b>Entries:</b> 7" in bot.edit_message_text.call_args.kwargs["text"]
 
         # Calling again within 30s does not spam edits
         gw_mod._AIRDROP_REFRESH_SWEEP_AT = 0.0
         drop.claimed_slots = 8
         await gw_mod.refresh_active_airdrop_cards(bot)
-        assert bot.edit_message_text.await_count == 1
+        assert bot.edit_message_text.await_count == 3
 
-        # After 30s elapses, participant count updates cleanly
+        # After 30s elapses, participant count updates cleanly across all 3 posted targets
         gw_mod._AIRDROP_REFRESH_SWEEP_AT = 0.0
         gw_mod._AIRDROP_LAST_CARD_REFRESH[drop.code] = time.monotonic() - 31.0
         await gw_mod.refresh_active_airdrop_cards(bot)
-        assert bot.edit_message_text.await_count == 2
-        assert "Entries - 8" in bot.edit_message_text.call_args.kwargs["text"]
+        assert bot.edit_message_text.await_count == 6
+        assert "<b>Entries:</b> 8" in bot.edit_message_text.call_args.kwargs["text"]
 
     asyncio.run(_run())
 
@@ -408,13 +486,21 @@ def test_airdrop_ended_message_edit_and_group_png_commands(monkeypatch) -> None:
         bot = MagicMock()
         bot.edit_message_text = AsyncMock()
         bot.send_message = AsyncMock()
-        await gw_mod._finalize_airdrop_post(bot, ended_drop, winners, total_entries=139)
-        assert bot.edit_message_text.await_count == 1
-        edit_kw = bot.edit_message_text.call_args.kwargs
+        await gw_mod._finalize_airdrop_post(
+            bot,
+            ended_drop,
+            winners,
+            total_entries=139,
+            extra_targets=[(-100888, 91), (-100889, 102)],
+        )
+        assert bot.edit_message_text.await_count == 2
+        edit_kw = bot.edit_message_text.call_args_list[0].kwargs
         assert edit_kw["chat_id"] == -100888
         assert edit_kw["message_id"] == 91
         assert edit_kw["reply_markup"] is None
         assert "Giveaway for <b>10 TEDDY'S</b> Ended!" in edit_kw["text"]
+        assert bot.edit_message_text.call_args_list[1].kwargs["chat_id"] == -100889
+        assert bot.edit_message_text.call_args_list[1].kwargs["message_id"] == 102
 
         # Test /dailyrace (inactive), /leaderboard, and /rank (replied user)
         captured: list[tuple[str, dict]] = []

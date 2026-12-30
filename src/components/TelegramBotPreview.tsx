@@ -240,20 +240,34 @@ interface AirdropDraft {
   totalGifts: number;
   giftLabel: string;
   mustJoinChat: string | null;
+  extraMustJoinChats?: string[];
+  bonusChannels?: string[];
   broadcastEnabled: boolean;
   cardMsgId?: number;
+  cardMsgIds?: Record<number, number>;
   lastCardUpdateAt: number;
   entrants: { id: number; username: string; firstName: string }[];
   status: 'active' | 'finalized';
 }
 
 interface AirdropWizardState {
-  step: 'slots' | 'duration' | 'dur_custom' | 'gift' | 'host' | 'required_chat' | 'ready';
+  step:
+    | 'slots'
+    | 'duration'
+    | 'dur_custom'
+    | 'gift'
+    | 'host'
+    | 'required_chat'
+    | 'extra_required_chat'
+    | 'bonus_channel'
+    | 'ready';
   totalSlots: number;
   durationSec: number;
   giftLabel: string;
   hostName: string;
   mustJoinChat: string | null;
+  extraMustJoinChats: string[];
+  bonusChannels: string[];
 }
 
 interface BroadcastWizardState {
@@ -261,18 +275,65 @@ interface BroadcastWizardState {
   preview: string;
 }
 
+const MAX_JOIN_GATES = 5;
+const MAX_POST_TARGETS = 5;
+
+function extractChatHandles(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tok of raw.split(/[\s,;]+/)) {
+    const clean = tok.trim();
+    if (!clean) continue;
+    let handle: string | null = null;
+    if (/^(?:https?:\/\/)?t\.me\//i.test(clean)) {
+      const slug = clean.split(/t\.me\//i)[1]?.split('?')[0]?.replace(/^\/+|\/+$/g, '') || '';
+      if (slug && !slug.startsWith('+') && !slug.startsWith('joinchat') && !slug.includes('/')) {
+        handle = `@${slug}`;
+      }
+    } else if (clean.startsWith('@') && clean.length > 1) {
+      handle = clean;
+    } else if (/^-?\d+$/.test(clean)) {
+      handle = clean;
+    }
+    if (!handle) continue;
+    const key = handle.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(handle);
+  }
+  return out;
+}
+
 function buildAirdropCardText(drop: AirdropDraft, nowMs: number): string {
   const remSec = Math.max(0, Math.ceil((drop.endsAt - nowMs) / 1000));
   const timeLeft = remSec <= 0 ? 'Ending now' : formatAirdropDuration(remSec);
-  const condLine = drop.mustJoinChat ? `Join ${drop.mustJoinChat}` : 'Open to everyone';
+  const allChats = [
+    ...(drop.mustJoinChat ? [drop.mustJoinChat] : []),
+    ...(drop.extraMustJoinChats ?? []),
+  ].slice(0, MAX_JOIN_GATES);
+  const condBlock =
+    allChats.length > 0
+      ? allChats.map((ch) => `• Must be a member of ${ch}`).join('\n')
+      : '• Open to everyone';
   const prizeDisplay =
     drop.totalGifts > 1 ? `${drop.totalGifts}× ${drop.giftLabel}` : drop.giftLabel;
+
+  const bonusLines: string[] = [];
+  if (drop.bonusChannels && drop.bonusChannels.length > 0) {
+    for (const bCh of drop.bonusChannels.slice(0, 2)) {
+      bonusLines.push(`• +1 entry: Join ${bCh.startsWith('@') ? bCh : '@' + bCh}`);
+    }
+  }
+  const bonusBlock = bonusLines.length > 0 ? `\n\n**Bonus Entries:**\n${bonusLines.join('\n')}` : '';
+
   return (
-    `**🎉(     ${prizeDisplay}     )🎉**\n\n` +
-    `Host - ${drop.hostName}\n\n` +
-    `Condition : ${condLine}\n\n` +
-    `Entries - ${drop.entrants.length}\n\n` +
-    `Giveaway ends in - ${timeLeft}\n\n` +
+    `**🎉 ${prizeDisplay} 🎉**\n\n` +
+    `**Hosted By:** ${drop.hostName}\n\n` +
+    `**Giveaway Conditions:**\n` +
+    `${condBlock}` +
+    `${bonusBlock}\n\n` +
+    `**Entries:** ${drop.entrants.length}\n\n` +
+    `**Giveaway ends in:** ${timeLeft}\n\n` +
     `Click the button below to enter the giveaway 👇`
   );
 }
@@ -751,9 +812,11 @@ export default function TelegramBotPreview() {
       );
 
       if (refreshed.length > 0 || finished.length > 0) {
+        const hasCardId = (d: AirdropDraft, mid: number) =>
+          d.cardMsgId === mid || Object.values(d.cardMsgIds ?? {}).includes(mid);
         setMessages((prev) =>
           prev.map((m) => {
-            const doneDrop = finished.find((d) => d.cardMsgId === m.id);
+            const doneDrop = finished.find((d) => hasCardId(d, m.id));
             if (doneDrop) {
               return {
                 ...m,
@@ -761,7 +824,7 @@ export default function TelegramBotPreview() {
                 inlineButtons: undefined,
               };
             }
-            const updDrop = refreshed.find((d) => d.cardMsgId === m.id);
+            const updDrop = refreshed.find((d) => hasCardId(d, m.id));
             if (updDrop) {
               return {
                 ...m,
@@ -1194,6 +1257,82 @@ export default function TelegramBotPreview() {
         ? `@${activeSender.username}`
         : activeSender.firstName;
 
+      const buildAirdropReviewPayload = (wiz: AirdropWizardState) => {
+        const allChats = [
+          ...(wiz.mustJoinChat ? [wiz.mustJoinChat] : []),
+          ...wiz.extraMustJoinChats,
+        ].slice(0, MAX_JOIN_GATES);
+        const condLine =
+          allChats.length > 0
+            ? `${allChats.join(' · ')} (${allChats.length}/${MAX_JOIN_GATES})`
+            : 'Open to everyone';
+        const gateRow: InlineBtn[] = [];
+        if (wiz.mustJoinChat && allChats.length < MAX_JOIN_GATES) {
+          gateRow.push({
+            label: `✨ Add Join Gate (${allChats.length}/${MAX_JOIN_GATES})`,
+            callbackData: 'drop:add_gate',
+          });
+        }
+        if (wiz.extraMustJoinChats.length > 0) {
+          gateRow.push({
+            label: '🗑 Clear Extra Gates',
+            callbackData: 'drop:clr_gates',
+          });
+        }
+        const bChans = wiz.bonusChannels ?? [];
+        const bChanLine =
+          bChans.length > 0
+            ? bChans.map((b) => `+1 entry: ${b}`).join(' · ') + ` (${bChans.length}/2)`
+            : 'None (optional — join for +1 entry)';
+        const bChanRow: InlineBtn[] = [];
+        if (bChans.length < 2) {
+          bChanRow.push({
+            label: `✨ Add Bonus Channel (${bChans.length}/2)`,
+            callbackData: 'drop:add_bchan',
+          });
+        }
+        if (bChans.length > 0) {
+          bChanRow.push({
+            label: '🗑 Clear Bonus Channels',
+            callbackData: 'drop:clr_bchans',
+          });
+        }
+        const buttons: InlineBtn[][] = [
+          [{ label: '✨ Preview Giveaway', callbackData: 'drop:preview' }],
+          [{ label: '🚀 Launch Free Giveaway', callbackData: 'drop:launch' }],
+          ...(gateRow.length > 0 ? [gateRow] : []),
+          ...(bChanRow.length > 0 ? [bChanRow] : []),
+          [{ label: '« Edit Gate', callbackData: 'drop:step_req' }, { label: 'Cancel', callbackData: 'drop:cancel' }],
+        ];
+        return {
+          text:
+            `🎉 **Free Giveaway — Review & Launch**\n\n` +
+            `• **Host:** ${wiz.hostName}\n` +
+            `• **Prize:** ${wiz.totalSlots}× ${wiz.giftLabel}\n` +
+            `• **Duration:** ${formatAirdropDuration(wiz.durationSec)}\n` +
+            `• **Must Join:** ${condLine}\n` +
+            `• **Bonus Chans:** ${bChanLine}\n` +
+            `• **Cost:** **100% Free (Host delivers)**`,
+          buttons,
+        };
+      };
+
+      const buildPostTargetsMarkup = (code: string, cardMsgIds: Record<number, number>): InlineBtn[][] => {
+        const postedIds = new Set(Object.keys(cardMsgIds).map(Number));
+        return [
+          ...groups.slice(0, MAX_POST_TARGETS).map((g) => [
+            {
+              label: postedIds.has(g.groupId)
+                ? `✅ Posted to ${g.groupTitle} (Open)`
+                : `📢 Post to ${g.groupTitle}`,
+              callbackData: postedIds.has(g.groupId)
+                ? `nav:${g.groupId}`
+                : `drop:post:${code}:${g.groupId}`,
+            },
+          ]),
+        ];
+      };
+
       if (action === 'cancel') {
         setAirdropWizard(null);
         editAdMsg('✅ Airdrop setup cancelled.');
@@ -1208,6 +1347,8 @@ export default function TelegramBotPreview() {
           giftLabel: '🎁 Mystery Prize',
           hostName: defaultHost,
           mustJoinChat: null,
+          extraMustJoinChats: [],
+          bonusChannels: [],
         };
         setAirdropWizard({ ...cur, step: 'slots' });
         editAdMsg(
@@ -1234,6 +1375,8 @@ export default function TelegramBotPreview() {
           giftLabel: '🎁 Mystery Prize',
           hostName: defaultHost,
           mustJoinChat: null,
+          extraMustJoinChats: [],
+          bonusChannels: [],
         };
         setAirdropWizard({ ...cur, totalSlots: slots, step: 'duration' });
         editAdMsg(
@@ -1341,12 +1484,12 @@ export default function TelegramBotPreview() {
         return;
       }
 
-      if (action === 'host') {
+      if (action === 'host' || action === 'step_req') {
         const cur = airdropWizard;
         if (!cur) return;
         setAirdropWizard({ ...cur, step: 'required_chat' });
         editAdMsg(
-          `📢 **Free Giveaway — Step 5/6: Required Channel / Group**\n• **Host:** ${cur.hostName}\n\nSend a \`@channel\` handle (e.g. \`@comworldwide\`) or tap **Skip**:`,
+          `📢 **Free Giveaway — Step 5/6: Required Channel(s) / Group(s)**\n• **Host:** ${cur.hostName}\n\nSend **1 or up to ${MAX_JOIN_GATES}** \`@channel\` handles separated by space or new line (e.g. \`@Cwwotc @Comworldwide @comspirit\`), or tap **Skip**:`,
           [
             [{ label: '⏭ Skip (Open to Everyone)', callbackData: 'drop:req:skip' }],
             [{ label: 'Cancel', callbackData: 'drop:cancel' }],
@@ -1355,25 +1498,84 @@ export default function TelegramBotPreview() {
         return;
       }
 
+      if (action === 'add_gate') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        const count = (cur.mustJoinChat ? 1 : 0) + cur.extraMustJoinChats.length;
+        if (count >= MAX_JOIN_GATES) {
+          botReply(BOT_DM_ID, `⚠️ Maximum of **${MAX_JOIN_GATES}** join gates reached.`);
+          return;
+        }
+        setAirdropWizard({ ...cur, step: 'extra_required_chat' });
+        editAdMsg(
+          `✨ **Add Join Gate (${count + 1}/${MAX_JOIN_GATES})**\n\nSend 1 or more \`@channel\` handles (separated by space or new line) to add to the giveaway conditions:`,
+          [
+            [
+              { label: '« Back to Review', callbackData: 'drop:step_ready' },
+              { label: 'Cancel', callbackData: 'drop:cancel' },
+            ],
+          ]
+        );
+        return;
+      }
+
+      if (action === 'clr_gates') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        const next: AirdropWizardState = { ...cur, extraMustJoinChats: [], step: 'ready' };
+        setAirdropWizard(next);
+        const rev = buildAirdropReviewPayload(next);
+        editAdMsg(rev.text, rev.buttons);
+        return;
+      }
+
+      if (action === 'add_bchan') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        const bChans = cur.bonusChannels ?? [];
+        if (bChans.length >= 2) {
+          botReply(BOT_DM_ID, '⚠️ Maximum of **2** bonus channels reached.');
+          return;
+        }
+        setAirdropWizard({ ...cur, step: 'bonus_channel' });
+        editAdMsg(
+          `✨ **Add Bonus Channel (${bChans.length + 1}/2)**\n\nSend 1 or 2 \`@channel\` handles or \`t.me/\` links for channels that grant **+1 bonus entry** to entrants:`,
+          [
+            [
+              { label: '« Back to Review', callbackData: 'drop:step_ready' },
+              { label: 'Cancel', callbackData: 'drop:cancel' },
+            ],
+          ]
+        );
+        return;
+      }
+
+      if (action === 'clr_bchans') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        const next: AirdropWizardState = { ...cur, bonusChannels: [], step: 'ready' };
+        setAirdropWizard(next);
+        const rev = buildAirdropReviewPayload(next);
+        editAdMsg(rev.text, rev.buttons);
+        return;
+      }
+
       if (action === 'req' || action === 'step_ready') {
         const cur = airdropWizard;
         if (!cur) return;
         const mustJoin = action === 'req' && arg === 'skip' ? null : cur.mustJoinChat;
-        const next: AirdropWizardState = { ...cur, mustJoinChat: mustJoin, step: 'ready' };
+        const extras = action === 'req' && arg === 'skip' ? [] : cur.extraMustJoinChats;
+        const bChans = cur.bonusChannels ?? [];
+        const next: AirdropWizardState = {
+          ...cur,
+          mustJoinChat: mustJoin,
+          extraMustJoinChats: extras,
+          bonusChannels: bChans,
+          step: 'ready',
+        };
         setAirdropWizard(next);
-        editAdMsg(
-          `🎉 **Free Giveaway — Review & Launch**\n\n` +
-            `• **Host:** ${next.hostName}\n` +
-            `• **Prize:** ${next.totalSlots}× ${next.giftLabel}\n` +
-            `• **Duration:** ${formatAirdropDuration(next.durationSec)}\n` +
-            `• **Condition:** ${next.mustJoinChat ? `Join ${next.mustJoinChat}` : 'Open to everyone'}\n` +
-            `• **Cost:** **100% Free (Host delivers)**`,
-          [
-            [{ label: '✨ Preview Giveaway', callbackData: 'drop:preview' }],
-            [{ label: '🚀 Launch Free Giveaway', callbackData: 'drop:launch' }],
-            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
-          ]
-        );
+        const rev = buildAirdropReviewPayload(next);
+        editAdMsg(rev.text, rev.buttons);
         return;
       }
 
@@ -1390,6 +1592,8 @@ export default function TelegramBotPreview() {
           totalGifts: cur.totalSlots,
           giftLabel: cur.giftLabel,
           mustJoinChat: cur.mustJoinChat,
+          extraMustJoinChats: cur.extraMustJoinChats,
+          bonusChannels: cur.bonusChannels ?? [],
           broadcastEnabled: true,
           lastCardUpdateAt: now,
           entrants: [],
@@ -1419,6 +1623,7 @@ export default function TelegramBotPreview() {
         if (!cur) return;
         const now = Date.now();
         const code = Math.random().toString(36).slice(2, 8);
+        const targetGroupId = selectedGiveawayGroupId ?? groups[0].groupId;
         const draft: AirdropDraft = {
           code,
           creatorId: activeSender.id,
@@ -1428,12 +1633,13 @@ export default function TelegramBotPreview() {
           totalGifts: cur.totalSlots,
           giftLabel: cur.giftLabel,
           mustJoinChat: cur.mustJoinChat,
+          extraMustJoinChats: cur.extraMustJoinChats,
+          bonusChannels: cur.bonusChannels ?? [],
           broadcastEnabled: true,
           lastCardUpdateAt: now,
           entrants: [],
           status: 'active',
         };
-        const targetGroupId = selectedGiveawayGroupId ?? groups[0].groupId;
         const cardText = buildAirdropCardText(draft, now);
         const cardId = botReply(
           targetGroupId,
@@ -1444,15 +1650,55 @@ export default function TelegramBotPreview() {
             [{ label: '⚡ Draw Now', callbackData: `drop:draw:${code}` }],
           ]
         );
+        const cardMsgIds = { [targetGroupId]: cardId };
         draft.cardMsgId = cardId;
-        setAirdrops((prev) => [{ ...draft, cardMsgId: cardId }, ...prev]);
+        draft.cardMsgIds = cardMsgIds;
+        setAirdrops((prev) => [draft, ...prev]);
         setAirdropWizard(null);
         editAdMsg(
-          `✅ **Giveaway Live!** Posted in **${groups.find((g) => g.groupId === targetGroupId)?.groupTitle ?? 'Group'}**.\n` +
-            `Participants (` +
-            `Entries - 0` +
-            `) & remaining time update automatically every **30 seconds**.`,
-          [[{ label: 'Open Group Card', callbackData: `nav:${targetGroupId}` }]]
+          `✅ **Giveaway Live!** Posted to **1/${MAX_POST_TARGETS}** channel/group (**${groups.find((g) => g.groupId === targetGroupId)?.groupTitle ?? 'Group'}**).\n` +
+            `You can post this giveaway to up to **${MAX_POST_TARGETS}** channels or groups below — all cards stay synced every **30s**:`,
+          buildPostTargetsMarkup(code, cardMsgIds)
+        );
+        return;
+      }
+
+      if (action === 'post') {
+        const code = parts[2] ?? '';
+        const targetGid = Number(parts[3]);
+        const drop = airdrops.find((a) => a.code === code && a.status === 'active');
+        if (!drop || !Number.isFinite(targetGid)) return;
+        const existingMap = { ...(drop.cardMsgIds ?? {}) };
+        if (drop.cardMsgId && !Object.values(existingMap).includes(drop.cardMsgId)) {
+          existingMap[selectedGiveawayGroupId ?? groups[0].groupId] = drop.cardMsgId;
+        }
+        if (existingMap[targetGid]) {
+          setActiveChatId(targetGid);
+          return;
+        }
+        if (Object.keys(existingMap).length >= MAX_POST_TARGETS) {
+          botReply(BOT_DM_ID, `⚠️ Maximum of **${MAX_POST_TARGETS}/${MAX_POST_TARGETS}** channels/groups reached.`);
+          return;
+        }
+        const now = Date.now();
+        const cardId = botReply(
+          targetGid,
+          buildAirdropCardText(drop, now),
+          undefined,
+          [
+            [{ label: '🎉 Enter the Giveaway', callbackData: `drop:enter:${code}` }],
+            [{ label: '⚡ Draw Now', callbackData: `drop:draw:${code}` }],
+          ]
+        );
+        const nextMap = { ...existingMap, [targetGid]: cardId };
+        setAirdrops((prev) =>
+          prev.map((a) => (a.code === code ? { ...a, cardMsgIds: nextMap } : a))
+        );
+        const countNow = Object.keys(nextMap).length;
+        editAdMsg(
+          `✅ **Giveaway Synced!** Posted to **${countNow}/${MAX_POST_TARGETS}** channels/groups.\n` +
+            `All posted cards update entries & timers together automatically.`,
+          buildPostTargetsMarkup(code, nextMap)
         );
         return;
       }
@@ -1461,6 +1707,7 @@ export default function TelegramBotPreview() {
         const durSec = Math.max(30, Math.min(7 * 86400, Number(arg || 300)));
         const now = Date.now();
         const code = Math.random().toString(36).slice(2, 8);
+        const targetGroupId = selectedGiveawayGroupId ?? groups[0].groupId;
         const draft: AirdropDraft = {
           code,
           creatorId: activeSender.id,
@@ -1468,8 +1715,9 @@ export default function TelegramBotPreview() {
           durationSec: durSec,
           endsAt: now + durSec * 1000,
           totalGifts: 15,
-          giftLabel: '🎁 Mystery Prize',
-          mustJoinChat: '@comworldwide',
+          giftLabel: 'NFT GIVEAWAY',
+          mustJoinChat: '@Cwwotc',
+          extraMustJoinChats: ['@Comworldwide', '@comspirit'],
           broadcastEnabled: true,
           lastCardUpdateAt: now,
           entrants: [
@@ -1477,7 +1725,6 @@ export default function TelegramBotPreview() {
           ],
           status: 'active',
         };
-        const targetGroupId = selectedGiveawayGroupId ?? groups[0].groupId;
         const cardText = buildAirdropCardText(draft, now);
         const cardId = botReply(
           targetGroupId,
@@ -1488,11 +1735,12 @@ export default function TelegramBotPreview() {
             [{ label: '⚡ Draw Now', callbackData: `drop:draw:${code}` }],
           ]
         );
-        setAirdrops((prev) => [{ ...draft, cardMsgId: cardId }, ...prev]);
+        const cardMsgIds = { [targetGroupId]: cardId };
+        setAirdrops((prev) => [{ ...draft, cardMsgId: cardId, cardMsgIds }, ...prev]);
         editAdMsg(
-          `✅ **Giveaway Posted!** (\`${formatAirdropDuration(durSec)}\`)\n` +
+          `✅ **Giveaway Posted!** (\`${formatAirdropDuration(durSec)}\` · **1/${MAX_POST_TARGETS}** posted)\n` +
             `Direct Link: \`t.me/${BOT_USERNAME}?start=drop_${code}\``,
-          [[{ label: 'Open Group Card', callbackData: `nav:${targetGroupId}` }]]
+          buildPostTargetsMarkup(code, cardMsgIds)
         );
         return;
       }
@@ -1517,11 +1765,15 @@ export default function TelegramBotPreview() {
           setReplyToId(null);
         }
         const remSec = Math.max(0, Math.ceil((drop.endsAt - Date.now()) / 1000));
+        const bChanNote =
+          drop.bonusChannels && drop.bonusChannels.length > 0
+            ? `\n• **Bonus Channel Entries:** +${drop.bonusChannels.length}/${drop.bonusChannels.length} (verified!) 🎟`
+            : '';
         botReply(
           BOT_DM_ID,
           already
-            ? `✅ You already entered **${drop.totalGifts}× ${drop.giftLabel}**!\n• **Total Entries:** ${updatedEntrants.length}\n• **Ends in:** ${formatAirdropDuration(remSec)}`
-            : `✅ **You entered the giveaway! Good luck! 🍀**\n\n• **Host:** ${drop.hostName}\n• **Total Entries:** ${updatedEntrants.length} _(card updates every 30s)_\n• **Ends in:** ${formatAirdropDuration(remSec)}`
+            ? `✅ You already entered **${drop.totalGifts}× ${drop.giftLabel}**!${bChanNote}\n• **Total Entries:** ${updatedEntrants.length}\n• **Ends in:** ${formatAirdropDuration(remSec)}`
+            : `✅ **You entered the giveaway! Good luck! 🍀**\n\n• **Host:** ${drop.hostName}\n• **Total Entries:** ${updatedEntrants.length} _(card updates every 30s)_${bChanNote}\n• **Ends in:** ${formatAirdropDuration(remSec)}`
         );
         return;
       }
@@ -1529,12 +1781,16 @@ export default function TelegramBotPreview() {
       if (action === 'draw') {
         const drop = airdrops.find((a) => a.code === arg && a.status === 'active');
         if (!drop) return;
+        const cardIds = new Set([
+          ...(drop.cardMsgId ? [drop.cardMsgId] : []),
+          ...Object.values(drop.cardMsgIds ?? {}),
+        ]);
         setAirdrops((prev) =>
           prev.map((a) => (a.code === arg ? { ...a, status: 'finalized' } : a))
         );
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === msgId
+            m.id === msgId || cardIds.has(m.id)
               ? {
                   ...m,
                   text: buildAirdropEndedText(drop),
@@ -2082,11 +2338,13 @@ export default function TelegramBotPreview() {
         giftLabel: '🎁 Mystery Prize',
         hostName: defaultHost,
         mustJoinChat: null,
+        extraMustJoinChats: [],
+        bonusChannels: [],
       });
       botReply(
         BOT_DM_ID,
         `🎁 **Free Giveaway — Step 1/6: Number of Winners**\n` +
-          `Create a 100% free timed giveaway with any prize, custom Host name, and live **30s** participant updates.\n\n` +
+          `Create a 100% free timed giveaway with up to **5 Must-Join chats**, up to **5 posted channels/groups**, and live **30s** participant updates.\n\n` +
           `_Tap a number below, type 1–100, or launch an instant sample:_`,
         userMsgId,
         [
@@ -2111,17 +2369,21 @@ export default function TelegramBotPreview() {
         botReply(activeChatId, 'No active timed giveaway found.', userMsgId);
         return;
       }
+      const cardIds = new Set([
+        ...(activeDrop.cardMsgId ? [activeDrop.cardMsgId] : []),
+        ...Object.values(activeDrop.cardMsgIds ?? {}),
+      ]);
       setAirdrops((prev) =>
         prev.map((a) => (a.code === activeDrop.code ? { ...a, status: 'finalized' } : a))
       );
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === activeDrop.cardMsgId
+          cardIds.has(m.id)
             ? { ...m, text: buildAirdropEndedText(activeDrop), inlineButtons: undefined }
             : m
         )
       );
-      botReply(activeChatId, `✅ Ended giveaway \`${activeDrop.code}\` and drew winners.`, userMsgId);
+      botReply(activeChatId, `✅ Ended giveaway \`${activeDrop.code}\` and updated all posted cards.`, userMsgId);
       return;
     }
 
@@ -2548,7 +2810,7 @@ export default function TelegramBotPreview() {
         setAirdropWizard({ ...airdropWizard, hostName: nextHost, step: 'required_chat' });
         botReply(
           BOT_DM_ID,
-          `📢 **Free Giveaway — Step 5/6: Required Channel / Group**\n• **Host:** ${nextHost}\n\nSend a \`@channel\` handle (e.g. \`@comworldwide\`) or tap **Skip**:`,
+          `📢 **Free Giveaway — Step 5/6: Required Channel(s) / Group(s)**\n• **Host:** ${nextHost}\n\nSend **1 or up to ${MAX_JOIN_GATES}** \`@channel\` handles separated by space or new line (e.g. \`@Cwwotc @Comworldwide @comspirit\`), or tap **Skip**:`,
           msgId,
           [
             [{ label: '⏭ Skip (Open to Everyone)', callbackData: 'drop:req:skip' }],
@@ -2557,23 +2819,182 @@ export default function TelegramBotPreview() {
         );
         return;
       }
-      if (airdropWizard.step === 'required_chat') {
-        const cond = ['skip', 'none', 'no'].includes(trimmed.toLowerCase()) ? null : trimmed.split(/\s+/)[0];
-        const next: AirdropWizardState = { ...airdropWizard, mustJoinChat: cond, step: 'ready' };
+      if (airdropWizard.step === 'required_chat' || airdropWizard.step === 'extra_required_chat') {
+        const isSkip =
+          airdropWizard.step === 'required_chat' &&
+          ['skip', 'none', 'no'].includes(trimmed.toLowerCase());
+        let nextPrimary = airdropWizard.mustJoinChat;
+        let nextExtras = [...airdropWizard.extraMustJoinChats];
+        if (isSkip) {
+          nextPrimary = null;
+          nextExtras = [];
+        } else {
+          const parsed = extractChatHandles(trimmed);
+          if (parsed.length === 0) {
+            botReply(
+              BOT_DM_ID,
+              '⚠️ Send 1 or more `@channel` handles separated by space or new line (e.g. `@Cwwotc @Comworldwide`).',
+              msgId
+            );
+            return;
+          }
+          if (airdropWizard.step === 'required_chat') {
+            nextPrimary = parsed[0];
+            nextExtras = parsed.slice(1, MAX_JOIN_GATES);
+          } else {
+            const seen = new Set(
+              [...(nextPrimary ? [nextPrimary] : []), ...nextExtras].map((c) => c.toLowerCase())
+            );
+            for (const cand of parsed) {
+              if (1 + nextExtras.length >= MAX_JOIN_GATES) break;
+              if (seen.has(cand.toLowerCase())) continue;
+              seen.add(cand.toLowerCase());
+              if (!nextPrimary) {
+                nextPrimary = cand;
+              } else {
+                nextExtras.push(cand);
+              }
+            }
+          }
+        }
+        const next: AirdropWizardState = {
+          ...airdropWizard,
+          mustJoinChat: nextPrimary,
+          extraMustJoinChats: nextExtras,
+          step: 'ready',
+        };
         setAirdropWizard(next);
+        const allChats = [...(nextPrimary ? [nextPrimary] : []), ...nextExtras];
+        const condLine =
+          allChats.length > 0
+            ? `${allChats.join(' · ')} (${allChats.length}/${MAX_JOIN_GATES})`
+            : 'Open to everyone';
+        const bChans = next.bonusChannels ?? [];
+        const bChanLine =
+          bChans.length > 0
+            ? bChans.map((b) => `+1 entry: ${b}`).join(' · ') + ` (${bChans.length}/2)`
+            : 'None (optional — join for +1 entry)';
+        const gateRow: InlineBtn[] = [];
+        if (nextPrimary && allChats.length < MAX_JOIN_GATES) {
+          gateRow.push({
+            label: `✨ Add Join Gate (${allChats.length}/${MAX_JOIN_GATES})`,
+            callbackData: 'drop:add_gate',
+          });
+        }
+        if (nextExtras.length > 0) {
+          gateRow.push({ label: '🗑 Clear Extra Gates', callbackData: 'drop:clr_gates' });
+        }
+        const bChanRow: InlineBtn[] = [];
+        if (bChans.length < 2) {
+          bChanRow.push({
+            label: `✨ Add Bonus Channel (${bChans.length}/2)`,
+            callbackData: 'drop:add_bchan',
+          });
+        }
+        if (bChans.length > 0) {
+          bChanRow.push({
+            label: '🗑 Clear Bonus Channels',
+            callbackData: 'drop:clr_bchans',
+          });
+        }
         botReply(
           BOT_DM_ID,
           `🎉 **Free Giveaway — Review & Launch**\n\n` +
             `• **Host:** ${next.hostName}\n` +
             `• **Prize:** ${next.totalSlots}× ${next.giftLabel}\n` +
             `• **Duration:** ${formatAirdropDuration(next.durationSec)}\n` +
-            `• **Condition:** ${next.mustJoinChat ? `Join ${next.mustJoinChat}` : 'Open to everyone'}\n` +
+            `• **Must Join:** ${condLine}\n` +
+            `• **Bonus Chans:** ${bChanLine}\n` +
             `• **Cost:** **100% Free (Host delivers)**`,
           msgId,
           [
             [{ label: '✨ Preview Giveaway', callbackData: 'drop:preview' }],
             [{ label: '🚀 Launch Free Giveaway', callbackData: 'drop:launch' }],
-            [{ label: 'Cancel', callbackData: 'drop:cancel' }],
+            ...(gateRow.length > 0 ? [gateRow] : []),
+            ...(bChanRow.length > 0 ? [bChanRow] : []),
+            [{ label: '« Edit Gate', callbackData: 'drop:step_req' }, { label: 'Cancel', callbackData: 'drop:cancel' }],
+          ]
+        );
+        return;
+      }
+
+      if (airdropWizard.step === 'bonus_channel') {
+        const parsed = extractChatHandles(trimmed);
+        if (parsed.length === 0) {
+          botReply(
+            BOT_DM_ID,
+            '⚠️ Send 1 or 2 `@channel` handles or `t.me/` links for bonus entries (e.g. `@BonusChannel1 @BonusChannel2`).',
+            msgId
+          );
+          return;
+        }
+        const existingBChans = airdropWizard.bonusChannels ?? [];
+        const nextBChans = [...existingBChans];
+        for (const h of parsed) {
+          if (nextBChans.length >= 2) break;
+          if (!nextBChans.includes(h)) {
+            nextBChans.push(h);
+          }
+        }
+        const next: AirdropWizardState = {
+          ...airdropWizard,
+          bonusChannels: nextBChans,
+          step: 'ready',
+        };
+        setAirdropWizard(next);
+        const allChats = [
+          ...(next.mustJoinChat ? [next.mustJoinChat] : []),
+          ...next.extraMustJoinChats,
+        ];
+        const condLine =
+          allChats.length > 0
+            ? `${allChats.join(' · ')} (${allChats.length}/${MAX_JOIN_GATES})`
+            : 'Open to everyone';
+        const bChanLine =
+          nextBChans.length > 0
+            ? nextBChans.map((b) => `+1 entry: ${b}`).join(' · ') + ` (${nextBChans.length}/2)`
+            : 'None (optional — join for +1 entry)';
+
+        const gateRow: InlineBtn[] = [];
+        if (next.mustJoinChat && allChats.length < MAX_JOIN_GATES) {
+          gateRow.push({
+            label: `✨ Add Join Gate (${allChats.length}/${MAX_JOIN_GATES})`,
+            callbackData: 'drop:add_gate',
+          });
+        }
+        if (next.extraMustJoinChats.length > 0) {
+          gateRow.push({ label: '🗑 Clear Extra Gates', callbackData: 'drop:clr_gates' });
+        }
+        const bChanRow: InlineBtn[] = [];
+        if (nextBChans.length < 2) {
+          bChanRow.push({
+            label: `✨ Add Bonus Channel (${nextBChans.length}/2)`,
+            callbackData: 'drop:add_bchan',
+          });
+        }
+        if (nextBChans.length > 0) {
+          bChanRow.push({
+            label: '🗑 Clear Bonus Channels',
+            callbackData: 'drop:clr_bchans',
+          });
+        }
+
+        botReply(
+          BOT_DM_ID,
+          `🎉 **Free Giveaway — Review & Launch**\n\n` +
+            `• **Host:** ${next.hostName}\n` +
+            `• **Prize:** ${next.totalSlots}× ${next.giftLabel}\n` +
+            `• **Duration:** ${formatAirdropDuration(next.durationSec)}\n` +
+            `• **Must Join:** ${condLine}\n` +
+            `• **Bonus Chans:** ${bChanLine}\n` +
+            `• **Cost:** **100% Free (Host delivers)**`,
+          msgId,
+          [
+            [{ label: '✨ Preview Giveaway', callbackData: 'drop:preview' }],
+            [{ label: '🚀 Launch Free Giveaway', callbackData: 'drop:launch' }],
+            ...(gateRow.length > 0 ? [gateRow] : []),
+            ...(bChanRow.length > 0 ? [bChanRow] : []),
+            [{ label: '« Edit Gate', callbackData: 'drop:step_req' }, { label: 'Cancel', callbackData: 'drop:cancel' }],
           ]
         );
         return;

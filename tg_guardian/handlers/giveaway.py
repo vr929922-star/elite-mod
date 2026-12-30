@@ -93,7 +93,8 @@ AIRDROP_WIZARD: dict[int, dict[str, object]] = {}
 AIRDROP_POST_WIZARD: dict[int, str] = {}
 # {(airdrop_code, user_id): referrer_id} — preserves referrer across Must-Join retry
 _PENDING_REFERRERS: dict[tuple[str, int], int] = {}
-MAX_EXTRA_JOIN_CHATS = 2
+MAX_EXTRA_JOIN_CHATS = 4
+MAX_AIRDROP_POST_TARGETS = 5
 _REF_BONUS_OPTIONS: tuple[int, ...] = (0, 3, 5, 10, 20)
 # {user_id: [message_id, ...]} — tracks active wizard messages for /cancel cleanup
 USER_FLOW_MESSAGES: dict[int, list[int]] = {}
@@ -458,6 +459,73 @@ def _format_single_chat_ref(chat_meta: dict[str, object]) -> str:
     if url:
         return f'<a href="{html.escape(url, quote=True)}">{html.escape(title or "Channel")}</a>'
     return html.escape(title or "Required Chat")
+
+
+def _extract_chat_refs_from_message(message: Message) -> list[int | str]:
+    """Extracts 1 or multiple unique chat references (@username, t.me link, chat ID, or forwarded chat)."""
+    origin = getattr(message, "forward_origin", None)
+    if isinstance(origin, MessageOriginChannel) and origin.chat:
+        return [origin.chat.id]
+    if isinstance(origin, MessageOriginChat) and origin.sender_chat:
+        return [origin.sender_chat.id]
+    raw_text = (message.text or "").strip()
+    if not raw_text:
+        return []
+    refs: list[int | str] = []
+    seen: set[str] = set()
+    for tok in re.split(r"[\s,;]+", raw_text):
+        cand = tok.strip()
+        if not cand:
+            continue
+        parsed: int | str | None = None
+        if cand.startswith("https://t.me/") or cand.startswith("http://t.me/") or cand.startswith("t.me/"):
+            slug = cand.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
+            if slug and not slug.startswith("+") and not slug.startswith("joinchat") and "/" not in slug:
+                parsed = f"@{slug}"
+        elif cand.startswith("@") and len(cand) > 1:
+            parsed = cand
+        elif cand.lstrip("-").isdigit():
+            parsed = int(cand)
+        if parsed is None:
+            continue
+        key = str(parsed).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        refs.append(parsed)
+    return refs
+
+
+def _build_airdrop_post_markup(
+    code: str,
+    owned_groups: list[tuple[Group, GroupSettings]],
+    posted_chat_ids: set[int] | None = None,
+) -> InlineKeyboardMarkup:
+    posted_set = posted_chat_ids or set()
+    count = len(posted_set)
+    rows: list[list[InlineKeyboardButton]] = []
+    for grp, _ in owned_groups[:5]:
+        short_name = (grp.title or "Group")[:24]
+        is_posted = int(grp.group_id) in posted_set
+        btn_text = f"✅ Posted to {short_name}" if is_posted else f"📢 Post to {short_name}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=btn_text,
+                    callback_data=f"adpost:{code}:{grp.group_id}",
+                )
+            ]
+        )
+    if count < MAX_AIRDROP_POST_TARGETS:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📢 Post to Channel / Group ({count}/{MAX_AIRDROP_POST_TARGETS})",
+                    callback_data=f"adchan:{code}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _format_group_display(group: Group | None, fallback_title: str = "Group") -> str:
@@ -1773,31 +1841,15 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         return
     user_id = message.from_user.id
 
-    # 0. /airdrop Post to Channel target input (accepts forwarded channel post, @username, or -100... ID)
+    # 0. /airdrop Post to Channel target input (accepts 1 or up to 5 channels/groups, forwarded post, @username, or -100... ID)
     pending_drop_code = AIRDROP_POST_WIZARD.get(user_id)
     if pending_drop_code:
-        target_ref: int | str | None = None
-        origin = getattr(message, "forward_origin", None)
-        if isinstance(origin, MessageOriginChannel) and origin.chat:
-            target_ref = origin.chat.id
-        elif isinstance(origin, MessageOriginChat) and origin.sender_chat:
-            target_ref = origin.sender_chat.id
-        elif message.text:
-            cand = message.text.strip()
-            if cand.startswith("https://t.me/") or cand.startswith("http://t.me/") or cand.startswith("t.me/"):
-                slug = cand.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
-                if slug and not slug.startswith("+") and not slug.startswith("joinchat") and "/" not in slug:
-                    target_ref = f"@{slug}"
-            elif cand.startswith("@") and len(cand) > 1:
-                target_ref = cand.split()[0]
-            elif cand.lstrip("-").isdigit():
-                target_ref = int(cand)
-
-        if target_ref is None:
+        target_refs = _extract_chat_refs_from_message(message)
+        if not target_refs:
             await _reply_tracked(
                 message,
-                "Please send the channel's <code>@username</code>, channel ID (like <code>-100...</code>), "
-                "or <b>forward</b> any post from that channel. (Or type /cancel)",
+                "Please send 1 or more channel/group <code>@username</code>s (space or new-line separated), "
+                "chat IDs (like <code>-100...</code>), or <b>forward</b> any post from a channel. (Or type /cancel)",
             )
             return
 
@@ -1805,108 +1857,139 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         drop = await repo.get_gift_airdrop_by_code(pending_drop_code)
         if drop is None or drop.creator_id != user_id:
             AIRDROP_POST_WIZARD.pop(user_id, None)
-            await message.reply("⚠️ That airdrop could not be found.")
+            await message.reply("⚠️ That giveaway could not be found.")
             return
         if not drop.is_active:
             AIRDROP_POST_WIZARD.pop(user_id, None)
-            await message.reply("🏁 That airdrop has already ended and can no longer be posted.")
+            await message.reply("🏁 That giveaway has already ended and can no longer be posted.")
             return
 
-        chat_id_ok, _, _, err_html = await _resolve_required_chat(
-            message.bot, target_ref, host_user_id=user_id
-        )
-        if err_html or chat_id_ok is None:
-            await _reply_tracked(
-                message,
-                err_html or "⚠️ You must be an admin/owner in that channel or group and I must be added there.",
+        existing_posts = await repo.list_airdrop_post_targets(drop.id)
+        posted_ids = {cid for cid, _, _ in existing_posts}
+        if len(posted_ids) >= MAX_AIRDROP_POST_TARGETS:
+            AIRDROP_POST_WIZARD.pop(user_id, None)
+            await message.reply(
+                f"⚠️ Maximum of <b>{MAX_AIRDROP_POST_TARGETS}</b> channels/groups already posted for this giveaway."
             )
             return
-        chat = await message.bot.get_chat(chat_id_ok)
 
         claims = await repo.list_airdrop_claims(drop.id)
         bot_username = await _get_bot_username(message.bot)
         text, markup = _build_airdrop_card(drop, claims, bot_username=bot_username)
-        try:
-            posted = await _send_airdrop_card_message(
-                message.bot,
-                chat.id,
-                drop,
-                text,
-                markup,
+
+        posted_labels: list[str] = []
+        skipped_notes: list[str] = []
+        auto_locked_note = ""
+        should_broadcast = False
+
+        for target_ref in target_refs:
+            if len(posted_ids) >= MAX_AIRDROP_POST_TARGETS:
+                skipped_notes.append(f"Skipped {html.escape(str(target_ref))} (limit {MAX_AIRDROP_POST_TARGETS}/{MAX_AIRDROP_POST_TARGETS} reached).")
+                break
+
+            chat_id_ok, _, _, err_html = await _resolve_required_chat(
+                message.bot, target_ref, host_user_id=user_id
             )
-        except TelegramAPIError as exc:
-            await _reply_tracked(
-                message,
-                f"⚠️ Could not post in <b>{html.escape(chat.title or str(target_ref))}</b> "
-                f"({html.escape(str(exc)[:120])}). Make sure I have <b>Post Messages</b> permission!",
+            if err_html or chat_id_ok is None:
+                skipped_notes.append(err_html or f"⚠️ Could not verify admin access for {html.escape(str(target_ref))}.")
+                continue
+            if chat_id_ok in posted_ids:
+                skipped_notes.append(f"ℹ️ Already posted in {html.escape(str(target_ref))}.")
+                continue
+
+            chat = await message.bot.get_chat(chat_id_ok)
+            try:
+                posted = await _send_airdrop_card_message(
+                    message.bot,
+                    chat.id,
+                    drop,
+                    text,
+                    markup,
+                )
+            except TelegramAPIError as exc:
+                skipped_notes.append(
+                    f"⚠️ Could not post in <b>{html.escape(chat.title or str(target_ref))}</b> "
+                    f"({html.escape(str(exc)[:100])}). Check <b>Post Messages</b> permission."
+                )
+                continue
+
+            posted_ids.add(posted.chat.id)
+            await repo.upsert_airdrop_post_target(
+                drop.id,
+                posted.chat.id,
+                posted.message_id,
+                title=chat.title or chat.username,
             )
-            return
+            if drop.card_chat_id is None or drop.card_chat_id == drop.creator_id:
+                await repo.set_airdrop_card_target(
+                    drop.id,
+                    card_chat_id=posted.chat.id,
+                    card_message_id=posted.message_id,
+                )
+                drop.card_chat_id = posted.chat.id
+                drop.card_message_id = posted.message_id
+
+            if drop.required_chat_id is None:
+                req_id, req_title, req_url = await _chat_info_to_required_meta(message.bot, chat)
+                await repo.set_airdrop_required_chat(
+                    drop.id,
+                    required_chat_id=req_id,
+                    required_chat_title=req_title,
+                    required_chat_url=req_url,
+                )
+                drop.required_chat_id = req_id
+                drop.required_chat_title = req_title
+                drop.required_chat_url = req_url
+                should_broadcast = True
+                auto_locked_note = (
+                    f"\n🔒 <b>Member Gate Locked:</b> Only members of <b>{html.escape(req_title)}</b> can win."
+                )
+
+            ch_name = f"@{html.escape(chat.username)}" if getattr(chat, "username", None) else html.escape(chat.title or "channel")
+            posted_labels.append(f"<b>{ch_name}</b>")
 
         _AIRDROP_LAST_CARD_REFRESH[drop.code] = time.monotonic()
         _AIRDROP_LAST_RENDERED[drop.code] = text
-        await repo.set_airdrop_card_target(
-            drop.id,
-            card_chat_id=posted.chat.id,
-            card_message_id=posted.message_id,
-        )
-        auto_locked_note = ""
-        should_broadcast = False
-        if drop.required_chat_id is None:
-            req_id, req_title, req_url = await _chat_info_to_required_meta(message.bot, chat)
-            await repo.set_airdrop_required_chat(
-                drop.id,
-                required_chat_id=req_id,
-                required_chat_title=req_title,
-                required_chat_url=req_url,
-            )
-            should_broadcast = True
-            auto_locked_note = (
-                f"\n🔒 <b>Member Gate Locked:</b> Only members of <b>{html.escape(req_title)}</b> can win "
-                f"(users joining from broadcast must join first)."
-            )
         await session.commit()
         if should_broadcast or not drop.broadcast_sent:
             _spawn_airdrop_broadcast(message.bot, drop.id)
 
-        AIRDROP_POST_WIZARD.pop(user_id, None)
-        ch_name = f"@{html.escape(chat.username)}" if getattr(chat, "username", None) else html.escape(chat.title or "your channel")
+        if not posted_labels:
+            await _reply_tracked(message, "\n".join(skipped_notes) or "⚠️ Could not post to any target.")
+            return
+
         dur_label = _format_duration_label(drop.duration_sec)
+        count_now = len(posted_ids)
+        owned_groups = await _get_owned_groups(message.bot, session, user_id)
+        if count_now >= MAX_AIRDROP_POST_TARGETS:
+            AIRDROP_POST_WIZARD.pop(user_id, None)
+            extra_hint = f"\n<i>Reached {MAX_AIRDROP_POST_TARGETS}/{MAX_AIRDROP_POST_TARGETS} posted channels/groups.</i>"
+            reply_kb = None
+        else:
+            extra_hint = f"\n\n<i>Send another channel/group (or tap below) — <b>{count_now}/{MAX_AIRDROP_POST_TARGETS}</b> posted. Type /cancel when done.</i>"
+            reply_kb = _build_airdrop_post_markup(drop.code, owned_groups, posted_ids)
+
+        skip_block = ("\n\n" + "\n".join(skipped_notes)) if skipped_notes else ""
         await message.reply(
-            f"✅ Posted the <b>Giveaway</b> card for <b>{html.escape(drop.gift_label)}</b> in <b>{ch_name}</b>!{auto_locked_note}\n"
-            f"<i>Everyone joins via my DM (1 entry per account). When the <b>{dur_label}</b> timer ends, "
-            f"I'll pick <b>{drop.total_slots}</b> random lucky winner(s), close the button automatically, post the winners list in {ch_name}, "
-            f"and DM results to every entrant.</i>"
+            f"✅ Posted the <b>Giveaway</b> card for <b>{html.escape(drop.gift_label)}</b> in "
+            f"{', '.join(posted_labels)}! (<b>{count_now}/{MAX_AIRDROP_POST_TARGETS}</b>){auto_locked_note}{skip_block}\n"
+            f"<i>All posted cards sync live entries &amp; countdown ({dur_label}) and update with winners automatically.</i>{extra_hint}",
+            reply_markup=reply_kb,
         )
         return
 
-    # 0b. /airdrop required_chat step accepts forwarded channel/group post with or without text
+    # 0b. /airdrop required_chat step accepts forwarded channel/group post or 1–5 handles at once
     wiz_ad_pre = AIRDROP_WIZARD.get(user_id)
     if wiz_ad_pre and str(wiz_ad_pre.get("step")) == "required_chat":
-        req_ref: int | str | None = None
-        origin = getattr(message, "forward_origin", None)
-        if isinstance(origin, MessageOriginChannel) and origin.chat:
-            req_ref = origin.chat.id
-        elif isinstance(origin, MessageOriginChat) and origin.sender_chat:
-            req_ref = origin.sender_chat.id
-        elif message.text:
-            cand = message.text.strip()
-            if cand.lower() in {"skip", "none", "no"}:
-                await _reply_tracked(
-                    message,
-                    "⚠️ A target channel or group is required. Send a chat where <b>you are an admin/owner</b> "
-                    "and <b>I am added</b> (<code>@username</code>, <code>t.me/</code> link, ID, or forwarded post).",
-                )
-                return
-            if cand.startswith("https://t.me/") or cand.startswith("http://t.me/") or cand.startswith("t.me/"):
-                slug = cand.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
-                if slug and not slug.startswith("+") and not slug.startswith("joinchat") and "/" not in slug:
-                    req_ref = f"@{slug}"
-            elif cand.startswith("@") and len(cand) > 1:
-                req_ref = cand.split()[0]
-            elif cand.lstrip("-").isdigit():
-                req_ref = int(cand)
-
-        if req_ref is None:
+        if message.text and message.text.strip().lower() in {"skip", "none", "no"}:
+            await _reply_tracked(
+                message,
+                "⚠️ A target channel or group is required. Send a chat where <b>you are an admin/owner</b> "
+                "and <b>I am added</b> (<code>@username</code>, <code>t.me/</code> link, ID, or forwarded post).",
+            )
+            return
+        req_refs = _extract_chat_refs_from_message(message)
+        if not req_refs:
             await _reply_tracked(
                 message,
                 "Please send a channel/group <code>@username</code>, public <code>t.me/</code> link, "
@@ -1916,7 +1999,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             return
 
         req_id, req_title, req_url, err_html = await _resolve_required_chat(
-            message.bot, req_ref, host_user_id=user_id
+            message.bot, req_refs[0], host_user_id=user_id
         )
         if err_html or req_id is None:
             await _reply_tracked(message, err_html or "⚠️ Could not access that channel/group.")
@@ -1924,56 +2007,66 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         wiz_ad_pre["required_chat_id"] = req_id
         wiz_ad_pre["required_chat_title"] = req_title
         wiz_ad_pre["required_chat_url"] = req_url
+
+        extras: list[dict[str, object]] = []
+        extra_errs: list[str] = []
+        for extra_ref in req_refs[1 : 1 + MAX_EXTRA_JOIN_CHATS]:
+            ex_id, ex_title, ex_url, ex_err = await _resolve_extra_join_chat(message.bot, extra_ref)
+            if ex_err or ex_id is None:
+                extra_errs.append(ex_err or f"⚠️ Could not access {html.escape(str(extra_ref))}.")
+                continue
+            if ex_id == req_id or any(int(x["id"]) == ex_id for x in extras):
+                continue
+            extras.append({"id": ex_id, "title": ex_title, "url": ex_url})
+        wiz_ad_pre["extra_required_chats"] = extras
         wiz_ad_pre["step"] = "ready"
         text, markup = _airdrop_payment_prompt(wiz_ad_pre, user_id=user_id)
-        await _reply_tracked(message, text, reply_markup=markup)
+        prefix = ("\n".join(extra_errs) + "\n\n") if extra_errs else ""
+        await _reply_tracked(message, f"{prefix}{text}", reply_markup=markup)
         return
 
-    # 0c. /airdrop extra_required_chat step (2nd or 3rd join requirement)
+    # 0c. /airdrop extra_required_chat step (2nd to 5th join requirements — 1 or multiple at once)
     if wiz_ad_pre and str(wiz_ad_pre.get("step")) == "extra_required_chat":
-        req_ref: int | str | None = None
-        origin = getattr(message, "forward_origin", None)
-        if isinstance(origin, MessageOriginChannel) and origin.chat:
-            req_ref = origin.chat.id
-        elif isinstance(origin, MessageOriginChat) and origin.sender_chat:
-            req_ref = origin.sender_chat.id
-        elif message.text:
-            cand = message.text.strip()
-            if cand.startswith("https://t.me/") or cand.startswith("http://t.me/") or cand.startswith("t.me/"):
-                slug = cand.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
-                if slug and not slug.startswith("+") and not slug.startswith("joinchat") and "/" not in slug:
-                    req_ref = f"@{slug}"
-            elif cand.startswith("@") and len(cand) > 1:
-                req_ref = cand.split()[0]
-            elif cand.lstrip("-").isdigit():
-                req_ref = int(cand)
-
-        if req_ref is None:
+        req_refs = _extract_chat_refs_from_message(message)
+        if not req_refs:
             await _reply_tracked(
                 message,
-                "Please send the extra channel/group's <code>@username</code>, public <code>t.me/</code> link, "
-                "chat ID (<code>-100...</code>), or <b>forward</b> a message from it.",
+                "Please send 1 or more extra channel/group <code>@username</code>s, public <code>t.me/</code> links, "
+                "chat IDs (<code>-100...</code>), or <b>forward</b> a message from it.",
             )
-            return
-
-        req_id, req_title, req_url, err_html = await _resolve_extra_join_chat(message.bot, req_ref)
-        if err_html or req_id is None:
-            await _reply_tracked(message, err_html or "⚠️ Could not access that channel/group.")
             return
 
         extras = _parse_extra_required_chats(wiz_ad_pre.get("extra_required_chats"))
         primary_id = int(wiz_ad_pre["required_chat_id"]) if wiz_ad_pre.get("required_chat_id") is not None else None
-        if req_id == primary_id or any(int(x["id"]) == req_id for x in extras):
-            await _reply_tracked(message, "ℹ️ That channel/group is already added to this airdrop.")
-            return
         if len(extras) >= MAX_EXTRA_JOIN_CHATS:
             await _reply_tracked(message, f"⚠️ Maximum of {1 + MAX_EXTRA_JOIN_CHATS} required channels/groups reached.")
             return
-        extras.append({"id": req_id, "title": req_title, "url": req_url})
+
+        added_any = False
+        notes: list[str] = []
+        for req_ref in req_refs:
+            if len(extras) >= MAX_EXTRA_JOIN_CHATS:
+                notes.append(f"ℹ️ Limit of {1 + MAX_EXTRA_JOIN_CHATS} required channels/groups reached.")
+                break
+            req_id, req_title, req_url, err_html = await _resolve_extra_join_chat(message.bot, req_ref)
+            if err_html or req_id is None:
+                notes.append(err_html or f"⚠️ Could not access {html.escape(str(req_ref))}.")
+                continue
+            if req_id == primary_id or any(int(x["id"]) == req_id for x in extras):
+                notes.append(f"ℹ️ {html.escape(req_title or str(req_ref))} is already added.")
+                continue
+            extras.append({"id": req_id, "title": req_title, "url": req_url})
+            added_any = True
+
+        if not added_any:
+            await _reply_tracked(message, "\n".join(notes) or "⚠️ Could not add those channels/groups.")
+            return
+
         wiz_ad_pre["extra_required_chats"] = extras
         wiz_ad_pre["step"] = "ready"
         text, markup = _airdrop_payment_prompt(wiz_ad_pre, user_id=user_id)
-        await _reply_tracked(message, text, reply_markup=markup)
+        prefix = ("\n".join(notes) + "\n\n") if notes else ""
+        await _reply_tracked(message, f"{prefix}{text}", reply_markup=markup)
         return
 
     if not message.text:
@@ -2341,9 +2434,10 @@ def _airdrop_required_chat_prompt(wiz: dict[str, object]) -> tuple[str, InlineKe
         f"• <b>Winners:</b> {slots} random · <b>Duration:</b> {dur_label} · <b>Prize:</b> {gift_label}\n"
         f"• <b>Host:</b> {host_name}\n\n"
         f"Choose the channel or group where you're hosting this giveaway (users must join it to enter):\n\n"
-        f"Send the chat's <code>@username</code>, public <code>t.me/</code> link, chat ID (<code>-100...</code>), "
-        f"or <b>forward</b> any message from that channel/group.\n"
-        f"<i>Required: <b>you must be an admin/owner</b> in that chat, and <b>I must be added</b> there as an admin.</i>"
+        f"Send 1 or up to <b>{1 + MAX_EXTRA_JOIN_CHATS}</b> chat <code>@username</code>s (space or new-line separated), "
+        f"public <code>t.me/</code> links, chat IDs (<code>-100...</code>), "
+        f"or <b>forward</b> any message from your main channel/group.\n"
+        f"<i>Required: <b>you must be an admin/owner</b> in the primary chat, and <b>I must be added</b> there as an admin.</i>"
     )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -3327,8 +3421,8 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             callback,
             user_id,
             f"✨ <b>Add Extra Join Gate ({1 + len(extras) + 1}/{1 + MAX_EXTRA_JOIN_CHATS})</b>\n\n"
-            f"Send the extra channel/group's <code>@username</code>, public <code>t.me/</code> link, "
-            f"chat ID (<code>-100...</code>), or <b>forward</b> any post from it.\n\n"
+            f"Send 1 or more channel/group <code>@username</code>s (separated by space or new line), "
+            f"public <code>t.me/</code> links, chat IDs (<code>-100...</code>), or <b>forward</b> any post from it.\n\n"
             f"<i>I must be added there (as admin for channels) so I can verify member joins.</i>",
             InlineKeyboardMarkup(
                 inline_keyboard=[
@@ -3528,25 +3622,7 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             with suppress(TelegramAPIError):
                 await callback.message.delete()
 
-        post_rows: list[list[InlineKeyboardButton]] = []
-        for grp, _ in owned_groups[:4]:
-            short_name = (grp.title or "Group")[:24]
-            post_rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"📢 Post to {short_name}",
-                        callback_data=f"adpost:{code}:{grp.group_id}",
-                    )
-                ]
-            )
-        post_rows.append(
-            [
-                InlineKeyboardButton(
-                    text="📢 Post to Channel / Group",
-                    callback_data=f"adchan:{code}",
-                )
-            ]
-        )
+        post_markup = _build_airdrop_post_markup(code, owned_groups, set())
         link_line = (
             f"\n<b>Direct Entry Link:</b> https://t.me/{html.escape(bot_username)}?start=drop_{code}\n"
             if bot_username
@@ -3558,11 +3634,11 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             text=(
                 f"✅ <b>Free Giveaway Launched!</b> ({dur_label}){link_line}\n"
                 f"{bcast_line}"
-                f"Tap a button below to post it to a channel or group.\n"
+                f"Tap a button below to post it to up to <b>{MAX_AIRDROP_POST_TARGETS}</b> channels or groups (<b>0/{MAX_AIRDROP_POST_TARGETS}</b> posted).\n"
                 f"<i>When the <b>{dur_label}</b> timer ends, I'll pick <b>{slots}</b> random {win_word}, "
                 f"give you <b>🔄 Reroll</b> buttons (single winner or all), and you deliver the prize personally.</i>"
             ),
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=post_rows),
+            reply_markup=post_markup,
         )
         await callback.answer("Giveaway launched!")
         return
@@ -3662,10 +3738,8 @@ def _format_airdrop_host(drop: GiftAirdrop) -> str:
 def _format_airdrop_condition(drop: GiftAirdrop) -> str:
     all_chats = _get_all_required_chats(drop)
     if not all_chats:
-        return "Open to everyone"
-    if len(all_chats) == 1:
-        return f"Join {_format_single_chat_ref(all_chats[0])}"
-    return "\n" + "\n".join(f"• Must be a member of {_format_single_chat_ref(ch)}" for ch in all_chats)
+        return "• Open to everyone"
+    return "\n".join(f"• Must be a member of {_format_single_chat_ref(ch)}" for ch in all_chats)
 
 
 MAX_ACTIVE_CUSTOM_GIVEAWAYS_PER_HOST = 2
@@ -3809,12 +3883,13 @@ def _build_airdrop_card(
     )
 
     text = (
-        f"<b>🎉(     {html.escape(prize_display)}     )🎉</b>\n\n"
-        f"Host - {host_html}\n\n"
-        f"Condition : {cond_html}"
+        f"<b>🎉 {html.escape(prize_display)} 🎉</b>\n\n"
+        f"<b>Hosted By:</b> {host_html}\n\n"
+        f"<b>Giveaway Conditions:</b>\n"
+        f"{cond_html}"
         f"{bonus_block}\n\n"
-        f"Entries - {entries_count}\n\n"
-        f"Giveaway ends in - {time_left}\n\n"
+        f"<b>Entries:</b> {entries_count}\n\n"
+        f"<b>Giveaway ends in:</b> {time_left}\n\n"
         f"Click the button below to enter the giveaway 👇"
     )
     resolved_username = bot_username or _BOT_USERNAME_CACHE
@@ -3837,11 +3912,12 @@ async def _finalize_airdrop_post(
     winners: list[GiftAirdropClaim],
     *,
     total_entries: int = 0,
+    extra_targets: list[tuple[int, int]] | None = None,
     fallback_chat_id: int | None = None,
     fallback_message_id: int | None = None,
     fallback_inline_id: str | None = None,
 ) -> None:
-    """Edits the posted raffle card directly into the ended summary message and DMs the creator."""
+    """Edits all posted raffle cards directly into the ended summary message and DMs the creator."""
     _AIRDROP_CLOSED_CODES.add(drop.code)
     if drop.code in _AIRDROP_FINALIZED_CODES:
         return
@@ -3856,10 +3932,13 @@ async def _finalize_airdrop_post(
     primary_edited = False
     notified_creator_dm = False
 
-    for cid, mid in (
+    all_card_targets: list[tuple[int | None, int | None]] = [
         (primary_chat_id, primary_msg_id),
+        *(extra_targets or []),
         (fallback_chat_id, fallback_message_id),
-    ):
+    ]
+
+    for cid, mid in all_card_targets:
         if cid is None or mid is None or (cid, mid) in edited_targets:
             continue
         card_markup = reroll_markup if cid == drop.creator_id else None
@@ -3876,14 +3955,16 @@ async def _finalize_airdrop_post(
             edited_targets.add((cid, mid))
             if cid == primary_chat_id and mid == primary_msg_id:
                 primary_edited = True
-                if cid == drop.creator_id:
-                    notified_creator_dm = True
+            if cid == drop.creator_id:
+                notified_creator_dm = True
         except TelegramAPIError as exc:
             err_l = str(exc).lower()
             if "message is not modified" in err_l:
                 edited_targets.add((cid, mid))
                 if cid == primary_chat_id and mid == primary_msg_id:
                     primary_edited = True
+                if cid == drop.creator_id:
+                    notified_creator_dm = True
             elif "there is no text in the message to edit" in err_l or "can't edit" in err_l:
                 try:
                     await _retry_telegram_call(
@@ -3897,25 +3978,49 @@ async def _finalize_airdrop_post(
                     edited_targets.add((cid, mid))
                     if cid == primary_chat_id and mid == primary_msg_id:
                         primary_edited = True
-                        if cid == drop.creator_id:
-                            notified_creator_dm = True
+                    if cid == drop.creator_id:
+                        notified_creator_dm = True
                 except TelegramAPIError as exc2:
                     logger.warning("Could not edit ended giveaway caption in %s/%s: %s", cid, mid, exc2)
             else:
                 logger.warning("Could not edit ended giveaway message in %s/%s: %s", cid, mid, exc)
 
-    if primary_chat_id is not None:
-        if primary_chat_id == drop.creator_id and primary_edited:
+    if len(chunks) > 1:
+        extra_chats_sent: set[int] = set()
+        for cid, mid in edited_targets:
+            if cid in extra_chats_sent:
+                continue
+            extra_chats_sent.add(cid)
+            if cid == drop.creator_id:
+                notified_creator_dm = True
+            for i, chunk in enumerate(chunks[1:]):
+                rm = reroll_markup if (cid == drop.creator_id and i == len(chunks[1:]) - 1) else None
+                try:
+                    await _retry_telegram_call(
+                        lambda c=cid, t=chunk, r=rm: bot.send_message(
+                            chat_id=c,
+                            text=t,
+                            reply_markup=r,
+                            link_preview_options=_NO_LINK_PREVIEW,
+                        )
+                    )
+                except TelegramAPIError as exc2:
+                    logger.warning("Could not post overflow giveaway results to %s: %s", cid, exc2)
+                    break
+
+    if primary_chat_id is not None and not primary_edited:
+        if primary_chat_id == drop.creator_id:
             notified_creator_dm = True
-        extra_chunks = chunks[1:] if primary_edited else chunks
-        for i, chunk in enumerate(extra_chunks):
-            reply_to = primary_msg_id if (i == 0 and primary_msg_id is not None and not primary_edited) else None
+        for i, chunk in enumerate(chunks):
+            reply_to = primary_msg_id if (i == 0 and primary_msg_id is not None) else None
+            rm = reroll_markup if (primary_chat_id == drop.creator_id and i == len(chunks) - 1) else None
             try:
                 await _retry_telegram_call(
-                    lambda c=primary_chat_id, t=chunk, r=reply_to: bot.send_message(
+                    lambda c=primary_chat_id, t=chunk, r=reply_to, k=rm: bot.send_message(
                         chat_id=c,
                         text=t,
                         reply_to_message_id=r,
+                        reply_markup=k,
                         link_preview_options=_NO_LINK_PREVIEW,
                     )
                 )
@@ -3923,15 +4028,16 @@ async def _finalize_airdrop_post(
                 if reply_to is not None:
                     try:
                         await _retry_telegram_call(
-                            lambda c=primary_chat_id, t=chunk: bot.send_message(
+                            lambda c=primary_chat_id, t=chunk, k=rm: bot.send_message(
                                 chat_id=c,
                                 text=t,
+                                reply_markup=k,
                                 link_preview_options=_NO_LINK_PREVIEW,
                             )
                         )
                     except TelegramAPIError as exc2:
                         logger.warning("Could not post giveaway results to %s: %s", primary_chat_id, exc2)
-    elif fallback_chat_id is not None:
+    elif primary_chat_id is None and fallback_chat_id is not None:
         if fallback_chat_id == drop.creator_id:
             notified_creator_dm = True
         fallback_edited = (fallback_chat_id, fallback_message_id) in edited_targets if fallback_message_id else False
@@ -3965,10 +4071,10 @@ async def _finalize_airdrop_post(
         except TelegramAPIError as exc:
             logger.warning("Could not finalize inline giveaway card %s: %s", inline_id, exc)
 
-    if drop.creator_id > 0 and (not notified_creator_dm or is_custom):
+    if drop.creator_id > 0 and not notified_creator_dm:
         for i, chunk in enumerate(chunks):
             try:
-                rm = reroll_markup if (is_custom and i == len(chunks) - 1) else None
+                rm = reroll_markup if i == len(chunks) - 1 else None
                 await _retry_telegram_call(
                     lambda t=chunk, r=rm: bot.send_message(
                         chat_id=drop.creator_id,
@@ -4226,11 +4332,13 @@ async def _execute_airdrop_raffle_draw(
     await repo.mark_airdrop_winners(drop.id, winner_ids)
     await session.commit()
 
+    post_targets = [(cid, mid) for cid, mid, _ in await repo.list_airdrop_post_targets(drop.id)]
     await _finalize_airdrop_post(
         bot,
         drop,
         winners,
         total_entries=len(entrants),
+        extra_targets=post_targets,
     )
 
     # Send personalized DM results to EVERY entrant (~20 msgs/sec)
@@ -4319,27 +4427,38 @@ async def _run_airdrop_draw_job(bot: Bot, airdrop_id: int, drop_code: str) -> No
 
 
 async def _edit_airdrop_card_target(
-    bot: Bot, drop: GiftAirdrop, bot_username: str | None
+    bot: Bot,
+    drop: GiftAirdrop,
+    bot_username: str | None,
+    extra_targets: list[tuple[int, int]] | None = None,
 ) -> None:
     text, markup = _build_airdrop_card(drop, [], bot_username=bot_username)
     if _AIRDROP_LAST_RENDERED.get(drop.code) == text:
         return
     updated = False
     has_banner = bool(str(getattr(drop, "banner_file_id", None) or "").strip())
-    if drop.card_chat_id is not None and drop.card_message_id is not None:
+    targets: list[tuple[int, int]] = []
+    seen_targets: set[tuple[int, int]] = set()
+    for cid, mid in ((drop.card_chat_id, drop.card_message_id), *(extra_targets or [])):
+        if cid is None or mid is None or (cid, mid) in seen_targets:
+            continue
+        seen_targets.add((cid, mid))
+        targets.append((cid, mid))
+
+    for cid, mid in targets:
         for attempt in range(2):
             try:
                 if has_banner:
                     await bot.edit_message_caption(
-                        chat_id=drop.card_chat_id,
-                        message_id=drop.card_message_id,
+                        chat_id=cid,
+                        message_id=mid,
                         caption=_safe_caption_html(text, 1024),
                         reply_markup=markup,
                     )
                 else:
                     await bot.edit_message_text(
-                        chat_id=drop.card_chat_id,
-                        message_id=drop.card_message_id,
+                        chat_id=cid,
+                        message_id=mid,
                         text=text,
                         reply_markup=markup,
                         link_preview_options=_NO_LINK_PREVIEW,
@@ -4393,6 +4512,12 @@ async def refresh_active_airdrop_cards(bot: Bot) -> None:
     async with session_factory() as session:
         repo = GuardianRepository(session)
         active_drops = await repo.list_active_airdrops()
+        list_map_fn = getattr(repo, "list_airdrop_post_targets_map", None)
+        targets_map = (
+            await list_map_fn([d.id for d in active_drops])
+            if active_drops and callable(list_map_fn)
+            else {}
+        )
     if not active_drops:
         return
 
@@ -4405,8 +4530,10 @@ async def refresh_active_airdrop_cards(bot: Bot) -> None:
             remaining_sec = (ends_utc - now_utc).total_seconds()
             if remaining_sec <= 0:
                 continue
+        extra_targets = targets_map.get(drop.id, [])
         has_target = bool(
             (drop.card_chat_id is not None and drop.card_message_id is not None)
+            or extra_targets
             or drop.inline_message_id
         )
         if not has_target:
@@ -4421,7 +4548,9 @@ async def refresh_active_airdrop_cards(bot: Bot) -> None:
         if now_mono - last_ts < interval:
             continue
         _AIRDROP_LAST_CARD_REFRESH[drop.code] = now_mono
-        await _edit_airdrop_card_target(bot, drop, bot_username)
+        await _edit_airdrop_card_target(
+            bot, drop, bot_username, extra_targets=extra_targets
+        )
 
 
 async def process_due_airdrop_raffles(bot: Bot) -> None:
@@ -4566,26 +4695,33 @@ async def cb_airdrop_reroll(callback: CallbackQuery, session: AsyncSession) -> N
     reroll_text = f"🔄 <b>Rerolled Results</b>\n\n{chunks[0]}"
     reroll_markup = _build_reroll_markup(drop, new_winners)
 
-    # Update main giveaway card if it exists
-    if drop.card_chat_id is not None and drop.card_message_id is not None:
+    # Update all posted giveaway cards across channels/groups & DM
+    post_targets = [(cid, mid) for cid, mid, _ in await repo.list_airdrop_post_targets(drop.id)]
+    edited_targets: set[tuple[int, int]] = set()
+    cb_target = (callback.message.chat.id, callback.message.message_id) if callback.message else None
+    has_banner = bool(str(getattr(drop, "banner_file_id", None) or "").strip())
+    for cid, mid in ((drop.card_chat_id, drop.card_message_id), *post_targets):
+        if cid is None or mid is None or (cid, mid) in edited_targets:
+            continue
+        edited_targets.add((cid, mid))
         with suppress(TelegramAPIError):
-            if str(getattr(drop, "banner_file_id", None) or "").strip():
+            if has_banner:
                 await callback.bot.edit_message_caption(
-                    chat_id=drop.card_chat_id,
-                    message_id=drop.card_message_id,
+                    chat_id=cid,
+                    message_id=mid,
                     caption=_safe_caption_html(reroll_text, 1024),
-                    reply_markup=reroll_markup if drop.card_chat_id == drop.creator_id else None,
+                    reply_markup=reroll_markup if cid == drop.creator_id else None,
                 )
             else:
                 await callback.bot.edit_message_text(
-                    chat_id=drop.card_chat_id,
-                    message_id=drop.card_message_id,
+                    chat_id=cid,
+                    message_id=mid,
                     text=reroll_text,
-                    reply_markup=reroll_markup if drop.card_chat_id == drop.creator_id else None,
+                    reply_markup=reroll_markup if cid == drop.creator_id else None,
                     link_preview_options=_NO_LINK_PREVIEW,
                 )
 
-    if callback.message:
+    if callback.message and cb_target not in edited_targets:
         with suppress(TelegramAPIError):
             await callback.message.edit_text(reroll_text, reply_markup=reroll_markup, link_preview_options=_NO_LINK_PREVIEW)
 
@@ -4690,25 +4826,32 @@ async def cb_airdrop_reroll_one(callback: CallbackQuery, session: AsyncSession) 
     reroll_text = f"🔄 <b>Updated Winners (1 Slot Rerolled)</b>\n\n{chunks[0]}"
     reroll_markup = _build_reroll_markup(drop, new_winners)
 
-    if drop.card_chat_id is not None and drop.card_message_id is not None:
+    post_targets = [(cid, mid) for cid, mid, _ in await repo.list_airdrop_post_targets(drop.id)]
+    edited_targets: set[tuple[int, int]] = set()
+    cb_target = (callback.message.chat.id, callback.message.message_id) if callback.message else None
+    has_banner = bool(str(getattr(drop, "banner_file_id", None) or "").strip())
+    for cid, mid in ((drop.card_chat_id, drop.card_message_id), *post_targets):
+        if cid is None or mid is None or (cid, mid) in edited_targets:
+            continue
+        edited_targets.add((cid, mid))
         with suppress(TelegramAPIError):
-            if str(getattr(drop, "banner_file_id", None) or "").strip():
+            if has_banner:
                 await callback.bot.edit_message_caption(
-                    chat_id=drop.card_chat_id,
-                    message_id=drop.card_message_id,
+                    chat_id=cid,
+                    message_id=mid,
                     caption=_safe_caption_html(reroll_text, 1024),
-                    reply_markup=reroll_markup if drop.card_chat_id == drop.creator_id else None,
+                    reply_markup=reroll_markup if cid == drop.creator_id else None,
                 )
             else:
                 await callback.bot.edit_message_text(
-                    chat_id=drop.card_chat_id,
-                    message_id=drop.card_message_id,
+                    chat_id=cid,
+                    message_id=mid,
                     text=reroll_text,
-                    reply_markup=reroll_markup if drop.card_chat_id == drop.creator_id else None,
+                    reply_markup=reroll_markup if cid == drop.creator_id else None,
                     link_preview_options=_NO_LINK_PREVIEW,
                 )
 
-    if callback.message:
+    if callback.message and cb_target not in edited_targets:
         with suppress(TelegramAPIError):
             await callback.message.edit_text(
                 reroll_text,
@@ -4767,6 +4910,18 @@ async def cb_airdrop_post_to_group(callback: CallbackQuery, session: AsyncSessio
         await callback.answer("Only the creator can post this giveaway.", show_alert=True)
         return
 
+    existing_posts = await repo.list_airdrop_post_targets(drop.id)
+    posted_ids = {cid for cid, _, _ in existing_posts}
+    if group_id in posted_ids:
+        await callback.answer("Already posted in that channel/group!", show_alert=True)
+        return
+    if len(posted_ids) >= MAX_AIRDROP_POST_TARGETS:
+        await callback.answer(
+            f"Maximum of {MAX_AIRDROP_POST_TARGETS} channels/groups already posted.",
+            show_alert=True,
+        )
+        return
+
     ok_chat_id, _, _, err_html = await _resolve_required_chat(
         callback.bot, group_id, host_user_id=callback.from_user.id
     )
@@ -4790,13 +4945,21 @@ async def cb_airdrop_post_to_group(callback: CallbackQuery, session: AsyncSessio
         await callback.answer(f"Could not post to group: {str(exc)[:120]}", show_alert=True)
         return
 
+    posted_ids.add(posted.chat.id)
     _AIRDROP_LAST_CARD_REFRESH[drop.code] = time.monotonic()
     _AIRDROP_LAST_RENDERED[drop.code] = text
-    await repo.set_airdrop_card_target(
+    await repo.upsert_airdrop_post_target(
         drop.id,
-        card_chat_id=posted.chat.id,
-        card_message_id=posted.message_id,
+        posted.chat.id,
+        posted.message_id,
+        title=posted.chat.title or getattr(posted.chat, "username", None),
     )
+    if drop.card_chat_id is None or drop.card_chat_id == drop.creator_id:
+        await repo.set_airdrop_card_target(
+            drop.id,
+            card_chat_id=posted.chat.id,
+            card_message_id=posted.message_id,
+        )
     auto_locked_note = ""
     should_broadcast = False
     if drop.required_chat_id is None:
@@ -4817,17 +4980,29 @@ async def cb_airdrop_post_to_group(callback: CallbackQuery, session: AsyncSessio
         _spawn_airdrop_broadcast(callback.bot, drop.id)
 
     dur_label = _format_duration_label(drop.duration_sec)
+    count_now = len(posted_ids)
+    owned_groups = await _get_owned_groups(callback.bot, session, callback.from_user.id)
+    next_markup = (
+        _build_airdrop_post_markup(code, owned_groups, posted_ids)
+        if count_now < MAX_AIRDROP_POST_TARGETS
+        else None
+    )
+    more_line = (
+        f"\n\nTap another channel/group below to post to more (<b>{count_now}/{MAX_AIRDROP_POST_TARGETS}</b> posted)."
+        if count_now < MAX_AIRDROP_POST_TARGETS
+        else f"\n\n✅ Reached the <b>{MAX_AIRDROP_POST_TARGETS}/{MAX_AIRDROP_POST_TARGETS}</b> posted channels/groups limit."
+    )
     if callback.message:
         try:
             await callback.message.edit_text(
-                f"✅ Posted the <b>Timed Raffle Airdrop</b> card for <b>{html.escape(drop.gift_label)}</b> "
-                f"in <b>{html.escape(posted.chat.title or 'the group')}</b>!{auto_locked_note}\n"
-                f"<i>When the {dur_label} timer ends, I'll draw {drop.total_slots} random winner(s), close the button, "
-                f"post the winners list, and DM results to every entrant.</i>"
+                f"✅ Posted the <b>Giveaway</b> card for <b>{html.escape(drop.gift_label)}</b> "
+                f"in <b>{html.escape(posted.chat.title or 'the group')}</b>! (<b>{count_now}/{MAX_AIRDROP_POST_TARGETS}</b>){auto_locked_note}\n"
+                f"<i>All posted cards stay synced for entries &amp; {dur_label} timer, and update automatically with {drop.total_slots} winner(s).</i>{more_line}",
+                reply_markup=next_markup,
             )
         except TelegramAPIError:
             pass
-    await callback.answer("Raffle airdrop posted!")
+    await callback.answer(f"Giveaway posted ({count_now}/{MAX_AIRDROP_POST_TARGETS})!")
 
 
 @router.callback_query(F.data.startswith("adchan:"))
@@ -4848,11 +5023,22 @@ async def cb_airdrop_post_to_channel(callback: CallbackQuery, session: AsyncSess
         await callback.answer("Only the creator can post this airdrop.", show_alert=True)
         return
 
+    existing_posts = await repo.list_airdrop_post_targets(drop.id)
+    posted_ids = {cid for cid, _, _ in existing_posts}
+    if len(posted_ids) >= MAX_AIRDROP_POST_TARGETS:
+        await callback.answer(
+            f"Maximum of {MAX_AIRDROP_POST_TARGETS}/{MAX_AIRDROP_POST_TARGETS} channels/groups already posted.",
+            show_alert=True,
+        )
+        return
+
+    remaining = MAX_AIRDROP_POST_TARGETS - len(posted_ids)
     _clear_other_wizards(callback.from_user.id, keep="airdrop_post")
     AIRDROP_POST_WIZARD[callback.from_user.id] = code
     sent = await callback.message.answer(
-        f"📢 <b>Post Raffle Airdrop to Channel / Group</b>\n\n"
-        f"Send your channel or group's <code>@username</code> (or ID like <code>-100...</code>), "
+        f"📢 <b>Post Giveaway to Channel / Group ({len(posted_ids)}/{MAX_AIRDROP_POST_TARGETS} posted)</b>\n\n"
+        f"Send 1 or up to <b>{remaining}</b> channel/group <code>@username</code>s (separated by space or new line), "
+        f"public <code>t.me/</code> links, chat IDs (like <code>-100...</code>), "
         f"or <b>forward</b> any post from it here.\n\n"
         f"<i>Required: <b>you must be an admin/owner</b> there, and <b>I must be added</b> (as admin with Post Messages permission in channels).</i>\n"
         f"<i>Type /cancel to stop.</i>"
