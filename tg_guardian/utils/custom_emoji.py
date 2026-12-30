@@ -23,7 +23,7 @@ from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 logger = logging.getLogger("elitemoderationbot.emoji")
 
-# Exact mapping of all 44 bot emojis -> Telegram custom emoji IDs.
+# Exact mapping of all 50 bot emojis -> Telegram custom emoji IDs.
 # Telegram renders <tg-emoji emoji-id="ID">emoji</tg-emoji> automatically
 # when the bot owner has Telegram Premium (or a Fragment collectible username),
 # and falls back to the standard emoji otherwise.
@@ -76,6 +76,13 @@ CUSTOM_EMOJI_MAP: dict[str, str] = {
     "🍾": "5370900768796711127",
     "💍": "5402100905883488232",
     "💎": "5471952986970267163",
+    # Giveaways UI & Owner History (45–50)
+    "🎟": "5377599075237502153",
+    "📊": "5431577498364158238",
+    "➕": "5226945370684140473",
+    "🪙": "5379600444098093058",
+    "📜": "5956561916573782596",
+    "🟢": "5416081784641168838",
 }
 
 # Build variant lookup table so emojis match with or without VS16 (\ufe0f).
