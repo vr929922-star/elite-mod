@@ -9,6 +9,7 @@ import secrets
 import time
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command
@@ -42,6 +43,7 @@ from modules.giveaway.daily_stars import (
     utc_day_key,
 )
 from modules.giveaway.service import (
+    GiveawayEvent,
     format_short,
     giveaway_service,
     owner_end_keyboard,
@@ -688,6 +690,11 @@ def _format_daily_confirm_step(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
+                    text="✨ Preview Post", callback_data=f"sd:preview:{group_id}"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
                     text="🚀 Start 1-Day Race (Free)", callback_data=f"sd:confirm:{group_id}"
                 ),
             ],
@@ -910,6 +917,9 @@ def _giveaway_prize_keyboard(group_id: int) -> InlineKeyboardMarkup:
 def _giveaway_confirm_keyboard(group_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✨ Preview Post", callback_data=f"gw:preview:{group_id}"),
+            ],
             [
                 InlineKeyboardButton(text="🚀 Launch Giveaway", callback_data=f"gw:launch:{group_id}"),
             ],
@@ -1206,6 +1216,70 @@ async def cb_giveaway_wizard(callback: CallbackQuery, session: AsyncSession) -> 
         await callback.answer()
         return
 
+    if action == "step_confirm":
+        wiz["step"] = "confirm"
+        mode_label = "⏳ Staying Still (Hold the Lead)" if wiz.get("mode") == "still" else "🏁 Chat Race (Most Messages)"
+        dur_label = format_short(int(wiz.get("duration_sec", 120)))
+        await callback.message.edit_text(
+            f"🚀 <b>Confirm &amp; Launch Giveaway</b>\n\n"
+            f"• <b>Connected:</b> {group_display}\n"
+            f"• <b>Mode:</b> {mode_label}\n"
+            f"• <b>Duration:</b> {dur_label}\n"
+            f"• <b>Prize:</b> {html.escape(str(wiz.get('prize', '300 stars')))}\n\n"
+            f"📢 <i>When launched, the bot will broadcast and <b>PIN</b> the banner in {group_display}.</i>\n"
+            f"<i>Admins and owners will not be counted.</i>",
+            reply_markup=_giveaway_confirm_keyboard(group_id),
+        )
+        await callback.answer()
+        return
+
+    if action == "preview":
+        mode = str(wiz.get("mode", "still"))
+        dur_sec = int(wiz.get("duration_sec", 120))
+        prize = str(wiz.get("prize", "300 stars"))
+        preview_ev = GiveawayEvent(
+            event_id="preview",
+            group_id=group_id,
+            mode=mode,
+            prize=prize,
+            duration_sec=dur_sec,
+            ends_at=time.time() + dur_sec,
+            started_by=user_id,
+            race_counts={} if mode == "race" else None,
+        )
+        await callback.message.edit_text(
+            render_banner(preview_ev),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="End Event (Owner)",
+                            callback_data=f"gw:preview_noop:{group_id}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="🚀 Launch Giveaway",
+                            callback_data=f"gw:launch:{group_id}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="« Back to Review",
+                            callback_data=f"gw:step_confirm:{group_id}",
+                        ),
+                        InlineKeyboardButton(text="Cancel", callback_data="gw:cancel"),
+                    ],
+                ]
+            ),
+        )
+        await callback.answer("Preview — this is how your group post will look!")
+        return
+
+    if action == "preview_noop":
+        await callback.answer("Preview only — tap 🚀 Launch Giveaway below to publish!", show_alert=True)
+        return
+
     if action == "launch":
         if not target_group:
             await callback.answer("Group not found.", show_alert=True)
@@ -1477,6 +1551,39 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
         text, markup = _format_daily_confirm_step(group_display, wiz)
         await callback.message.edit_text(text, reply_markup=markup)
         await callback.answer()
+        return
+
+    if action == "preview":
+        top_n = int(wiz["top_n"])  # type: ignore[arg-type]
+        gift_label = str(wiz["gift_label"])[:64]
+        end_dt = datetime.now(timezone.utc) + timedelta(seconds=DAILY_RACE_DURATION_SEC)
+        prize_txt = f"{html.escape(gift_label)} × Top {top_n} Chatter" + (
+            "s" if top_n != 1 else ""
+        )
+        await callback.message.edit_text(
+            f"🏁 <b>Daily Race Started! (24 Hours)</b>\n\n"
+            f"🎁 <b>Prize:</b> {prize_txt}\n"
+            f"⏳ <b>Ends:</b> In 24 hours ({end_dt.strftime('%b %d at %H:%M UTC')})\n\n"
+            f"<i>Keep chatting to climb the leaderboard! Admins and owners are excluded.</i>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🚀 Start 1-Day Race (Free)",
+                            callback_data=f"sd:confirm:{group_id}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="« Back to Review",
+                            callback_data=f"sd:review:{group_id}",
+                        ),
+                        InlineKeyboardButton(text="Cancel", callback_data="sd:cancel"),
+                    ],
+                ]
+            ),
+        )
+        await callback.answer("Preview — this is how your race announcement will look!")
         return
 
     if action == "confirm":
@@ -2283,6 +2390,10 @@ def _airdrop_payment_prompt(
         "• <b>Delivery:</b> <i>Host delivers prize directly</i>\n"
         "• <b>Cost:</b> <b>Free (0⭐)</b>\n\n"
     )
+    preview_btn = InlineKeyboardButton(
+        text="✨ Preview Giveaway",
+        callback_data="ad:preview",
+    )
     cta_btn = InlineKeyboardButton(
         text="🚀 Launch Free Giveaway",
         callback_data="ad:dispatch",
@@ -2344,6 +2455,7 @@ def _airdrop_payment_prompt(
     )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
+            [preview_btn],
             [cta_btn],
             *addon_rows,
             [
@@ -2356,6 +2468,85 @@ def _airdrop_payment_prompt(
         ]
     )
     return text, markup
+
+
+def _build_airdrop_preview_drop(wiz: dict[str, object], user) -> SimpleNamespace:
+    slots = max(1, min(MAX_SENDGIFT_RECIPIENTS, int(wiz.get("total_slots", 10))))
+    duration_sec = max(
+        MIN_AIRDROP_DURATION_SEC,
+        min(MAX_AIRDROP_DURATION_SEC, int(wiz.get("duration_sec", 300))),
+    )
+    extras = _parse_extra_required_chats(wiz.get("extra_required_chats"))
+    extra_json = json.dumps(extras, ensure_ascii=False) if extras else None
+    host_name = str(wiz.get("host_name") or _default_user_host_name(user)).strip()[:64] or None
+    banner_id = str(wiz.get("banner_file_id") or "").strip() or None
+    return SimpleNamespace(
+        code="PREVIEW",
+        creator_id=getattr(user, "id", 0),
+        creator_username=getattr(user, "username", None),
+        host_name=host_name,
+        gift_label=str(wiz.get("gift_label", "⭐ 250 Stars")),
+        total_slots=slots,
+        claimed_slots=0,
+        duration_sec=duration_sec,
+        ends_at=datetime.now(timezone.utc) + timedelta(seconds=duration_sec),
+        required_chat_id=wiz.get("required_chat_id"),
+        required_chat_title=wiz.get("required_chat_title"),
+        required_chat_url=wiz.get("required_chat_url"),
+        extra_required_chats=extra_json,
+        ref_bonus_max=max(0, min(50, int(wiz.get("ref_bonus_max", 0) or 0))),
+        banner_file_id=banner_id,
+        is_active=True,
+    )
+
+
+def _build_airdrop_preview_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎉 Enter the Giveaway",
+                    callback_data="ad:preview_entry",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🚀 Launch Free Giveaway",
+                    callback_data="ad:dispatch",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="« Back to Review", callback_data="ad:step_ready"),
+                InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
+            ],
+        ]
+    )
+
+
+async def _edit_or_replace_wizard_msg(
+    callback: CallbackQuery,
+    user_id: int,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None,
+) -> None:
+    if not callback.message:
+        return
+    if getattr(callback.message, "photo", None):
+        with suppress(TelegramAPIError):
+            await callback.message.delete()
+        sent = await callback.bot.send_message(
+            chat_id=callback.message.chat.id,
+            text=text,
+            reply_markup=reply_markup,
+            link_preview_options=_NO_LINK_PREVIEW,
+        )
+        _track_msg(user_id, sent.message_id)
+        return
+    await callback.message.edit_text(
+        text,
+        reply_markup=reply_markup,
+        link_preview_options=_NO_LINK_PREVIEW,
+    )
 
 
 async def _resolve_extra_join_chat(
@@ -3029,8 +3220,9 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
 
     if action == "step_host":
         wiz["step"] = "host"
+        wiz.pop("in_preview", None)
         text, markup = _airdrop_host_prompt(wiz, fallback_user=callback.from_user)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer()
         return
 
@@ -3039,23 +3231,25 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             wiz["host_name"] = default_host
         wiz["step"] = "comment"
         text, markup = _airdrop_comment_prompt(wiz)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer()
         return
 
     if action == "step_cmt":
         wiz["step"] = "comment"
         text, markup = _airdrop_comment_prompt(wiz)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer()
         return
 
     if action == "cmt":
         if arg == "yes":
             wiz["step"] = "comment_text"
-            await callback.message.edit_text(
+            await _edit_or_replace_wizard_msg(
+                callback,
+                user_id,
                 f"✍️ Send your <b>giveaway winner note</b> now (max {MAX_GIFT_COMMENT_LEN} chars):",
-                reply_markup=InlineKeyboardMarkup(
+                InlineKeyboardMarkup(
                     inline_keyboard=[
                         [InlineKeyboardButton(text="Not Required", callback_data="ad:cmt:no")],
                         [InlineKeyboardButton(text="Cancel", callback_data="ad:cancel")],
@@ -3067,23 +3261,27 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         wiz["comment"] = ""
         wiz["step"] = "required_chat"
         text, markup = _airdrop_required_chat_prompt(wiz)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer()
         return
 
     if action == "step_req":
         wiz["step"] = "required_chat"
+        wiz.pop("in_preview", None)
         text, markup = _airdrop_required_chat_prompt(wiz)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer()
         return
 
     if action == "step_banner":
         wiz["step"] = "banner"
-        await callback.message.edit_text(
+        wiz.pop("in_preview", None)
+        await _edit_or_replace_wizard_msg(
+            callback,
+            user_id,
             "✨ <b>Custom Giveaway Banner (Optional)</b>\n\n"
             "Send a <b>photo</b> to display above your giveaway post, or tap <b>No Banner / Not Needed</b> below:",
-            reply_markup=InlineKeyboardMarkup(
+            InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text="No Banner / Not Needed", callback_data="ad:banner:skip")],
                     [InlineKeyboardButton(text="« Back to Review", callback_data="ad:step_ready")],
@@ -3096,16 +3294,18 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
     if action == "banner" and arg == "skip":
         wiz["banner_file_id"] = None
         wiz["step"] = "ready"
+        wiz.pop("in_preview", None)
         text, markup = _airdrop_payment_prompt(wiz, user_id=user_id)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer("No banner selected.")
         return
 
     if action == "clr_banner":
         wiz["banner_file_id"] = None
         wiz["step"] = "ready"
+        wiz.pop("in_preview", None)
         text, markup = _airdrop_payment_prompt(wiz, user_id=user_id)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer("Banner removed.")
         return
 
@@ -3122,12 +3322,15 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             await callback.answer(f"Maximum of {1 + MAX_EXTRA_JOIN_CHATS} join gates allowed.", show_alert=True)
             return
         wiz["step"] = "extra_required_chat"
-        await callback.message.edit_text(
+        wiz.pop("in_preview", None)
+        await _edit_or_replace_wizard_msg(
+            callback,
+            user_id,
             f"✨ <b>Add Extra Join Gate ({1 + len(extras) + 1}/{1 + MAX_EXTRA_JOIN_CHATS})</b>\n\n"
             f"Send the extra channel/group's <code>@username</code>, public <code>t.me/</code> link, "
             f"chat ID (<code>-100...</code>), or <b>forward</b> any post from it.\n\n"
             f"<i>I must be added there (as admin for channels) so I can verify member joins.</i>",
-            reply_markup=InlineKeyboardMarkup(
+            InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
                         InlineKeyboardButton(text="« Back to Review", callback_data="ad:step_ready"),
@@ -3142,8 +3345,9 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
     if action == "clr_gates":
         wiz["extra_required_chats"] = []
         wiz["step"] = "ready"
+        wiz.pop("in_preview", None)
         text, markup = _airdrop_payment_prompt(wiz, user_id=user_id)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer("Extra join gates cleared.")
         return
 
@@ -3156,16 +3360,48 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
             nxt = _REF_BONUS_OPTIONS[1]
         wiz["ref_bonus_max"] = nxt
         wiz["step"] = "ready"
+        wiz.pop("in_preview", None)
         text, markup = _airdrop_payment_prompt(wiz, user_id=user_id)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer(f"Ref bonus set to max {nxt}" if nxt > 0 else "Ref bonus disabled.")
         return
 
     if action == "step_ready":
         wiz["step"] = "ready"
+        wiz.pop("in_preview", None)
         text, markup = _airdrop_payment_prompt(wiz, user_id=user_id)
-        await callback.message.edit_text(text, reply_markup=markup)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
         await callback.answer()
+        return
+
+    if action == "preview":
+        wiz["step"] = "preview"
+        wiz["in_preview"] = True
+        preview_drop = _build_airdrop_preview_drop(wiz, callback.from_user)
+        bot_username = await _get_bot_username(callback.bot)
+        card_text, _ = _build_airdrop_card(preview_drop, [], bot_username=bot_username)
+        preview_markup = _build_airdrop_preview_markup()
+        if preview_drop.banner_file_id:
+            with suppress(TelegramAPIError):
+                await callback.message.delete()
+            sent_preview = await _send_airdrop_card_message(
+                callback.bot,
+                callback.message.chat.id,
+                preview_drop,
+                card_text,
+                preview_markup,
+            )
+            _track_msg(user_id, sent_preview.message_id)
+        else:
+            await _edit_or_replace_wizard_msg(callback, user_id, card_text, preview_markup)
+        await callback.answer("Preview — this is how your giveaway will look!")
+        return
+
+    if action == "preview_entry":
+        await callback.answer(
+            "Preview only — tap 🚀 Launch Free Giveaway below to publish!",
+            show_alert=True,
+        )
         return
 
     if action == "dispatch":
@@ -3286,7 +3522,11 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         bcast_line = (
             f"📢 <b>Auto-Broadcast Started:</b> Sharing inside the bot so users can join <b>{html.escape(req_title or str(req_id))}</b> and enter!\n\n"
         )
+        was_preview = bool(wiz.get("in_preview"))
         AIRDROP_WIZARD.pop(user_id, None)
+        if was_preview:
+            with suppress(TelegramAPIError):
+                await callback.message.delete()
 
         post_rows: list[list[InlineKeyboardButton]] = []
         for grp, _ in owned_groups[:4]:

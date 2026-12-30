@@ -262,17 +262,18 @@ interface BroadcastWizardState {
 }
 
 function buildAirdropCardText(drop: AirdropDraft, nowMs: number): string {
-  const badge = extractGiftEmoji(drop.giftLabel);
   const remSec = Math.max(0, Math.ceil((drop.endsAt - nowMs) / 1000));
   const timeLeft = remSec <= 0 ? 'Ending now' : formatAirdropDuration(remSec);
   const condLine = drop.mustJoinChat ? `Join ${drop.mustJoinChat}` : 'Open to everyone';
+  const prizeDisplay =
+    drop.totalGifts > 1 ? `${drop.totalGifts}× ${drop.giftLabel}` : drop.giftLabel;
   return (
-    `**${drop.totalGifts}x ${badge} airdrop**\n\n` +
+    `**🎉(     ${prizeDisplay}     )🎉**\n\n` +
     `Host - ${drop.hostName}\n\n` +
-    `Airdrop condition : ${condLine}\n\n` +
+    `Condition : ${condLine}\n\n` +
     `Entries - ${drop.entrants.length}\n\n` +
-    `Airdrop ends in - ${timeLeft}\n\n` +
-    `Click the link below to join the airdrop 👇🏻`
+    `Giveaway ends in - ${timeLeft}\n\n` +
+    `Click the button below to enter the giveaway 👇`
   );
 }
 
@@ -1354,10 +1355,10 @@ export default function TelegramBotPreview() {
         return;
       }
 
-      if (action === 'req') {
+      if (action === 'req' || action === 'step_ready') {
         const cur = airdropWizard;
         if (!cur) return;
-        const mustJoin = arg === 'skip' ? null : cur.mustJoinChat;
+        const mustJoin = action === 'req' && arg === 'skip' ? null : cur.mustJoinChat;
         const next: AirdropWizardState = { ...cur, mustJoinChat: mustJoin, step: 'ready' };
         setAirdropWizard(next);
         editAdMsg(
@@ -1368,9 +1369,47 @@ export default function TelegramBotPreview() {
             `• **Condition:** ${next.mustJoinChat ? `Join ${next.mustJoinChat}` : 'Open to everyone'}\n` +
             `• **Cost:** **100% Free (Host delivers)**`,
           [
+            [{ label: '✨ Preview Giveaway', callbackData: 'drop:preview' }],
             [{ label: '🚀 Launch Free Giveaway', callbackData: 'drop:launch' }],
             [{ label: 'Cancel', callbackData: 'drop:cancel' }],
           ]
+        );
+        return;
+      }
+
+      if (action === 'preview') {
+        const cur = airdropWizard;
+        if (!cur) return;
+        const now = Date.now();
+        const previewDraft: AirdropDraft = {
+          code: 'PREVIEW',
+          creatorId: activeSender.id,
+          hostName: cur.hostName || defaultHost,
+          durationSec: cur.durationSec,
+          endsAt: now + cur.durationSec * 1000,
+          totalGifts: cur.totalSlots,
+          giftLabel: cur.giftLabel,
+          mustJoinChat: cur.mustJoinChat,
+          broadcastEnabled: true,
+          lastCardUpdateAt: now,
+          entrants: [],
+          status: 'active',
+        };
+        editAdMsg(buildAirdropCardText(previewDraft, now), [
+          [{ label: '🎉 Enter the Giveaway', callbackData: 'drop:preview_entry' }],
+          [{ label: '🚀 Launch Free Giveaway', callbackData: 'drop:launch' }],
+          [
+            { label: '« Back to Review', callbackData: 'drop:step_ready' },
+            { label: 'Cancel', callbackData: 'drop:cancel' },
+          ],
+        ]);
+        return;
+      }
+
+      if (action === 'preview_entry') {
+        botReply(
+          BOT_DM_ID,
+          'ℹ️ **Preview Only** — Tap **🚀 Launch Free Giveaway** above to post this giveaway live.'
         );
         return;
       }
@@ -1629,6 +1668,27 @@ export default function TelegramBotPreview() {
         return;
       }
 
+      if (action === 'preview') {
+        const now = Date.now();
+        const endsAt = now + DAILY_RACE_DURATION_MS;
+        editMsg(
+          `🏁 **Daily Race Started! (24 Hours)**\n` +
+            `📌 _Pinned in group_\n\n` +
+            `🎁 **Prize:** **${wiz.giftLabel}** × Top **${wiz.topN}** Chatters\n` +
+            `⏳ **Ends:** 24 hours from now (${formatRaceTimeLeft(endsAt, now)})\n` +
+            `💬 Keep chatting to climb the leaderboard!\n` +
+            `_Admins and owners are excluded._`,
+          [
+            [{ label: '🚀 Launch Free 24h Race', callbackData: `sd:confirm:${gid}` }],
+            [
+              { label: '« Back to Review', callbackData: `sd:review:${gid}` },
+              { label: 'Cancel', callbackData: 'sd:cancel' },
+            ],
+          ]
+        );
+        return;
+      }
+
       if (action === 'confirm') {
         const now = Date.now();
         const endsAt = now + DAILY_RACE_DURATION_MS;
@@ -1746,6 +1806,7 @@ export default function TelegramBotPreview() {
         `**Duration:** **24 hours** from launch _(auto-announces winners)_\n` +
         `**Cost:** **100% Free (Host delivers)**`,
       buttons: [
+        [{ label: '✨ Preview Post', callbackData: `sd:preview:${wiz.groupId}` }],
         [{ label: '🚀 Launch Free 24h Race', callbackData: `sd:confirm:${wiz.groupId}` }],
         [
           { label: '« Back', callbackData: `sd:step_cmt:${wiz.groupId}` },
@@ -2510,6 +2571,7 @@ export default function TelegramBotPreview() {
             `• **Cost:** **100% Free (Host delivers)**`,
           msgId,
           [
+            [{ label: '✨ Preview Giveaway', callbackData: 'drop:preview' }],
             [{ label: '🚀 Launch Free Giveaway', callbackData: 'drop:launch' }],
             [{ label: 'Cancel', callbackData: 'drop:cancel' }],
           ]
