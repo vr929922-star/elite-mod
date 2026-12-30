@@ -13,7 +13,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from handlers import group_events as group_events_mod  # noqa: E402
-from handlers.giveaway import _calculate_sendgifts_pricing  # noqa: E402
 from modules.giveaway import daily_stars as daily_stars_mod  # noqa: E402
 from modules.giveaway.daily_stars import (  # noqa: E402
     DAILY_RACE_DURATION_SEC,
@@ -23,6 +22,7 @@ from modules.giveaway.daily_stars import (  # noqa: E402
 )
 from modules.giveaway.service import GiveawayService, render_banner  # noqa: E402
 from services.duration_parser import parse_duration  # noqa: E402
+from utils.rank_cards import render_user_stats_card_png  # noqa: E402
 
 
 def test_parse_duration_accepts_giveaway_windows() -> None:
@@ -33,13 +33,18 @@ def test_parse_duration_accepts_giveaway_windows() -> None:
     assert parse_duration("abc") is None
 
 
-def test_sendgifts_pricing_tiers(monkeypatch) -> None:
-    monkeypatch.setattr("handlers.giveaway._is_bot_owner", lambda uid: uid == 999)
-    assert _calculate_sendgifts_pricing(50, user_id=101) == (0, 50)
-    assert _calculate_sendgifts_pricing(99, user_id=101) == (0, 99)
-    assert _calculate_sendgifts_pricing(100, user_id=101) == (10, 110)
-    assert _calculate_sendgifts_pricing(250, user_id=101) == (25, 275)
-    assert _calculate_sendgifts_pricing(500, user_id=999) == (0, 500)
+def test_free_host_stats_card_png_renders() -> None:
+    png = render_user_stats_card_png(
+        user_id=999,
+        first_name="EliteHost",
+        username="elitehost",
+        airdrops_hosted=4,
+        active_airdrops=1,
+        total_airdrop_entries=128,
+        winners_picked=10,
+    )
+    assert png.startswith(b"\x89PNG")
+    assert len(png) > 1000
 
 
 def test_hold_still_lead_swap_and_winner() -> None:
@@ -310,16 +315,17 @@ def test_airdrop_custom_time_card_ui_and_30s_refresh(monkeypatch) -> None:
         is_active=True,
     )
     text, markup = gw_mod._build_airdrop_card(drop, [], bot_username="elitemoderationbot")
-    assert "<b>15x 🧸 airdrop</b>" in text
+    assert "<b>🎉(     15× 🧸     )🎉</b>" in text
     assert "Host - Com Worldwide" in text
-    assert "Airdrop condition : Join @comworldwide" in text
+    assert "Condition : Join @comworldwide" in text
     assert "Entries - 7" in text
-    assert "Airdrop ends in -" in text
-    assert "Click the link below to join the airdrop 👇🏻" in text
+    assert "Giveaway ends in -" in text
+    assert "Click the button below to enter the giveaway 👇" in text
     assert markup is not None
     flat_btns = [btn for row in markup.inline_keyboard for btn in row]
-    enter_btn = next(b for b in flat_btns if b.text == "Enter the Airdrop")
-    assert enter_btn.url == "https://t.me/elitemoderationbot?start=drop_abc123"
+    assert len(flat_btns) == 1
+    assert flat_btns[0].text == "🎉 Enter the Giveaway"
+    assert flat_btns[0].url == "https://t.me/elitemoderationbot?start=drop_abc123"
 
     async def _run() -> None:
         class _FakeRepo:

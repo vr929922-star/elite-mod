@@ -14,13 +14,13 @@ export const DEFAULT_GROUPS: GroupSettings[] = [
     groupTitle: 'Linux ARM64 Builders',
     groupUsername: 'linux_arm64_ops',
     memberCount: 1428,
-    starBalance: 250,
+    starBalance: 0,
   },
   {
     groupId: -1001920445510,
-    groupTitle: 'Star Giveaway Lounge',
-    groupUsername: 'star_giveaway_lounge',
+    groupTitle: 'Elite Giveaway Lounge',
+    groupUsername: 'elite_giveaway_lounge',
     memberCount: 684,
-    starBalance: 150,
+    starBalance: 0,
   },
 ];

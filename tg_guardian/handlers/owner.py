@@ -76,14 +76,14 @@ def _dashboard_nav_keyboard(active_tab: str = "giveaways") -> InlineKeyboardMark
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(text=_lbl("giveaways", "🎁 Live"), callback_data="owner:tab:giveaways"),
-            InlineKeyboardButton(text=_lbl("groups", "👥 Groups"), callback_data="owner:tab:groups"),
+            InlineKeyboardButton(text=_lbl("groups", "👤 Groups"), callback_data="owner:tab:groups"),
         ],
         [
             InlineKeyboardButton(text=_lbl("people", "👤 People"), callback_data="owner:tab:people"),
-            InlineKeyboardButton(text=_lbl("payments", "💰 Payments"), callback_data="owner:tab:payments"),
+            InlineKeyboardButton(text=_lbl("history", "📜 History"), callback_data="owner:tab:history"),
         ],
         [
-            InlineKeyboardButton(text="📣 Broadcast Update", callback_data="owner:broadcast"),
+            InlineKeyboardButton(text="📢 Broadcast Update", callback_data="owner:broadcast"),
             InlineKeyboardButton(text="🔄 Refresh", callback_data=f"owner:tab:{active_tab}"),
         ],
     ]
@@ -93,14 +93,14 @@ def _dashboard_nav_keyboard(active_tab: str = "giveaways") -> InlineKeyboardMark
 def _render_groups_tab(rows) -> tuple[str, InlineKeyboardMarkup]:
     if not rows:
         text = (
-            "👥 <b>Owner Dashboard — Connected Groups</b>\n\n"
+            "👤 <b>Owner Dashboard — Connected Groups</b>\n\n"
             "No groups connected yet.\n"
             "Add me as admin in a group to host daily races and live giveaways."
         )
         return text, _dashboard_nav_keyboard("groups")
 
     lines = [
-        "👥 <b>Owner Dashboard — Connected Groups</b>",
+        "👤 <b>Owner Dashboard — Connected Groups</b>",
         f"Total Groups: <b>{len(rows)}</b>\n",
     ]
     for idx, (group, cfg) in enumerate(rows, start=1):
@@ -110,12 +110,12 @@ def _render_groups_tab(rows) -> tuple[str, InlineKeyboardMarkup]:
         if live:
             status_parts.append("🎁 Live Event")
         if cfg.daily_giveaway_enabled:
-            status_parts.append("📅 24h Daily Race")
+            status_parts.append("⏳ 24h Daily Race")
         if not status_parts:
             status_parts.append("Idle")
         lines.append(
             f"{idx}. <b>{html.escape(group.title)}</b> ({handle_link})\n"
-            f"   • <b>ID:</b> <code>{group.group_id}</code> · <b>Vault:</b> {cfg.star_balance}⭐\n"
+            f"   • <b>ID:</b> <code>{group.group_id}</code>\n"
             f"   • <b>Activity:</b> {' · '.join(status_parts)}"
         )
     return "\n".join(lines), _dashboard_nav_keyboard("groups")
@@ -147,37 +147,25 @@ async def _render_people_tab(repo: GuardianRepository) -> tuple[str, InlineKeybo
     return "\n".join(lines), _dashboard_nav_keyboard("people")
 
 
-async def _render_payments_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
-    paid_count, total_stars, total_fees, refunded_count = await repo.get_payment_totals()
-    payments = await repo.list_recent_payments(limit=10)
-    airdrops = await repo.list_recent_airdrops(limit=5)
+async def _render_history_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
+    airdrops = await repo.list_recent_airdrops(limit=15)
 
     lines = [
-        "💰 <b>Owner Dashboard — Payments</b>",
-        f"Paid: <b>{paid_count}</b> · Volume: <b>{total_stars}⭐</b> · Fees: <b>{total_fees}⭐</b> · Refunded: <b>{refunded_count}</b>",
+        "📜 <b>Owner Dashboard — Giveaway History</b>",
+        f"Showing latest <b>{len(airdrops)}</b> giveaway(s)\n",
     ]
 
-    if airdrops:
-        lines.append("\n<b>Recent Airdrops:</b>")
-        for d in airdrops:
-            state = "Active" if d.is_active else "Ended"
-            lines.append(
-                f"• <code>{html.escape(d.code)}</code> — {html.escape(d.gift_label)} "
-                f"({d.claimed_slots}/{d.total_slots} · {state})"
-            )
-
-    if not payments:
-        lines.append("\nNo Star payments recorded yet.")
+    if not airdrops:
+        lines.append("<i>No giveaways recorded yet.</i>")
     else:
-        lines.append("\n<b>Latest Transactions:</b>")
-        for idx, p in enumerate(payments, start=1):
-            who = f"@{html.escape(p.username)}" if p.username else f"<code>{p.user_id}</code>"
-            fee_txt = f" (+{p.fee_stars}⭐ fee)" if p.fee_stars > 0 else ""
+        for idx, d in enumerate(airdrops, start=1):
+            state = "🟢 Active" if d.is_active else "🏁 Ended"
+            host = html.escape((getattr(d, "host_name", None) or d.creator_username or f"User {d.creator_id}")[:28])
             lines.append(
-                f"{idx}. <b>{html.escape(p.payment_type)}</b> · <b>{p.total_stars}⭐</b>{fee_txt} [{html.escape(p.status)}]\n"
-                f"   • {who} · {html.escape((p.details or '—')[:56])} <i>({_fmt_ts(p.created_at)})</i>"
+                f"{idx}. <code>{html.escape(d.code)}</code> — <b>{html.escape(d.gift_label)}</b> [{state}]\n"
+                f"   • Host: {host} · Entries: <b>{d.claimed_slots}</b> · Winners: <b>{d.total_slots}</b> <i>({_fmt_ts(d.created_at)})</i>"
             )
-    return "\n".join(lines), _dashboard_nav_keyboard("payments")
+    return "\n".join(lines), _dashboard_nav_keyboard("history")
 
 
 async def _render_giveaways_tab(repo: GuardianRepository) -> tuple[str, InlineKeyboardMarkup]:
@@ -192,7 +180,7 @@ async def _render_giveaways_tab(repo: GuardianRepository) -> tuple[str, InlineKe
         f"(<b>{len(active_airdrops)}</b> Raffles · <b>{len(active_events)}</b> Live Events · <b>{len(active_daily)}</b> Daily)",
     ]
 
-    lines.append("\n<b>🎟 Active Timed Raffle Airdrops:</b>")
+    lines.append("\n<b>🎁 Active Timed Giveaways:</b>")
     if not active_airdrops:
         lines.append("<i>None active right now.</i>")
     else:
@@ -223,7 +211,7 @@ async def _render_giveaways_tab(repo: GuardianRepository) -> tuple[str, InlineKe
                 f"   • Prize: {html.escape(str(ev.prize))} · Left: <b>{left_txt}</b>"
             )
 
-    lines.append("\n<b>📅 Active 24h Daily Races:</b>")
+    lines.append("\n<b>⏳ Active 24h Daily Races:</b>")
     if not active_daily:
         lines.append("<i>None active right now.</i>")
     else:
@@ -232,7 +220,7 @@ async def _render_giveaways_tab(repo: GuardianRepository) -> tuple[str, InlineKe
             sched = html.escape(format_race_remaining(cfg.daily_last_payout_day))
             lines.append(
                 f"{idx}. <b>{gname}</b> (<code>{grp.group_id}</code>)\n"
-                f"   • {html.escape(cfg.daily_gift_label)} × Top {cfg.daily_top_n} · Vault: {cfg.star_balance}⭐ · Ends: {sched}"
+                f"   • {html.escape(cfg.daily_gift_label)} × Top {cfg.daily_top_n} · Ends: {sched}"
             )
 
     return "\n".join(lines), _dashboard_nav_keyboard("giveaways")
@@ -243,8 +231,8 @@ async def _render_tab(repo: GuardianRepository, tab: str) -> tuple[str, InlineKe
         return await _render_giveaways_tab(repo)
     if tab == "people":
         return await _render_people_tab(repo)
-    if tab == "payments":
-        return await _render_payments_tab(repo)
+    if tab == "history":
+        return await _render_history_tab(repo)
     rows = await repo.list_groups_with_settings()
     return _render_groups_tab(rows)
 
@@ -257,13 +245,13 @@ def _broadcast_audience_keyboard(dm_count: int, all_count: int, group_count: int
                 callback_data="owner:bcast:dm_users",
             ),
             InlineKeyboardButton(
-                text=f"👥 Groups ({group_count})",
+                text=f"👤 Groups ({group_count})",
                 callback_data="owner:bcast:groups",
             ),
         ],
         [
             InlineKeyboardButton(
-                text=f"🌐 All Users ({all_count})",
+                text=f"📢 All Users ({all_count})",
                 callback_data="owner:bcast:users",
             ),
             InlineKeyboardButton(
@@ -272,8 +260,8 @@ def _broadcast_audience_keyboard(dm_count: int, all_count: int, group_count: int
             ),
         ],
         [
-            InlineKeyboardButton(text="✏️ Change Message", callback_data="owner:bcast:recompose"),
-            InlineKeyboardButton(text="❌ Cancel", callback_data="owner:bcast:cancel"),
+            InlineKeyboardButton(text="✍️ Change Message", callback_data="owner:bcast:recompose"),
+            InlineKeyboardButton(text="🚫 Cancel", callback_data="owner:bcast:cancel"),
         ],
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -306,7 +294,7 @@ async def _prompt_broadcast_audience(
     all_count = len(all_user_ids)
     grp_count = len(groups)
     text = (
-        "📣 <b>Confirm Owner Broadcast</b>\n\n"
+        "📢 <b>Confirm Owner Broadcast</b>\n\n"
         f"<b>Preview:</b> {html.escape(preview[:240])}\n\n"
         "Choose target audience:\n"
         f"• <b>Bot DM Users:</b> {dm_count} <i>(Members who opened /start in private — 100% reachable)</i>\n"
@@ -481,11 +469,11 @@ async def cmd_owner_broadcast(message: Message, session: AsyncSession) -> None:
 
     OWNER_BROADCAST_WIZARD[owner_id] = {"step": "compose"}
     await message.reply(
-        "📣 <b>Owner Broadcast</b>\n\n"
+        "📢 <b>Owner Broadcast</b>\n\n"
         "Send the update message you want to broadcast now.\n"
         "<i>Supports text, photos, videos, GIFs, or captions — or type /cancel.</i>",
         reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="❌ Cancel", callback_data="owner:bcast:cancel")]]
+            inline_keyboard=[[InlineKeyboardButton(text="🚫 Cancel", callback_data="owner:bcast:cancel")]]
         ),
     )
 
@@ -561,11 +549,11 @@ async def cb_owner_broadcast(callback: CallbackQuery) -> None:
     OWNER_BROADCAST_WIZARD[callback.from_user.id] = {"step": "compose"}
     if callback.message:
         await callback.message.answer(
-            "📣 <b>Owner Broadcast</b>\n\n"
+            "📢 <b>Owner Broadcast</b>\n\n"
             "Send the update message you want to broadcast now.\n"
             "<i>Supports text, photos, videos, GIFs, or captions — or type /cancel.</i>",
             reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text="❌ Cancel", callback_data="owner:bcast:cancel")]]
+                inline_keyboard=[[InlineKeyboardButton(text="🚫 Cancel", callback_data="owner:bcast:cancel")]]
             ),
         )
     await callback.answer()
@@ -592,11 +580,11 @@ async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) 
         if callback.message:
             with suppress(TelegramAPIError):
                 await callback.message.edit_text(
-                    "📣 <b>Send your updated broadcast message now:</b>\n"
+                    "📢 <b>Send your updated broadcast message now:</b>\n"
                     "<i>Supports text, photos, videos, GIFs, or captions — or type /cancel.</i>",
                     reply_markup=InlineKeyboardMarkup(
                         inline_keyboard=[
-                            [InlineKeyboardButton(text="❌ Cancel", callback_data="owner:bcast:cancel")]
+                            [InlineKeyboardButton(text="🚫 Cancel", callback_data="owner:bcast:cancel")]
                         ]
                     ),
                 )
@@ -697,7 +685,7 @@ async def cb_owner_tab(callback: CallbackQuery, session: AsyncSession) -> None:
         await callback.answer("Access denied. Bot owner only.", show_alert=True)
         return
     tab = (callback.data or "").split(":", 2)[2]
-    if tab not in {"giveaways", "groups", "people", "payments"}:
+    if tab not in {"giveaways", "groups", "people", "history"}:
         tab = "giveaways"
     repo = GuardianRepository(session)
     text, markup = await _render_tab(repo, tab)

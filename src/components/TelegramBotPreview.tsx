@@ -44,36 +44,26 @@ function isPrivilegedRole(role: UserRole): boolean {
   return role === 'owner' || role === 'admin';
 }
 
-const STAR_GIFT_PRESETS: Record<string, { label: string; cost: number }> = {
-  heart: { label: '❤️ Heart (15⭐)', cost: 15 },
-  teddy: { label: '🧸 Teddy (15⭐)', cost: 15 },
-  giftbox: { label: '🎁 Gift Box (25⭐)', cost: 25 },
-  rose: { label: '🌹 Rose (25⭐)', cost: 25 },
-  cake: { label: '🎂 Cake (50⭐)', cost: 50 },
-  bouquet: { label: '💐 Bouquet (50⭐)', cost: 50 },
-  rocket: { label: '🚀 Rocket (50⭐)', cost: 50 },
-  champagne: { label: '🍾 Champagne (50⭐)', cost: 50 },
-  trophy: { label: '🏆 Trophy (100⭐)', cost: 100 },
-  ring: { label: '💍 Ring (100⭐)', cost: 100 },
-  diamond: { label: '💎 Diamond (100⭐)', cost: 100 },
+const PRIZE_PRESETS: Record<string, { label: string }> = {
+  teddy: { label: '🧸 Teddy Gift' },
+  heart: { label: '❤️ Heart Gift' },
+  giftbox: { label: '🎁 Gift Box' },
+  rose: { label: '🌹 Rose Gift' },
+  cake: { label: '🎂 Cake Gift' },
+  rocket: { label: '🚀 Rocket Gift' },
+  trophy: { label: '🏆 Trophy Prize' },
+  diamond: { label: '💎 Diamond Prize' },
 };
 
-function resolveGiftSpec(raw: string): { label: string; cost: number; error?: string } {
+function resolvePrizeSpec(raw: string): { label: string } {
   const token = raw.trim().toLowerCase();
-  if (STAR_GIFT_PRESETS[token]) return STAR_GIFT_PRESETS[token];
-  if (/^\d+$/.test(token)) {
-    const cost = Number(token);
-    if (cost < 1 || cost > 100) {
-      return { label: '', cost, error: 'Gifts must cost between **1 and 100 Stars**.' };
-    }
-    return { label: `${cost}⭐ Star Gift`, cost };
-  }
-  return { label: `${raw.trim() || 'Teddy'} (15⭐)`, cost: 15 };
+  if (PRIZE_PRESETS[token]) return PRIZE_PRESETS[token];
+  return { label: raw.trim() || '🎁 Mystery Prize' };
 }
 
 const BOT_ID = 777000111;
 const BOT_OWNER_ID = SIM_USERS[0].id;
-const BOT_NAME = 'Elite Gifts & Giveaways';
+const BOT_NAME = 'Elite Giveaways';
 const BOT_USERNAME = 'elitemoderationbot';
 const EVENT_BANNER_URL = '/src/assets/images/elite_event_banner_1798362949438.jpg';
 const START_BANNER_URL = '/assets/aistudio/giftbot_opening_f66f0a52.mp4';
@@ -229,27 +219,16 @@ const GIVEAWAY_DM_COMMANDS = new Set([
   '/endgiveaway',
   '/daily',
   '/airdrop',
-  '/sendgifts',
+  '/endairdrop',
 ]);
 
 interface DailyWizardState {
   groupId: number;
   groupTitle: string;
-  step: 'winners' | 'gift' | 'comment' | 'comment_text' | 'deposit';
+  step: 'winners' | 'gift' | 'comment' | 'comment_text' | 'review';
   topN: number;
   giftLabel: string;
-  giftCost: number;
   comment: string;
-}
-
-interface SendGiftsWizardState {
-  step: 'recipients' | 'count' | 'gift' | 'comment' | 'comment_text' | 'targets' | 'ready';
-  recipientsCount: number;
-  giftsEach: number;
-  giftLabel: string;
-  giftCost: number;
-  comment: string;
-  targets: string[];
 }
 
 interface AirdropDraft {
@@ -260,7 +239,6 @@ interface AirdropDraft {
   endsAt: number;
   totalGifts: number;
   giftLabel: string;
-  giftCost: number;
   mustJoinChat: string | null;
   broadcastEnabled: boolean;
   cardMsgId?: number;
@@ -274,7 +252,6 @@ interface AirdropWizardState {
   totalSlots: number;
   durationSec: number;
   giftLabel: string;
-  giftCost: number;
   hostName: string;
   mustJoinChat: string | null;
 }
@@ -324,18 +301,6 @@ function buildAirdropEndedText(drop: AirdropDraft): string {
     `**Entries:** ${drop.entrants.length}\n` +
     `**Winners:** ${winnersLine}`
   );
-}
-
-interface PaymentEntry {
-  id: number;
-  userId: number;
-  username: string;
-  type: 'sendgifts' | 'airdrop' | 'daily_deposit';
-  subtotalStars: number;
-  feeStars: number;
-  totalStars: number;
-  status: 'paid' | 'refunded';
-  timestamp: number;
 }
 
 function formatClock(ts: number): string {
@@ -395,18 +360,18 @@ function MessageText({ text }: { text: string }) {
 function HelpButtons(): InlineBtn[][] {
   return [
     [
-      { label: '⭐ 24h Daily Race', callbackData: 'help:daily' },
-      { label: '🎲 Airdrop Raffle', callbackData: 'help:airdrop' },
+      { label: '🏆 24h Daily Race', callbackData: 'help:daily' },
+      { label: '🎉 Timed Giveaway', callbackData: 'help:airdrop' },
     ],
     [
-      { label: '🎁 Direct Star Gifts', callbackData: 'help:sendgifts' },
       { label: '⏳ Hold Still & Race', callbackData: 'help:giveaway' },
+      { label: '📊 Group PNG Cards', callbackData: 'help:cards' },
     ],
   ];
 }
 
 export default function TelegramBotPreview() {
-  const [groups, setGroups] = useState<GroupSettings[]>(() => {
+  const [groups] = useState<GroupSettings[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
@@ -418,7 +383,7 @@ export default function TelegramBotPreview() {
             groupTitle: g.groupTitle ?? (DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]).groupTitle,
             groupUsername: g.groupUsername ?? (DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]).groupUsername,
             memberCount: g.memberCount ?? (DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]).memberCount,
-            starBalance: g.starBalance ?? (DEFAULT_GROUPS[idx] ?? DEFAULT_GROUPS[0]).starBalance,
+            starBalance: 0,
           }));
         }
       }
@@ -439,28 +404,11 @@ export default function TelegramBotPreview() {
 
   const [giveaways, setGiveaways] = useState<GiveawayEvent[]>([]);
   const [airdrops, setAirdrops] = useState<AirdropDraft[]>([]);
-  const [payments, setPayments] = useState<PaymentEntry[]>([
-    {
-      id: 1,
-      userId: BOT_OWNER_ID,
-      username: SIM_USERS[0].username,
-      type: 'daily_deposit',
-      subtotalStars: 250,
-      feeStars: 0,
-      totalStars: 250,
-      status: 'paid',
-      timestamp: Date.now() - 1800_000,
-    },
-  ]);
-  const [starVaults, setStarVaults] = useState<Record<number, number>>(() =>
-    Object.fromEntries(DEFAULT_GROUPS.map((g) => [g.groupId, g.starBalance]))
-  );
   const [dailyGiveaways, setDailyGiveaways] = useState<Record<number, DailyGiveawayConfig | null>>({});
   const [selectedGiveawayGroupId, setSelectedGiveawayGroupId] = useState<number | null>(
     DEFAULT_GROUPS[0].groupId
   );
   const [dailyWizard, setDailyWizard] = useState<DailyWizardState | null>(null);
-  const [sendGiftsWizard, setSendGiftsWizard] = useState<SendGiftsWizardState | null>(null);
   const [airdropWizard, setAirdropWizard] = useState<AirdropWizardState | null>(null);
   const [broadcastWizard, setBroadcastWizard] = useState<BroadcastWizardState | null>(null);
 
@@ -486,7 +434,6 @@ export default function TelegramBotPreview() {
     ])
   );
   const nextIdRef = useRef(20);
-  const paymentIdRef = useRef(2);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -502,29 +449,26 @@ export default function TelegramBotPreview() {
         senderRole: 'bot',
         imageUrl: START_BANNER_URL,
         text:
-          `**Welcome to Elite Gifts & Giveaways**\n` +
-          `Everything in one place for Star gifts & group contests\n\n` +
-          `⭐ **24h Daily Race** · 🎲 **Airdrops** · 🎁 **Star Gifts** · ⏳ **Hold Still**\n` +
+          `**Welcome to Elite Giveaways**\n` +
+          `Everything in one place for 100% free group giveaways & 24h daily races\n\n` +
+          `🎉 **Free Giveaways** · 🏆 **24h Daily Races** · ⏳ **Hold Still** · 🏁 **Chat Race**\n` +
           `Sponsored by @comworldwide\n\n` +
           `Please choose an option below`,
         timestamp: now - 300000,
         inlineButtons: [
           [
-            { label: '🎁 Send Gifts', callbackData: 'start:sendgifts' },
-            { label: '🎲 Airdrop Draw', callbackData: 'start:airdrop' },
-          ],
-          [
+            { label: '🎉 Host Free Giveaway', callbackData: 'start:airdrop' },
             { label: '🏁 Live Giveaway', callbackData: 'start:giveaway' },
-            { label: '⭐ Daily Race (24h)', callbackData: 'start:daily' },
           ],
           [
+            { label: '🏆 24h Daily Race', callbackData: 'start:daily' },
             { label: '📌 Pick Group', callbackData: 'start:pickgc' },
-            { label: '💬 Commands', callbackData: 'start:help' },
           ],
           [
+            { label: '💬 Commands', callbackData: 'start:help' },
             { label: '👑 Owner Dashboard', callbackData: 'owner:dash' },
-            { label: 'Export Bot (.zip)', callbackData: 'export:zip' },
           ],
+          [{ label: 'Export Bot (.zip)', callbackData: 'export:zip' }],
         ],
       },
       {
@@ -535,7 +479,7 @@ export default function TelegramBotPreview() {
         senderUsername: BOT_USERNAME,
         senderRole: 'bot',
         isService: true,
-        text: `${BOT_NAME} (@${BOT_USERNAME}) connected — Ready for 24h Daily Races, Hold Still & Chat Races`,
+        text: `${BOT_NAME} (@${BOT_USERNAME}) connected — Ready for free 24h Daily Races, Giveaways, Hold Still & Chat Races`,
         timestamp: now - 240000,
       },
       {
@@ -545,7 +489,7 @@ export default function TelegramBotPreview() {
         senderName: SIM_USERS[3].firstName,
         senderUsername: SIM_USERS[3].username,
         senderRole: SIM_USERS[3].role,
-        text: 'Ready for the next 24-hour daily Star race!',
+        text: 'Ready for the next 24-hour daily race!',
         timestamp: now - 160000,
       },
       {
@@ -556,7 +500,7 @@ export default function TelegramBotPreview() {
         senderUsername: SIM_USERS[4].username,
         senderRole: SIM_USERS[4].role,
         replyToId: 3,
-        text: 'Same here — Hold Still and airdrops are super fun too.',
+        text: 'Same here — Hold Still and timed giveaways are super fun too.',
         timestamp: now - 120000,
       },
       {
@@ -567,7 +511,7 @@ export default function TelegramBotPreview() {
         senderUsername: BOT_USERNAME,
         senderRole: 'bot',
         isService: true,
-        text: `${BOT_NAME} connected · Vault funded with 150⭐ for group giveaways`,
+        text: `${BOT_NAME} connected · Ready for 100% free group giveaways & daily races`,
         timestamp: now - 200000,
       },
     ];
@@ -575,15 +519,11 @@ export default function TelegramBotPreview() {
 
   useEffect(() => {
     try {
-      const synced = groups.map((g) => ({
-        ...g,
-        starBalance: starVaults[g.groupId] ?? g.starBalance,
-      }));
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(synced));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(groups));
     } catch {
       // ignore storage errors
     }
-  }, [groups, starVaults]);
+  }, [groups]);
 
   const activeGroup = groups.find((g) => g.groupId === activeChatId) ?? null;
   const isBotDm = activeChatId === BOT_DM_ID;
@@ -635,7 +575,7 @@ export default function TelegramBotPreview() {
       ...groups.map((g) => ({
         id: g.groupId,
         title: g.groupTitle,
-        subtitle: `${g.memberCount} members · ${starVaults[g.groupId] ?? g.starBalance}⭐`,
+        subtitle: `${g.memberCount} members`,
         type: 'group' as const,
         ...getLast(g.groupId),
       })),
@@ -645,7 +585,7 @@ export default function TelegramBotPreview() {
     return q
       ? items.filter((i) => i.title.toLowerCase().includes(q) || i.text.toLowerCase().includes(q))
       : items;
-  }, [groups, messages, chatSearch, starVaults]);
+  }, [groups, messages, chatSearch]);
 
   const pushMessage = (msg: Omit<RichMessage, 'id' | 'timestamp'>) => {
     const id = nextIdRef.current++;
@@ -677,30 +617,6 @@ export default function TelegramBotPreview() {
     });
   };
 
-  const recordPayment = (
-    userId: number,
-    username: string,
-    type: PaymentEntry['type'],
-    subtotalStars: number,
-    feeStars: number,
-    status: PaymentEntry['status'] = 'paid'
-  ) => {
-    setPayments((prev) => [
-      {
-        id: paymentIdRef.current++,
-        userId,
-        username,
-        type,
-        subtotalStars,
-        feeStars,
-        totalStars: subtotalStars + feeStars,
-        status,
-        timestamp: Date.now(),
-      },
-      ...prev,
-    ]);
-  };
-
   const formatGroupDisplay = (g?: GroupSettings | null) => {
     if (!g) return '**Group**';
     return g.groupUsername
@@ -719,7 +635,7 @@ export default function TelegramBotPreview() {
   const promptDmGroupPicker = (replyTo?: number) => {
     botReply(
       BOT_DM_ID,
-      '**Choose a connected group/channel** to manage giveaways & Stars:',
+      '**Choose a connected group/channel** to manage free giveaways & daily races:',
       replyTo,
       buildGroupPickerButtons()
     );
@@ -899,29 +815,24 @@ export default function TelegramBotPreview() {
   };
 
   const buildOwnerGroupsText = (sourceGroups: GroupSettings[] = groups) => {
-    const totalVault = sourceGroups.reduce((s, g) => s + (starVaults[g.groupId] ?? g.starBalance), 0);
     const rows = sourceGroups.map((g, idx) => {
-      const vault = starVaults[g.groupId] ?? g.starBalance;
       const dailyOn = dailyGiveaways[g.groupId]?.enabled;
       const liveEv = giveaways.some((e) => e.groupId === g.groupId && e.active);
       const status = [
-        `Vault: ${vault}⭐`,
         dailyOn ? '24h Daily LIVE' : 'Daily Off',
-        liveEv ? 'Event LIVE' : null,
-      ]
-        .filter(Boolean)
-        .join(' · ');
+        liveEv ? 'Event LIVE' : 'No Live Event',
+      ].join(' · ');
       return `${idx + 1}. **${g.groupTitle}** (\`${g.groupId}\`)\n   ${status}`;
     });
     return (
       `👥 **Owner Dashboard — Groups**\n` +
-      `Total Groups: **${sourceGroups.length}** · Total Vault Stars: **${totalVault}⭐**\n\n` +
+      `Total Groups: **${sourceGroups.length}**\n\n` +
       rows.join('\n\n')
     );
   };
 
   const buildOwnerTabText = (
-    tab: 'live' | 'groups' | 'people' | 'payments',
+    tab: 'live' | 'groups' | 'people' | 'history',
     sourceGroups: GroupSettings[] = groups
   ) => {
     if (tab === 'live') return buildOwnerLiveText();
@@ -931,19 +842,15 @@ export default function TelegramBotPreview() {
       );
       return `👤 **Owner Dashboard — People**\nTotal Seen: **${SIM_USERS.length}**\n\n${lines.join('\n')}`;
     }
-    if (tab === 'payments') {
-      const totalVault = sourceGroups.reduce(
-        (s, g) => s + (starVaults[g.groupId] ?? g.starBalance),
-        0
+    if (tab === 'history') {
+      const recentLines = airdrops.slice(0, 8).map(
+        (d, idx) =>
+          `${idx + 1}. \`${d.code}\` — **${d.giftLabel}** (${d.status === 'active' ? 'Active' : 'Ended'}) · ${d.entrants.length} entries`
       );
-      const recentLines = payments.slice(0, 6).map((p, idx) => {
-        const feeNote = p.feeStars > 0 ? ` (+${p.feeStars}⭐ fee)` : '';
-        return `${idx + 1}. **${p.type}** · @${p.username} · **${p.totalStars}⭐**${feeNote} (${p.status})`;
-      });
       return (
-        `💰 **Owner Dashboard — Payments**\n` +
-        `Vault Balances: **${totalVault}⭐** · Fee Rule: **10% from 100⭐** (0⭐ for bot owner)\n\n` +
-        recentLines.join('\n')
+        `📜 **Owner Dashboard — Giveaway History**\n` +
+        `Total Timed Giveaways: **${airdrops.length}**\n\n` +
+        (recentLines.length > 0 ? recentLines.join('\n') : '_No timed giveaways created yet._')
       );
     }
     return buildOwnerGroupsText(sourceGroups);
@@ -951,9 +858,9 @@ export default function TelegramBotPreview() {
 
   const buildOwnerDashboardButtons = (
     sourceGroups: GroupSettings[] = groups,
-    activeTab: 'live' | 'groups' | 'people' | 'payments' = 'live'
+    activeTab: 'live' | 'groups' | 'people' | 'history' = 'live'
   ): InlineBtn[][] => {
-    const lbl = (k: 'live' | 'groups' | 'people' | 'payments', t: string) =>
+    const lbl = (k: 'live' | 'groups' | 'people' | 'history', t: string) =>
       activeTab === k ? `• ${t} •` : t;
     const rows: InlineBtn[][] = [
       [
@@ -962,7 +869,7 @@ export default function TelegramBotPreview() {
       ],
       [
         { label: lbl('people', '👤 People'), callbackData: 'ownertab:people' },
-        { label: lbl('payments', '💰 Payments'), callbackData: 'ownertab:payments' },
+        { label: lbl('history', '📜 History'), callbackData: 'ownertab:history' },
       ],
     ];
     if (activeTab === 'groups') {
@@ -1017,7 +924,6 @@ export default function TelegramBotPreview() {
         );
         return;
       }
-      setSendGiftsWizard(null);
       setDailyWizard(null);
       setAirdropWizard(null);
       setBroadcastWizard({ step: 'compose', preview: '' });
@@ -1114,12 +1020,11 @@ export default function TelegramBotPreview() {
       if (action === 'addgroup') {
         botReply(
           activeChatId,
-          `In Telegram, this button opens \`https://t.me/${BOT_USERNAME}?startgroup=true\` to connect a group for gifting & giveaways.`
+          `In Telegram, this button opens \`https://t.me/${BOT_USERNAME}?startgroup=true\` to connect a group for free giveaways & daily races.`
         );
         return;
       }
       if (
-        action === 'sendgifts' ||
         action === 'airdrop' ||
         action === 'giveaway' ||
         action === 'daily' ||
@@ -1136,7 +1041,7 @@ export default function TelegramBotPreview() {
         botReply(activeChatId, 'Access denied. Bot owner only.');
         return;
       }
-      const tab = callbackData.split(':')[1] as 'live' | 'groups' | 'people' | 'payments';
+      const tab = callbackData.split(':')[1] as 'live' | 'groups' | 'people' | 'history';
       setMessages((prev) =>
         prev.map((m) =>
           m.id === msgId
@@ -1190,7 +1095,7 @@ export default function TelegramBotPreview() {
           m.id === msgId
             ? {
                 ...m,
-                text: '**Choose a group** to manage giveaways & Stars privately:',
+                text: '**Choose a group** to manage free giveaways & daily races privately:',
                 inlineButtons: buildGroupPickerButtons(),
               }
             : m
@@ -1208,13 +1113,13 @@ export default function TelegramBotPreview() {
       }
       setSelectedGiveawayGroupId(gid);
       const grp = groups.find((g) => g.groupId === gid);
-      const panel = renderStarVaultPanel(gid);
+      const panel = renderDailyPanel(gid);
       setMessages((prev) =>
         prev.map((m) =>
           m.id === msgId
             ? {
                 ...m,
-                text: `Selected ${formatGroupDisplay(grp)} for giveaways.\n\n${panel.text}`,
+                text: `Selected ${formatGroupDisplay(grp)} for free giveaways.\n\n${panel.text}`,
                 inlineButtons: panel.buttons,
               }
             : m
@@ -1233,28 +1138,29 @@ export default function TelegramBotPreview() {
       const topic = callbackData.split(':')[1];
       const map: Record<string, string> = {
         index:
-          `**@${BOT_USERNAME} Gifting & Giveaways**\nSelect a feature below:` +
+          `**@${BOT_USERNAME} Free Giveaways & Daily Races**\nSelect a feature below:` +
           (isBotDm
-            ? '\n\n`/sendgifts` `/airdrop` `/daily` `/giveaway` `/pickgc` `/endgiveaway` `/cancel`'
+            ? '\n\n`/airdrop` `/endairdrop` `/daily` `/giveaway` `/pickgc` `/endgiveaway` `/cancel`'
             : ''),
         daily:
           '**24-Hour Daily Race (`/daily`)**\n' +
-          '• Group owner sets Top 1–20 chatters, chooses a Star gift (1–100⭐), optional comment & funds vault.\n' +
-          '• Runs an exact **24-hour** countdown from launch, pins the race banner, and auto-pays winners.\n' +
+          '• Group owner picks Top 1–20 chatters, prize label, and optional winner note.\n' +
+          '• Runs an exact **24-hour** countdown from launch, pins the race banner, and announces winners automatically — **100% free**.\n' +
           '• Group admins and owners are excluded from the leaderboard.',
         airdrop:
-          '**Timed Raffle Airdrop (`/airdrop`)**\n' +
-          '• Pick custom duration (30s to 7d), custom Host name, Star gift (<=100⭐), and optional Must-Join chat.\n' +
-          '• Uses an `"Enter the Airdrop"` Bot DM redirect button and updates participant counts live every 30 seconds.',
-        sendgifts:
-          '**Direct Star Gifts (`/sendgifts`)**\n' +
-          '• Anyone can gift up to 100 recipients or public channels (`<=100⭐` per gift).\n' +
-          '• Pricing: **0%** fee under 100⭐ · **10%** fee from 100⭐ · **0%** for bot owner.',
+          '**Timed Raffle Giveaway (`/airdrop`)**\n' +
+          '• Pick custom duration (30s to 7d), custom prize text, custom Host name, and optional Must-Join chat.\n' +
+          '• Uses an `"Enter the Giveaway"` Bot DM button, updates entry counts every 30 seconds, and lets you reroll winners.',
         giveaway:
           '**Hold Still & Chat Race (`/giveaway`)**\n' +
           '• `/giveaway 2m 300 stars` — Staying Still (hold the last message timer to win).\n' +
           '• `/giveaway race 2m 300 stars` — Chat Race (most messages before timer ends).\n' +
           '• `/endgiveaway` — Stop the active group event early.',
+        cards:
+          '**Group PNG Cards (`/dailyrace`, `/leaderboard`, `/rank`)**\n' +
+          '• `/dailyrace` — Top 10 Daily Race PNG card (or inactive notice).\n' +
+          '• `/leaderboard` — Top 10 most active group chatters.\n' +
+          '• `/rank` — Member Rank Card PNG (yours or replied/tagged member).',
       };
       setMessages((prev) =>
         prev.map((m) =>
@@ -1298,14 +1204,13 @@ export default function TelegramBotPreview() {
           step: 'slots',
           totalSlots: 10,
           durationSec: 300,
-          giftLabel: '🧸 Teddy (15⭐)',
-          giftCost: 15,
+          giftLabel: '🎁 Mystery Prize',
           hostName: defaultHost,
           mustJoinChat: null,
         };
         setAirdropWizard({ ...cur, step: 'slots' });
         editAdMsg(
-          '🎁 **Raffle Airdrop — Step 1/6: Number of Winners**\n_Tap a number below or type any number from 1 to 100:_',
+          '🎁 **Free Giveaway — Step 1/6: Number of Winners**\n_Tap a number below or type any number from 1 to 100:_',
           [
             [
               { label: '5', callbackData: 'drop:slots:5' },
@@ -1325,14 +1230,13 @@ export default function TelegramBotPreview() {
           step: 'duration',
           totalSlots: slots,
           durationSec: 300,
-          giftLabel: '🧸 Teddy (15⭐)',
-          giftCost: 15,
+          giftLabel: '🎁 Mystery Prize',
           hostName: defaultHost,
           mustJoinChat: null,
         };
         setAirdropWizard({ ...cur, totalSlots: slots, step: 'duration' });
         editAdMsg(
-          `⏳ **Raffle Airdrop — Step 2/6: Duration**\n• **Winners:** **${slots}**\n\nPick a duration below or tap **⏱ Custom Time** (e.g. \`45s\`, \`20m\`, \`2h\`, \`1d\`):`,
+          `⏳ **Free Giveaway — Step 2/6: Duration**\n• **Winners:** **${slots}**\n\nPick a duration below or tap **⏱ Custom Time** (e.g. \`45s\`, \`20m\`, \`2h\`, \`1d\`):`,
           [
             [
               { label: '2 min', callbackData: 'drop:dur:120' },
@@ -1357,7 +1261,7 @@ export default function TelegramBotPreview() {
         if (!cur) return;
         setAirdropWizard({ ...cur, step: 'duration' });
         editAdMsg(
-          `⏳ **Raffle Airdrop — Step 2/6: Duration**\n• **Winners:** **${cur.totalSlots}**\n\nPick a duration below or tap **⏱ Custom Time** (e.g. \`45s\`, \`20m\`, \`2h\`, \`1d\`):`,
+          `⏳ **Free Giveaway — Step 2/6: Duration**\n• **Winners:** **${cur.totalSlots}**\n\nPick a duration below or tap **⏱ Custom Time** (e.g. \`45s\`, \`20m\`, \`2h\`, \`1d\`):`,
           [
             [
               { label: '2 min', callbackData: 'drop:dur:120' },
@@ -1383,7 +1287,7 @@ export default function TelegramBotPreview() {
         if (arg === 'custom') {
           setAirdropWizard({ ...cur, step: 'dur_custom' });
           editAdMsg(
-            '⏱ **Enter Custom Airdrop Duration**\n\nSend your own duration between **30s** and **7d** (e.g. `45s`, `20m`, `2h`, `1d`, or plain minutes like `25`):',
+            '⏱ **Enter Custom Giveaway Duration**\n\nSend your own duration between **30s** and **7d** (e.g. `45s`, `20m`, `2h`, `1d`, or plain minutes like `25`):',
             [
               [
                 { label: '« Back', callbackData: 'drop:step_dur' },
@@ -1396,15 +1300,15 @@ export default function TelegramBotPreview() {
         const durSec = Math.max(30, Math.min(7 * 86400, Number(arg || 300)));
         setAirdropWizard({ ...cur, durationSec: durSec, step: 'gift' });
         editAdMsg(
-          `🎁 **Raffle Airdrop — Step 3/6: Choose Gift**\n• **Winners:** **${cur.totalSlots}** · **Duration:** **${formatAirdropDuration(durSec)}**\n\nSelect a gift or type a Star amount (1–100):`,
+          `🎁 **Free Giveaway — Step 3/6: Prize**\n• **Winners:** **${cur.totalSlots}** · **Duration:** **${formatAirdropDuration(durSec)}**\n\nType any custom prize text (e.g. \`50 USDT\`, \`Discord Nitro\`, \`VIP Role\`) or tap a quick preset below:`,
           [
             [
-              { label: '🧸 Teddy (15⭐)', callbackData: 'drop:gift:teddy' },
-              { label: '❤️ Heart (15⭐)', callbackData: 'drop:gift:heart' },
+              { label: '🧸 Teddy Gift', callbackData: 'drop:gift:teddy' },
+              { label: '❤️ Heart Gift', callbackData: 'drop:gift:heart' },
             ],
             [
-              { label: '🎁 Gift Box (25⭐)', callbackData: 'drop:gift:giftbox' },
-              { label: '💎 Diamond (100⭐)', callbackData: 'drop:gift:diamond' },
+              { label: '🎁 Gift Box', callbackData: 'drop:gift:giftbox' },
+              { label: '💎 Diamond Prize', callbackData: 'drop:gift:diamond' },
             ],
             [
               { label: '« Back', callbackData: 'drop:step_dur' },
@@ -1418,21 +1322,16 @@ export default function TelegramBotPreview() {
       if (action === 'gift') {
         const cur = airdropWizard;
         if (!cur) return;
-        const gift = resolveGiftSpec(arg || 'teddy');
-        if (gift.error) {
-          botReply(BOT_DM_ID, gift.error);
-          return;
-        }
+        const prize = resolvePrizeSpec(arg || 'teddy');
         const hostVal = cur.hostName || defaultHost;
         setAirdropWizard({
           ...cur,
-          giftLabel: gift.label,
-          giftCost: gift.cost,
+          giftLabel: prize.label,
           hostName: hostVal,
           step: 'host',
         });
         editAdMsg(
-          `👤 **Raffle Airdrop — Step 4/6: Host Name**\n• **Current Host:** \`${hostVal}\`\n\nTap below to keep this name, or type any custom host / brand name:`,
+          `👤 **Free Giveaway — Step 4/6: Host Name**\n• **Current Host:** \`${hostVal}\`\n\nTap below to keep this name, or type any custom host / brand name:`,
           [
             [{ label: `✅ Use ${hostVal.slice(0, 24)}`, callbackData: 'drop:host:keep' }],
             [{ label: 'Cancel', callbackData: 'drop:cancel' }],
@@ -1446,7 +1345,7 @@ export default function TelegramBotPreview() {
         if (!cur) return;
         setAirdropWizard({ ...cur, step: 'required_chat' });
         editAdMsg(
-          `📢 **Raffle Airdrop — Step 5/6: Required Channel / Group**\n• **Host:** ${cur.hostName}\n\nSend a \`@channel\` handle (e.g. \`@comworldwide\`) or tap **Skip**:`,
+          `📢 **Free Giveaway — Step 5/6: Required Channel / Group**\n• **Host:** ${cur.hostName}\n\nSend a \`@channel\` handle (e.g. \`@comworldwide\`) or tap **Skip**:`,
           [
             [{ label: '⏭ Skip (Open to Everyone)', callbackData: 'drop:req:skip' }],
             [{ label: 'Cancel', callbackData: 'drop:cancel' }],
@@ -1461,18 +1360,15 @@ export default function TelegramBotPreview() {
         const mustJoin = arg === 'skip' ? null : cur.mustJoinChat;
         const next: AirdropWizardState = { ...cur, mustJoinChat: mustJoin, step: 'ready' };
         setAirdropWizard(next);
-        const subtotal = next.totalSlots * next.giftCost;
-        const fee = activeSender.id !== BOT_OWNER_ID && subtotal >= 100 ? Math.floor((subtotal * 10) / 100) : 0;
-        const total = subtotal + fee;
         editAdMsg(
-          `💳 **Raffle Airdrop — Review & Launch**\n\n` +
+          `🎉 **Free Giveaway — Review & Launch**\n\n` +
             `• **Host:** ${next.hostName}\n` +
             `• **Prize:** ${next.totalSlots}× ${next.giftLabel}\n` +
             `• **Duration:** ${formatAirdropDuration(next.durationSec)}\n` +
             `• **Condition:** ${next.mustJoinChat ? `Join ${next.mustJoinChat}` : 'Open to everyone'}\n` +
-            `• **Total Required:** **${total}⭐**`,
+            `• **Cost:** **100% Free (Host delivers)**`,
           [
-            [{ label: `💳 Pay ${total}⭐ & Launch Airdrop`, callbackData: 'drop:launch' }],
+            [{ label: '🚀 Launch Free Giveaway', callbackData: 'drop:launch' }],
             [{ label: 'Cancel', callbackData: 'drop:cancel' }],
           ]
         );
@@ -1484,8 +1380,6 @@ export default function TelegramBotPreview() {
         if (!cur) return;
         const now = Date.now();
         const code = Math.random().toString(36).slice(2, 8);
-        const subtotal = cur.totalSlots * cur.giftCost;
-        const fee = activeSender.id !== BOT_OWNER_ID && subtotal >= 100 ? Math.floor((subtotal * 10) / 100) : 0;
         const draft: AirdropDraft = {
           code,
           creatorId: activeSender.id,
@@ -1494,7 +1388,6 @@ export default function TelegramBotPreview() {
           endsAt: now + cur.durationSec * 1000,
           totalGifts: cur.totalSlots,
           giftLabel: cur.giftLabel,
-          giftCost: cur.giftCost,
           mustJoinChat: cur.mustJoinChat,
           broadcastEnabled: true,
           lastCardUpdateAt: now,
@@ -1508,16 +1401,15 @@ export default function TelegramBotPreview() {
           cardText,
           undefined,
           [
-            [{ label: 'Enter the Airdrop', callbackData: `drop:enter:${code}` }],
+            [{ label: '🎉 Enter the Giveaway', callbackData: `drop:enter:${code}` }],
             [{ label: '⚡ Draw Now', callbackData: `drop:draw:${code}` }],
           ]
         );
         draft.cardMsgId = cardId;
         setAirdrops((prev) => [{ ...draft, cardMsgId: cardId }, ...prev]);
         setAirdropWizard(null);
-        recordPayment(activeSender.id, activeSender.username, 'airdrop', subtotal, fee, 'paid');
         editAdMsg(
-          `✅ **Airdrop Live!** Posted in **${groups.find((g) => g.groupId === targetGroupId)?.groupTitle ?? 'Group'}**.\n` +
+          `✅ **Giveaway Live!** Posted in **${groups.find((g) => g.groupId === targetGroupId)?.groupTitle ?? 'Group'}**.\n` +
             `Participants (` +
             `Entries - 0` +
             `) & remaining time update automatically every **30 seconds**.`,
@@ -1537,8 +1429,7 @@ export default function TelegramBotPreview() {
           durationSec: durSec,
           endsAt: now + durSec * 1000,
           totalGifts: 15,
-          giftLabel: '🧸 Teddy (15⭐)',
-          giftCost: 15,
+          giftLabel: '🎁 Mystery Prize',
           mustJoinChat: '@comworldwide',
           broadcastEnabled: true,
           lastCardUpdateAt: now,
@@ -1554,14 +1445,13 @@ export default function TelegramBotPreview() {
           cardText,
           undefined,
           [
-            [{ label: 'Enter the Airdrop', callbackData: `drop:enter:${code}` }],
+            [{ label: '🎉 Enter the Giveaway', callbackData: `drop:enter:${code}` }],
             [{ label: '⚡ Draw Now', callbackData: `drop:draw:${code}` }],
           ]
         );
         setAirdrops((prev) => [{ ...draft, cardMsgId: cardId }, ...prev]);
-        recordPayment(activeSender.id, activeSender.username, 'airdrop', 225, 0, 'paid');
         editAdMsg(
-          `✅ **Airdrop Posted!** (\`${formatAirdropDuration(durSec)}\`)\n` +
+          `✅ **Giveaway Posted!** (\`${formatAirdropDuration(durSec)}\`)\n` +
             `Direct Link: \`t.me/${BOT_USERNAME}?start=drop_${code}\``,
           [[{ label: 'Open Group Card', callbackData: `nav:${targetGroupId}` }]]
         );
@@ -1571,7 +1461,7 @@ export default function TelegramBotPreview() {
       if (action === 'enter' || action === 'join') {
         const drop = airdrops.find((a) => a.code === arg && a.status === 'active');
         if (!drop) {
-          botReply(activeChatId, '🏁 This airdrop has already ended.');
+          botReply(activeChatId, '🏁 This giveaway has already ended.');
           return;
         }
         const already = drop.entrants.some((e) => e.id === activeSender.id);
@@ -1591,8 +1481,8 @@ export default function TelegramBotPreview() {
         botReply(
           BOT_DM_ID,
           already
-            ? `✅ You already entered **${drop.totalGifts}x ${extractGiftEmoji(drop.giftLabel)} airdrop**!\n• **Total Entries:** ${updatedEntrants.length}\n• **Airdrop ends in:** ${formatAirdropDuration(remSec)}`
-            : `✅ **You entered the airdrop! Good luck! 🍀**\n\n• **Host:** ${drop.hostName}\n• **Total Entries:** ${updatedEntrants.length} _(card updates every 30s)_\n• **Airdrop ends in:** ${formatAirdropDuration(remSec)}`
+            ? `✅ You already entered **${drop.totalGifts}× ${drop.giftLabel}**!\n• **Total Entries:** ${updatedEntrants.length}\n• **Ends in:** ${formatAirdropDuration(remSec)}`
+            : `✅ **You entered the giveaway! Good luck! 🍀**\n\n• **Host:** ${drop.hostName}\n• **Total Entries:** ${updatedEntrants.length} _(card updates every 30s)_\n• **Ends in:** ${formatAirdropDuration(remSec)}`
         );
         return;
       }
@@ -1616,47 +1506,6 @@ export default function TelegramBotPreview() {
         );
         return;
       }
-    }
-
-    if (callbackData.startsWith('starspay:')) {
-      const [, gidStr, amtStr] = callbackData.split(':');
-      const gid = Number(gidStr);
-      const amount = Number(amtStr);
-      if (activeSender.role !== 'owner') {
-        botReply(gid, 'Only the **group owner** can deposit Stars into the giveaway vault.');
-        return;
-      }
-      const nextBal = (starVaults[gid] ?? 0) + amount;
-      setStarVaults((prev) => ({ ...prev, [gid]: nextBal }));
-      recordPayment(activeSender.id, activeSender.username, 'daily_deposit', amount, 0, 'paid');
-      const grpTitle = groups.find((g) => g.groupId === gid)?.groupTitle ?? 'Group';
-      if (dailyWizard && dailyWizard.groupId === gid && dailyWizard.step === 'deposit') {
-        const dep = buildDepositStep(dailyWizard, nextBal);
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === msgId
-              ? {
-                  ...m,
-                  text: `⭐ **Deposited ${amount} Stars!**\n\n${dep.text}`,
-                  inlineButtons: dep.buttons,
-                }
-              : m
-          )
-        );
-        return;
-      }
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId
-            ? {
-                ...m,
-                text: `⭐ **Stars Received!**\nAdded **${amount} Stars** to **${grpTitle}**'s vault.\n💰 **Stored Balance:** **${nextBal} Stars**`,
-                inlineButtons: [[{ label: 'Open Star Vault', callbackData: `vault:open:${gid}` }]],
-              }
-            : m
-        )
-      );
-      return;
     }
 
     if (callbackData.startsWith('sd:')) {
@@ -1687,8 +1536,7 @@ export default function TelegramBotPreview() {
               groupTitle: grpTitle,
               step: 'winners',
               topN: 5,
-              giftLabel: '🧸 Teddy (15⭐)',
-              giftCost: 15,
+              giftLabel: '🎁 Mystery Prize',
               comment: '',
             };
 
@@ -1698,7 +1546,6 @@ export default function TelegramBotPreview() {
         );
 
       if (action === 'begin') {
-        setSendGiftsWizard(null);
         setBroadcastWizard(null);
         const next: DailyWizardState = { ...wiz, step: 'winners' };
         setDailyWizard(next);
@@ -1714,7 +1561,7 @@ export default function TelegramBotPreview() {
         const next: DailyWizardState = { ...wiz, topN, step: 'gift' };
         setDailyWizard(next);
         editMsg(
-          `🎁 **Step 2/4 — Select Gift** (${grpTitle})\n**Winners:** Top **${topN}** chatters\n\nChoose any gift up to **100 Stars** below, or type a Star amount (1–100):`,
+          `🎁 **Step 2/4 — Prize** (${grpTitle})\n**Winners:** Top **${topN}** chatters\n\nChoose a preset prize below or type any custom prize text:`,
           buildGiftsButtons(gid)
         );
         return;
@@ -1724,27 +1571,22 @@ export default function TelegramBotPreview() {
         const next: DailyWizardState = { ...wiz, step: 'gift' };
         setDailyWizard(next);
         editMsg(
-          `🎁 **Step 2/4 — Select Gift** (${grpTitle})\n**Winners:** Top **${wiz.topN}** chatters\n\nChoose any gift up to **100 Stars** below, or type a Star amount (1–100):`,
+          `🎁 **Step 2/4 — Prize** (${grpTitle})\n**Winners:** Top **${wiz.topN}** chatters\n\nChoose a preset prize below or type any custom prize text:`,
           buildGiftsButtons(gid)
         );
         return;
       }
 
       if (action === 'gift') {
-        const gift = resolveGiftSpec(arg ?? 'teddy');
-        if (gift.error) {
-          botReply(BOT_DM_ID, gift.error);
-          return;
-        }
+        const prize = resolvePrizeSpec(arg ?? 'teddy');
         const next: DailyWizardState = {
           ...wiz,
-          giftLabel: gift.label,
-          giftCost: gift.cost,
+          giftLabel: prize.label,
           step: 'comment',
         };
         setDailyWizard(next);
         editMsg(
-          `💬 **Step 3/4 — Gift Comment** (${grpTitle})\n**Winners:** Top **${wiz.topN}** · **Gift:** ${gift.label}\n\nWould you like to include a custom message with each delivered gift?`,
+          `💬 **Step 3/4 — Winner Note** (${grpTitle})\n**Winners:** Top **${wiz.topN}** · **Prize:** ${prize.label}\n\nWould you like to include a custom note when announcing winners?`,
           buildCommentButtons(gid)
         );
         return;
@@ -1754,7 +1596,7 @@ export default function TelegramBotPreview() {
         const next: DailyWizardState = { ...wiz, step: 'comment' };
         setDailyWizard(next);
         editMsg(
-          `💬 **Step 3/4 — Gift Comment** (${grpTitle})\n**Winners:** Top **${wiz.topN}** · **Gift:** ${wiz.giftLabel}\n\nWould you like to include a custom message with each delivered gift?`,
+          `💬 **Step 3/4 — Winner Note** (${grpTitle})\n**Winners:** Top **${wiz.topN}** · **Prize:** ${wiz.giftLabel}\n\nWould you like to include a custom note when announcing winners?`,
           buildCommentButtons(gid)
         );
         return;
@@ -1764,7 +1606,7 @@ export default function TelegramBotPreview() {
         if (arg === 'yes') {
           setDailyWizard({ ...wiz, step: 'comment_text' });
           editMsg(
-            '✍️ Type your **custom gift comment** message now (it will be attached to every delivered gift):',
+            '✍️ Type your **custom winner note** now (it will be included in the winner announcement):',
             [
               [{ label: 'Not Required', callbackData: `sd:cmt:${gid}:no` }],
               [{ label: 'Cancel', callbackData: 'sd:cancel' }],
@@ -1772,29 +1614,22 @@ export default function TelegramBotPreview() {
           );
           return;
         }
-        const next: DailyWizardState = { ...wiz, comment: '', step: 'deposit' };
+        const next: DailyWizardState = { ...wiz, comment: '', step: 'review' };
         setDailyWizard(next);
-        const dep = buildDepositStep(next, starVaults[gid] ?? 0);
-        editMsg(dep.text, dep.buttons);
+        const rev = buildDailyReviewStep(next);
+        editMsg(rev.text, rev.buttons);
         return;
       }
 
       if (action === 'review') {
-        const next: DailyWizardState = { ...wiz, step: 'deposit' };
+        const next: DailyWizardState = { ...wiz, step: 'review' };
         setDailyWizard(next);
-        const dep = buildDepositStep(next, starVaults[gid] ?? 0);
-        editMsg(dep.text, dep.buttons);
+        const rev = buildDailyReviewStep(next);
+        editMsg(rev.text, rev.buttons);
         return;
       }
 
       if (action === 'confirm') {
-        const bal = starVaults[gid] ?? 0;
-        const required = wiz.topN * wiz.giftCost;
-        if (bal < required) {
-          const dep = buildDepositStep(wiz, bal);
-          editMsg(dep.text, dep.buttons);
-          return;
-        }
         const now = Date.now();
         const endsAt = now + DAILY_RACE_DURATION_MS;
         const raceMarker = `t:${Math.floor(endsAt / 1000)}`;
@@ -1803,7 +1638,7 @@ export default function TelegramBotPreview() {
           enabled: true,
           topN: wiz.topN,
           giftLabel: wiz.giftLabel,
-          giftCostStars: wiz.giftCost,
+          giftCostStars: 0,
           comment: wiz.comment,
           configuredBy: activeSender.id,
           startedAt: now,
@@ -1826,9 +1661,9 @@ export default function TelegramBotPreview() {
           EVENT_BANNER_URL
         );
 
-        const panel = renderStarVaultPanel(gid, cfg);
+        const panel = renderDailyPanel(gid, cfg);
         editMsg(
-          `🚀 **24-Hour Daily Race Launched!**\nIt runs for **24 hours** from now and auto-pays winners cleanly.\n\n${panel.text}`,
+          `🚀 **24-Hour Daily Race Launched!**\nIt runs for **24 hours** from now and announces winners automatically (100% free).\n\n${panel.text}`,
           panel.buttons
         );
         return;
@@ -1836,28 +1671,16 @@ export default function TelegramBotPreview() {
     }
 
     if (callbackData.startsWith('vault:')) {
-      const [, action, gidStr, arg] = callbackData.split(':');
+      const [, action, gidStr] = callbackData.split(':');
       const gid = Number(gidStr);
       if (activeSender.role !== 'owner') {
-        botReply(gid, 'Only the **group owner** can manage the giveaway star vault.');
+        botReply(gid, 'Only the **group owner** can manage daily races.');
         return;
       }
       const replyChat = isBotDm ? BOT_DM_ID : gid;
       if (action === 'open') {
-        const panel = renderStarVaultPanel(gid);
+        const panel = renderDailyPanel(gid);
         botReply(replyChat, panel.text, undefined, panel.buttons);
-        return;
-      }
-      if (action === 'fund') {
-        const amt = Math.max(1, Number(arg || 100));
-        botReply(
-          replyChat,
-          `⭐ **Telegram Stars Invoice (XTR)**\n` +
-            `Deposit **${amt} Stars** into **@${BOT_USERNAME}** giveaway vault for **${groups.find((g) => g.groupId === gid)?.groupTitle ?? 'Group'}**.\n` +
-            `Only the group owner can spend stored Stars on 24h daily races.`,
-          undefined,
-          [[{ label: `Pay ${amt} ⭐`, callbackData: `starspay:${gid}:${amt}` }]]
-        );
         return;
       }
       if (action === 'payout') {
@@ -1865,253 +1688,6 @@ export default function TelegramBotPreview() {
       }
       return;
     }
-
-    if (callbackData.startsWith('sg:')) {
-      if (!isBotDm) return;
-      const parts = callbackData.split(':');
-      const action = parts[1];
-      const arg = parts[2];
-      const editSgMsg = (text: string, buttons?: InlineBtn[][]) =>
-        setMessages((prev) =>
-          prev.map((m) => (m.id === msgId ? { ...m, text, inlineButtons: buttons } : m))
-        );
-
-      if (action === 'cancel') {
-        setSendGiftsWizard(null);
-        editSgMsg('Gift sending cancelled.');
-        return;
-      }
-
-      const wiz: SendGiftsWizardState = sendGiftsWizard ?? {
-        step: 'recipients',
-        recipientsCount: 1,
-        giftsEach: 1,
-        giftLabel: '🧸 Teddy (15⭐)',
-        giftCost: 15,
-        comment: '',
-        targets: [],
-      };
-
-      if (action === 'step_rec') {
-        setSendGiftsWizard({ ...wiz, step: 'recipients' });
-        editSgMsg(
-          '🎁 **Send Telegram Star Gifts** (Up to 100⭐ per gift)\n\n**Step 1/6 — How Many Recipients?** (1 to 100)\n_Tap a number below or type any number from 1 to 100:_',
-          buildSgRecipientsButtons()
-        );
-        return;
-      }
-
-      if (action === 'rec') {
-        const count = Math.max(1, Math.min(100, Number(arg || 1)));
-        setSendGiftsWizard({ ...wiz, recipientsCount: count, step: 'count' });
-        editSgMsg(
-          `🎁 **Step 2/6 — Gifts per Recipient**\n\n• **Recipients:** ${count}\nHow many gifts should each recipient get? (Tap or type 1–20)`,
-          buildSgCountButtons()
-        );
-        return;
-      }
-
-      if (action === 'step_cnt') {
-        setSendGiftsWizard({ ...wiz, step: 'count' });
-        editSgMsg(
-          `🎁 **Step 2/6 — Gifts per Recipient**\n\n• **Recipients:** ${wiz.recipientsCount}\nHow many gifts should each recipient get? (Tap or type 1–20)`,
-          buildSgCountButtons()
-        );
-        return;
-      }
-
-      if (action === 'cnt' || action === 'step_gift') {
-        const cnt = action === 'cnt' ? Math.max(1, Math.min(20, Number(arg || 1))) : wiz.giftsEach;
-        setSendGiftsWizard({ ...wiz, giftsEach: cnt, step: 'gift' });
-        editSgMsg(
-          `🎁 **Step 3/6 — Choose Star Gift**\n\n• **Recipients:** ${wiz.recipientsCount} · **Gifts Each:** ${cnt}\n\nSelect a gift below (up to **100⭐**) or type a custom Star amount (1–100):`,
-          buildSgGiftButtons()
-        );
-        return;
-      }
-
-      if (action === 'gift') {
-        const gift = resolveGiftSpec(arg ?? 'teddy');
-        if (gift.error) {
-          botReply(BOT_DM_ID, gift.error);
-          return;
-        }
-        const next: SendGiftsWizardState = {
-          ...wiz,
-          giftLabel: gift.label,
-          giftCost: gift.cost,
-          step: 'targets',
-        };
-        setSendGiftsWizard(next);
-        const prompt = buildSgTargetsPrompt(next);
-        editSgMsg(prompt.text, prompt.buttons);
-        return;
-      }
-
-      if (action === 'step_targets') {
-        const next: SendGiftsWizardState = { ...wiz, step: 'targets' };
-        setSendGiftsWizard(next);
-        const prompt = buildSgTargetsPrompt(next);
-        editSgMsg(prompt.text, prompt.buttons);
-        return;
-      }
-
-      if (action === 'step_cmt') {
-        const next: SendGiftsWizardState = { ...wiz, step: 'comment' };
-        setSendGiftsWizard(next);
-        const prompt = buildSgCommentPrompt(next);
-        editSgMsg(prompt.text, prompt.buttons);
-        return;
-      }
-
-      if (action === 'cmt') {
-        if (arg === 'yes') {
-          setSendGiftsWizard({ ...wiz, step: 'comment_text' });
-          editSgMsg(
-            '✍️ Send your **gift comment** now (max 128 chars, attached to each gift):',
-            [
-              [{ label: 'Not Required', callbackData: 'sg:cmt:no' }],
-              [{ label: 'Cancel', callbackData: 'sg:cancel' }],
-            ]
-          );
-          return;
-        }
-        const next: SendGiftsWizardState = { ...wiz, comment: '', step: 'ready' };
-        setSendGiftsWizard(next);
-        const prompt = buildSgPaymentPrompt(next);
-        editSgMsg(prompt.text, prompt.buttons);
-        return;
-      }
-
-      if (action === 'dispatch') {
-        if (wiz.targets.length === 0) {
-          botReply(BOT_DM_ID, 'Please enter recipient `@usernames` or user IDs first.');
-          return;
-        }
-        const totalDelivered = wiz.targets.length * wiz.giftsEach;
-        const subtotalStars = totalDelivered * wiz.giftCost;
-        const isOwner = activeSender.id === BOT_OWNER_ID;
-        const feeStars = !isOwner && subtotalStars >= 100 ? Math.floor((subtotalStars * 10) / 100) : 0;
-        const totalStars = subtotalStars + feeStars;
-        recordPayment(activeSender.id, activeSender.username, 'sendgifts', subtotalStars, feeStars, 'paid');
-        setSendGiftsWizard(null);
-        editSgMsg(
-          `🎉 **Star Gift Delivery Complete** (${totalStars}⭐${feeStars > 0 ? ` incl. ${feeStars}⭐ fee` : ''})\n\n` +
-            `**Gift:** ${wiz.giftLabel} · **Delivered:** ${totalDelivered}/${totalDelivered}\n` +
-            `**Delivered to:**\n` +
-            wiz.targets.map((t) => `• ${t} × ${wiz.giftsEach}`).join('\n')
-        );
-        return;
-      }
-    }
-  };
-
-  const buildSgRecipientsButtons = (): InlineBtn[][] => [
-    [
-      { label: '1', callbackData: 'sg:rec:1' },
-      { label: '2', callbackData: 'sg:rec:2' },
-      { label: '3', callbackData: 'sg:rec:3' },
-      { label: '5', callbackData: 'sg:rec:5' },
-      { label: '10', callbackData: 'sg:rec:10' },
-    ],
-    [
-      { label: '25', callbackData: 'sg:rec:25' },
-      { label: '50', callbackData: 'sg:rec:50' },
-      { label: '100', callbackData: 'sg:rec:100' },
-    ],
-    [{ label: 'Cancel', callbackData: 'sg:cancel' }],
-  ];
-
-  const buildSgCountButtons = (): InlineBtn[][] => [
-    [
-      { label: '1 Gift', callbackData: 'sg:cnt:1' },
-      { label: '2 Gifts', callbackData: 'sg:cnt:2' },
-      { label: '3 Gifts', callbackData: 'sg:cnt:3' },
-      { label: '5 Gifts', callbackData: 'sg:cnt:5' },
-    ],
-    [
-      { label: '« Back', callbackData: 'sg:step_rec' },
-      { label: 'Cancel', callbackData: 'sg:cancel' },
-    ],
-  ];
-
-  const buildSgGiftButtons = (): InlineBtn[][] => {
-    const entries = Object.entries(STAR_GIFT_PRESETS);
-    const rows: InlineBtn[][] = [];
-    for (let i = 0; i < entries.length; i += 2) {
-      rows.push(
-        entries.slice(i, i + 2).map(([key, val]) => ({
-          label: val.label,
-          callbackData: `sg:gift:${key}`,
-        }))
-      );
-    }
-    rows.push([
-      { label: '« Back', callbackData: 'sg:step_cnt' },
-      { label: 'Cancel', callbackData: 'sg:cancel' },
-    ]);
-    return rows;
-  };
-
-  const buildSgTargetsPrompt = (wiz: SendGiftsWizardState) => ({
-    text:
-      `👤 **Step 4/6 — Recipients (Anyone in Telegram)**\n\n` +
-      `• **Gift:** ${wiz.giftLabel}\n` +
-      `• **Recipients Planned:** ${wiz.recipientsCount} · **Gifts Each:** ${wiz.giftsEach}\n\n` +
-      `Send **@usernames**, public **@channels**, or numeric **user IDs** (e.g. \`@alex_member @maya_racer\`):`,
-    buttons: [
-      [{ label: '« Back', callbackData: 'sg:step_gift' }],
-      [{ label: 'Cancel', callbackData: 'sg:cancel' }],
-    ] as InlineBtn[][],
-  });
-
-  const buildSgCommentPrompt = (wiz: SendGiftsWizardState) => ({
-    text:
-      `💬 **Step 5/6 — Gift Comment**\n\n` +
-      `• **Recipients (${wiz.targets.length}):** ${wiz.targets.slice(0, 6).join(', ')}\n` +
-      `• **Gift:** ${wiz.giftLabel} × ${wiz.giftsEach} each\n\n` +
-      `Would you like to include a comment with each gift?`,
-    buttons: [
-      [
-        { label: '💬 Add Comment', callbackData: 'sg:cmt:yes' },
-        { label: 'Not Required', callbackData: 'sg:cmt:no' },
-      ],
-      [
-        { label: '« Edit Recipients', callbackData: 'sg:step_targets' },
-        { label: 'Cancel', callbackData: 'sg:cancel' },
-      ],
-    ] as InlineBtn[][],
-  });
-
-  const buildSgPaymentPrompt = (wiz: SendGiftsWizardState) => {
-    const subtotalStars = wiz.targets.length * wiz.giftsEach * wiz.giftCost;
-    const isOwner = activeSender.id === BOT_OWNER_ID;
-    const feeStars = !isOwner && subtotalStars >= 100 ? Math.floor((subtotalStars * 10) / 100) : 0;
-    const totalStars = subtotalStars + feeStars;
-    const cmtLine = wiz.comment ? `\`${wiz.comment}\`` : '_Not required (no comment)_';
-    const feeLine =
-      feeStars > 0
-        ? `• **Service Fee (10%):** +${feeStars} ⭐\n`
-        : `• **Service Fee:** 0 ⭐ (${isOwner ? 'bot owner exempt' : 'free under 100⭐'})\n`;
-    return {
-      text:
-        `⭐ **Step 6/6 — Stars Required & Payment**\n\n` +
-        `• **Gift:** ${wiz.giftLabel} (${wiz.giftCost}⭐ each)\n` +
-        `• **Recipients (${wiz.targets.length}):** ${wiz.targets.join(', ')}\n` +
-        `• **Gifts Each:** ${wiz.giftsEach} (Total gifts: ${wiz.targets.length * wiz.giftsEach})\n` +
-        `• **Comment:** ${cmtLine}\n` +
-        `• **Gifts Cost:** ${subtotalStars} ⭐\n` +
-        feeLine +
-        `• **Total Required:** **${totalStars} Telegram Stars**\n\n` +
-        `_Tap below to pay ${totalStars}⭐ via Telegram Stars and deliver your gifts automatically._`,
-      buttons: [
-        [{ label: `💳 Pay ${totalStars} ⭐ & Send Gifts`, callbackData: 'sg:dispatch' }],
-        [
-          { label: '« Edit Comment', callbackData: 'sg:step_cmt' },
-          { label: 'Cancel', callbackData: 'sg:cancel' },
-        ],
-      ] as InlineBtn[][],
-    };
   };
 
   const buildWinnersButtons = (gid: number): InlineBtn[][] => [
@@ -2130,7 +1706,7 @@ export default function TelegramBotPreview() {
   ];
 
   const buildGiftsButtons = (gid: number): InlineBtn[][] => {
-    const entries = Object.entries(STAR_GIFT_PRESETS);
+    const entries = Object.entries(PRIZE_PRESETS);
     const rows: InlineBtn[][] = [];
     for (let i = 0; i < entries.length; i += 2) {
       rows.push(
@@ -2149,7 +1725,7 @@ export default function TelegramBotPreview() {
 
   const buildCommentButtons = (gid: number): InlineBtn[][] => [
     [
-      { label: '💬 Comment', callbackData: `sd:cmt:${gid}:yes` },
+      { label: '💬 Add Note', callbackData: `sd:cmt:${gid}:yes` },
       { label: 'Not Required', callbackData: `sd:cmt:${gid}:no` },
     ],
     [
@@ -2158,34 +1734,19 @@ export default function TelegramBotPreview() {
     ],
   ];
 
-  const buildDepositStep = (wiz: DailyWizardState, balance: number) => {
-    const required = wiz.topN * wiz.giftCost;
-    const shortfall = Math.max(0, required - balance);
-    const commentDisplay = wiz.comment ? `\`${wiz.comment}\`` : '_(none — normal gift)_';
-    const statusLine =
-      shortfall > 0
-        ? `⚠️ **Deposit needed:** **${shortfall} Stars** to launch this 24-hour race.`
-        : `✅ **Vault balance covers this giveaway!** Ready to start 24h race.`;
-    const primaryRow: InlineBtn[] =
-      shortfall > 0
-        ? [
-            { label: `💳 Deposit ${shortfall} ⭐`, callbackData: `vault:fund:${wiz.groupId}:${shortfall}` },
-            { label: '🔄 Refresh', callbackData: `sd:review:${wiz.groupId}` },
-          ]
-        : [{ label: '🚀 Start 24h Race', callbackData: `sd:confirm:${wiz.groupId}` }];
+  const buildDailyReviewStep = (wiz: DailyWizardState) => {
+    const commentDisplay = wiz.comment ? `\`${wiz.comment}\`` : '_(none)_';
     return {
       text:
-        `⭐ **Step 4/4 — Star Balance Deposit**\n` +
+        `🚀 **Step 4/4 — Review & Launch 24h Race**\n` +
         `**Group:** ${wiz.groupTitle}\n` +
         `**Winners:** Top **${wiz.topN}** chatters\n` +
-        `**Gift:** ${wiz.giftLabel} _(max 100⭐)_\n` +
-        `**Comment:** ${commentDisplay}\n` +
-        `**Duration:** **24 hours** from launch _(auto-payout + auto-stop)_\n\n` +
-        `**Required Balance:** **${required} Stars** (${wiz.topN} × ${wiz.giftCost}⭐)\n` +
-        `**Current Vault:** **${balance} Stars**\n` +
-        statusLine,
+        `**Prize:** ${wiz.giftLabel}\n` +
+        `**Note:** ${commentDisplay}\n` +
+        `**Duration:** **24 hours** from launch _(auto-announces winners)_\n` +
+        `**Cost:** **100% Free (Host delivers)**`,
       buttons: [
-        primaryRow,
+        [{ label: '🚀 Launch Free 24h Race', callbackData: `sd:confirm:${wiz.groupId}` }],
         [
           { label: '« Back', callbackData: `sd:step_cmt:${wiz.groupId}` },
           { label: 'Cancel', callbackData: 'sd:cancel' },
@@ -2194,10 +1755,9 @@ export default function TelegramBotPreview() {
     };
   };
 
-  const renderStarVaultPanel = (gid: number, overrideCfg?: DailyGiveawayConfig | null) => {
+  const renderDailyPanel = (gid: number, overrideCfg?: DailyGiveawayConfig | null) => {
     const grp = groups.find((g) => g.groupId === gid) ?? null;
     const grpDisplay = formatGroupDisplay(grp);
-    const balance = starVaults[gid] ?? 0;
     const cfg = overrideCfg !== undefined ? overrideCfg : (dailyGiveaways[gid] ?? null);
     const map = dailyCountsRef.current.get(gid);
     const leaders = map
@@ -2209,25 +1769,23 @@ export default function TelegramBotPreview() {
       leaders.length > 0
         ? leaders.map(([_, u], idx) => `${idx + 1}. @${u.username} — **${u.count}** msgs`).join('\n')
         : 'No eligible chat messages recorded yet.';
-    const commentDisplay = cfg?.comment ? `\`${cfg.comment}\`` : '_(none — normal gift)_';
+    const commentDisplay = cfg?.comment ? `\`${cfg.comment}\`` : '_(none)_';
     const dailyLine =
       cfg && cfg.enabled
-        ? `**Status:** Active 24h Race (${formatRaceTimeLeft(cfg.endsAt, Date.now())})\n**Prize:** Top **${cfg.topN}** (1–20) · ${cfg.giftLabel}\n**Comment:** ${commentDisplay}\n**Required:** **${cfg.topN * cfg.giftCostStars} Stars**`
-        : '**Status:** Inactive _(run `/daily` to launch a 24h race)_';
+        ? `**Status:** Active 24h Race (${formatRaceTimeLeft(cfg.endsAt, Date.now())})\n**Prize:** Top **${cfg.topN}** (1–20) · ${cfg.giftLabel}\n**Note:** ${commentDisplay}\n**Cost:** **Free (Host delivers)**`
+        : '**Status:** Inactive _(tap Start Free 24h Race below)_';
     return {
       text:
-        `⭐ **Star Vault & 24h Daily Race**\n` +
+        `🏆 **24-Hour Daily Chatter Race**\n` +
         `**Connected:** ${grpDisplay}\n` +
-        `💰 **Stored Balance:** **${balance} Stars**\n` +
         `${dailyLine}\n\n` +
         `**Current Top Chatters (Admins excluded):**\n${leaderLines}`,
       buttons: [
-        [{ label: '🚀 Start 24h Daily Race', callbackData: `sd:begin:${gid}` }],
+        [{ label: '🚀 Start Free 24h Race', callbackData: `sd:begin:${gid}` }],
         [
-          { label: '+100 ⭐ Deposit', callbackData: `vault:fund:${gid}:100` },
-          { label: '🏁 Finish & Pay Now', callbackData: `vault:payout:${gid}` },
+          { label: '🏁 End Active Race', callbackData: `vault:payout:${gid}` },
+          { label: '🔄 Switch Group', callbackData: 'gvswitch' },
         ],
-        [{ label: '🔄 Switch Group', callbackData: 'gvswitch' }],
       ] as InlineBtn[][],
     };
   };
@@ -2262,45 +1820,25 @@ export default function TelegramBotPreview() {
           .sort((a, b) => b[1].count - a[1].count)
           .slice(0, cfg.topN)
       : [];
-    if (ranked.length === 0) {
-      botReply(replyChat, 'No eligible chatters recorded during this 24h race.');
-      return;
-    }
-    let remaining = starVaults[gid] ?? 0;
-    const delivered: string[] = [];
-    let skipped = 0;
-    for (const [, info] of ranked) {
-      if (remaining < cfg.giftCostStars) {
-        skipped++;
-        continue;
-      }
-      remaining -= cfg.giftCostStars;
-      delivered.push(
-        `${delivered.length + 1}. @${info.username} (${info.count} msgs) → **${cfg.giftLabel}**`
-      );
-    }
-    setStarVaults((prev) => ({ ...prev, [gid]: remaining }));
     setDailyGiveaways((prev) => ({
       ...prev,
       [gid]: { ...cfg, enabled: false },
     }));
     dailyCountsRef.current.set(gid, new Map());
 
-    if (delivered.length === 0) {
-      botReply(
-        replyChat,
-        `Not enough stored Stars in the vault (**${remaining}⭐** left, need **${cfg.giftCostStars}⭐** per gift). Run \`/daily\` to deposit & start again.`
-      );
+    if (ranked.length === 0) {
+      botReply(replyChat, '🏁 **24h Daily Race Ended** — no eligible chatters recorded.');
       return;
     }
+    const winners = ranked.map(
+      ([, info], idx) => `${idx + 1}. @${info.username} (${info.count} msgs) → **${cfg.giftLabel}**`
+    );
     const commentBlock = cfg.comment ? `\n\n💬 _"${cfg.comment}"_` : '';
-    const footer = skipped > 0 ? `\n\n_(${skipped} winner(s) skipped due to low Star balance)_` : '';
     const announcement =
-      `🎁 **24h Daily Race Ended & Gifts Delivered!**\n` +
-      `Top **${delivered.length}** chatter(s) received **${cfg.giftLabel}**\n\n` +
-      `${delivered.join('\n')}${commentBlock}\n` +
-      `💰 Remaining vault: **${remaining} Stars**${footer}\n` +
-      `🏁 _This giveaway has ended. Run \`/daily\` to host another._`;
+      `🏆 **24h Daily Race Ended — Winners!**\n` +
+      `Top **${winners.length}** chatter(s) won **${cfg.giftLabel}** _(host delivers)_:\n\n` +
+      `${winners.join('\n')}${commentBlock}\n\n` +
+      `🏁 _This race has ended. Run \`/daily\` to host another._`;
     botReply(gid, announcement);
     if (replyChat !== gid) {
       botReply(replyChat, announcement);
@@ -2314,17 +1852,14 @@ export default function TelegramBotPreview() {
     if (cmd === '/start') {
       const rows: InlineBtn[][] = [
         [
-          { label: '🎁 Send Gifts', callbackData: 'start:sendgifts' },
-          { label: '🎲 Airdrop Draw', callbackData: 'start:airdrop' },
-        ],
-        [
+          { label: '🎉 Host Free Giveaway', callbackData: 'start:airdrop' },
           { label: '🏁 Live Giveaway', callbackData: 'start:giveaway' },
-          { label: '⭐ Daily Race (24h)', callbackData: 'start:daily' },
         ],
         [
+          { label: '🏆 24h Daily Race', callbackData: 'start:daily' },
           { label: '📌 Pick Group', callbackData: 'start:pickgc' },
-          { label: '💬 Commands', callbackData: 'start:help' },
         ],
+        [{ label: '💬 Commands', callbackData: 'start:help' }],
         [{ label: '➕ Add to a Group', callbackData: 'start:addgroup' }],
       ];
       if (activeSender.id === BOT_OWNER_ID) {
@@ -2332,9 +1867,9 @@ export default function TelegramBotPreview() {
       }
       botReply(
         activeChatId,
-        `**Welcome to Elite Gifts & Giveaways**\n` +
-          `Everything in one place for Star gifts & group contests\n\n` +
-          `⭐ **24h Daily Race** · 🎲 **Airdrops** · 🎁 **Star Gifts** · ⏳ **Hold Still**\n` +
+        `**Welcome to Elite Giveaways**\n` +
+          `Everything in one place for 100% free group giveaways & 24h daily races\n\n` +
+          `🎉 **Free Giveaways** · 🏆 **24h Daily Races** · ⏳ **Hold Still** · 🏁 **Chat Race**\n` +
           `Sponsored by @comworldwide\n\n` +
           `Please choose an option below`,
         userMsgId,
@@ -2378,7 +1913,6 @@ export default function TelegramBotPreview() {
         );
         return;
       }
-      setSendGiftsWizard(null);
       setDailyWizard(null);
       setAirdropWizard(null);
       const inlineText = raw.replace(/^\/\S+/, '').trim();
@@ -2425,8 +1959,7 @@ export default function TelegramBotPreview() {
     }
 
     if (cmd === '/cancel') {
-      const hadWizard = Boolean(sendGiftsWizard || dailyWizard || broadcastWizard || airdropWizard);
-      setSendGiftsWizard(null);
+      const hadWizard = Boolean(dailyWizard || broadcastWizard || airdropWizard);
       setDailyWizard(null);
       setAirdropWizard(null);
       setBroadcastWizard(null);
@@ -2449,50 +1982,12 @@ export default function TelegramBotPreview() {
     if (cmd === '/help') {
       botReply(
         activeChatId,
-        `**@${BOT_USERNAME} Gifting & Giveaways**\nSelect a feature below:` +
+        `**@${BOT_USERNAME} Free Giveaways & Daily Races**\nSelect a feature below:` +
           (isBotDm
-            ? '\n\n`/sendgifts` `/airdrop` `/daily` `/giveaway` `/pickgc` `/endgiveaway` `/cancel`'
+            ? '\n\n`/airdrop` `/endairdrop` `/daily` `/giveaway` `/pickgc` `/endgiveaway` `/cancel`'
             : ''),
         userMsgId,
         HelpButtons()
-      );
-      return;
-    }
-
-    if (cmd === '/sendgifts') {
-      if (!isBotDm) {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === userMsgId ? { ...m, deleted: true, deletedReason: 'Moved to private DM' } : m
-          )
-        );
-        botReply(
-          activeChatId,
-          '🔒 `/sendgifts` works in **my DM** so your payment stays private.\nTap below to continue.',
-          undefined,
-          [[{ label: 'Open Bot DM to Send Gifts', callbackData: 'nav:dm' }]],
-          undefined,
-          { ephemeral: true, visibleToUserId: activeSender.id }
-        );
-        return;
-      }
-      setDailyWizard(null);
-      setAirdropWizard(null);
-      setBroadcastWizard(null);
-      setSendGiftsWizard({
-        step: 'recipients',
-        recipientsCount: 1,
-        giftsEach: 1,
-        giftLabel: '🧸 Teddy (15⭐)',
-        giftCost: 15,
-        comment: '',
-        targets: [],
-      });
-      botReply(
-        BOT_DM_ID,
-        '🎁 **Send Telegram Star Gifts** (Up to 100⭐ per gift)\n\n**Step 1/6 — How Many Recipients?** (1 to 100)\n_Tap a number below or type any number from 1 to 100:_',
-        userMsgId,
-        buildSgRecipientsButtons()
       );
       return;
     }
@@ -2506,16 +2001,15 @@ export default function TelegramBotPreview() {
         );
         botReply(
           activeChatId,
-          '🔒 `/airdrop` works in **my DM**. Tap below to create a timed raffle airdrop.',
+          '🔒 `/airdrop` works in **my DM**. Tap below to create a free timed giveaway.',
           undefined,
-          [[{ label: 'Open Bot DM for Airdrop', callbackData: 'nav:dm' }]],
+          [[{ label: 'Open Bot DM for Giveaway', callbackData: 'nav:dm' }]],
           undefined,
           { ephemeral: true, visibleToUserId: activeSender.id }
         );
         return;
       }
       setDailyWizard(null);
-      setSendGiftsWizard(null);
       setBroadcastWizard(null);
       const defaultHost = activeSender.username
         ? `@${activeSender.username}`
@@ -2524,16 +2018,15 @@ export default function TelegramBotPreview() {
         step: 'slots',
         totalSlots: 15,
         durationSec: 300,
-        giftLabel: '🧸 Teddy (15⭐)',
-        giftCost: 15,
+        giftLabel: '🎁 Mystery Prize',
         hostName: defaultHost,
         mustJoinChat: null,
       });
       botReply(
         BOT_DM_ID,
-        `🎁 **Raffle Airdrop — Step 1/6: Number of Winners**\n` +
-          `Create a custom-timer airdrop with a custom Host name and live **30s** participant updates.\n\n` +
-          `_Tap a number below, type 1–100, or launch an instant 15× 🧸 sample:_`,
+        `🎁 **Free Giveaway — Step 1/6: Number of Winners**\n` +
+          `Create a 100% free timed giveaway with any prize, custom Host name, and live **30s** participant updates.\n\n` +
+          `_Tap a number below, type 1–100, or launch an instant sample:_`,
         userMsgId,
         [
           [
@@ -2543,11 +2036,31 @@ export default function TelegramBotPreview() {
             { label: '25', callbackData: 'drop:slots:25' },
           ],
           [
-            { label: '⚡ Instant Sample: 15× 🧸 (5m)', callbackData: 'drop:demo:300' },
+            { label: '⚡ Instant Sample: 15 Winners (5m)', callbackData: 'drop:demo:300' },
             { label: 'Cancel', callbackData: 'drop:cancel' },
           ],
         ]
       );
+      return;
+    }
+
+    if (cmd === '/endairdrop') {
+      const activeDrop = airdrops.find((a) => a.creatorId === activeSender.id && a.status === 'active');
+      if (!activeDrop) {
+        botReply(activeChatId, 'No active timed giveaway found.', userMsgId);
+        return;
+      }
+      setAirdrops((prev) =>
+        prev.map((a) => (a.code === activeDrop.code ? { ...a, status: 'finalized' } : a))
+      );
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === activeDrop.cardMsgId
+            ? { ...m, text: buildAirdropEndedText(activeDrop), inlineButtons: undefined }
+            : m
+        )
+      );
+      botReply(activeChatId, `✅ Ended giveaway \`${activeDrop.code}\` and drew winners.`, userMsgId);
       return;
     }
 
@@ -2563,7 +2076,7 @@ export default function TelegramBotPreview() {
         );
         botReply(
           activeChatId,
-          `🔒 Giveaway & Star Vault commands work **only in my DM** so nobody else can see them.\nOpen **@${BOT_USERNAME}** DM and select your group first.`,
+          `🔒 Giveaway & Daily Race setup commands work **only in my DM** so nobody else sees drafts.\nOpen **@${BOT_USERNAME}** DM and select your group first.`,
           undefined,
           [[{ label: 'Open Bot DM', callbackData: 'nav:dm' }]],
           undefined,
@@ -2676,7 +2189,7 @@ export default function TelegramBotPreview() {
       }
 
       if (cmd === '/daily') {
-        const panel = renderStarVaultPanel(targetGroup.groupId);
+        const panel = renderDailyPanel(targetGroup.groupId);
         botReply(BOT_DM_ID, panel.text, userMsgId, panel.buttons);
         return;
       }
@@ -2849,89 +2362,6 @@ export default function TelegramBotPreview() {
       return;
     }
 
-    if (isBotDm && sendGiftsWizard) {
-      if (sendGiftsWizard.step === 'recipients') {
-        const n = Number(trimmed);
-        if (!/^\d+$/.test(trimmed) || n < 1 || n > 100) {
-          botReply(BOT_DM_ID, 'Enter a valid number of recipients between 1 and 100.', msgId);
-          return;
-        }
-        setSendGiftsWizard({ ...sendGiftsWizard, recipientsCount: n, step: 'count' });
-        botReply(
-          BOT_DM_ID,
-          `🎁 **Step 2/6 — Gifts per Recipient**\n\n• **Recipients:** ${n}\nHow many gifts should each recipient get? (Tap or type 1–20)`,
-          msgId,
-          buildSgCountButtons()
-        );
-        return;
-      }
-      if (sendGiftsWizard.step === 'count') {
-        const cnt = Number(trimmed);
-        if (!/^\d+$/.test(trimmed) || cnt < 1 || cnt > 20) {
-          botReply(BOT_DM_ID, 'Enter a valid number of gifts per recipient between 1 and 20.', msgId);
-          return;
-        }
-        setSendGiftsWizard({ ...sendGiftsWizard, giftsEach: cnt, step: 'gift' });
-        botReply(
-          BOT_DM_ID,
-          `🎁 **Step 3/6 — Choose Star Gift**\n\n• **Recipients:** ${sendGiftsWizard.recipientsCount} · **Gifts Each:** ${cnt}\n\nSelect a gift below (up to **100⭐**) or type a custom Star amount (1–100):`,
-          msgId,
-          buildSgGiftButtons()
-        );
-        return;
-      }
-      if (sendGiftsWizard.step === 'gift') {
-        const gift = resolveGiftSpec(trimmed);
-        if (gift.error) {
-          botReply(BOT_DM_ID, gift.error, msgId);
-          return;
-        }
-        const next: SendGiftsWizardState = {
-          ...sendGiftsWizard,
-          giftLabel: gift.label,
-          giftCost: gift.cost,
-          step: 'targets',
-        };
-        setSendGiftsWizard(next);
-        const prompt = buildSgTargetsPrompt(next);
-        botReply(BOT_DM_ID, prompt.text, msgId, prompt.buttons);
-        return;
-      }
-      if (sendGiftsWizard.step === 'targets') {
-        const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
-        const valid = tokens.filter((t) => /^@[a-zA-Z0-9_]{3,64}$/.test(t) || /^\d+$/.test(t));
-        const bad = tokens.filter((t) => !valid.includes(t));
-        if (bad.length > 0 || valid.length === 0) {
-          botReply(
-            BOT_DM_ID,
-            `⚠️ Could not resolve: ${bad.join(', ') || trimmed}\n\nSend valid \`@usernames\` or numeric user IDs.`,
-            msgId
-          );
-          return;
-        }
-        const next: SendGiftsWizardState = {
-          ...sendGiftsWizard,
-          targets: valid,
-          recipientsCount: valid.length,
-          step: 'comment',
-        };
-        setSendGiftsWizard(next);
-        const prompt = buildSgCommentPrompt(next);
-        botReply(BOT_DM_ID, prompt.text, msgId, prompt.buttons);
-        return;
-      }
-      if (sendGiftsWizard.step === 'comment_text') {
-        const comment = ['none', 'no', '-'].includes(trimmed.toLowerCase())
-          ? ''
-          : trimmed.slice(0, 128);
-        const next: SendGiftsWizardState = { ...sendGiftsWizard, comment, step: 'ready' };
-        setSendGiftsWizard(next);
-        const prompt = buildSgPaymentPrompt(next);
-        botReply(BOT_DM_ID, prompt.text, msgId, prompt.buttons);
-        return;
-      }
-    }
-
     if (isBotDm && dailyWizard) {
       if (dailyWizard.step === 'winners') {
         const n = Number(trimmed);
@@ -2943,28 +2373,23 @@ export default function TelegramBotPreview() {
         setDailyWizard(next);
         botReply(
           BOT_DM_ID,
-          `🎁 **Step 2/4 — Select Gift** (${dailyWizard.groupTitle})\n**Winners:** Top **${n}** chatters\n\nChoose any gift up to **100 Stars** below, or type a Star amount (1–100):`,
+          `🎁 **Step 2/4 — Prize** (${dailyWizard.groupTitle})\n**Winners:** Top **${n}** chatters\n\nChoose a preset prize below or type any custom prize text:`,
           msgId,
           buildGiftsButtons(dailyWizard.groupId)
         );
         return;
       }
       if (dailyWizard.step === 'gift') {
-        const gift = resolveGiftSpec(trimmed);
-        if (gift.error) {
-          botReply(BOT_DM_ID, gift.error, msgId);
-          return;
-        }
+        const prize = resolvePrizeSpec(trimmed);
         const next: DailyWizardState = {
           ...dailyWizard,
-          giftLabel: gift.label,
-          giftCost: gift.cost,
+          giftLabel: prize.label,
           step: 'comment',
         };
         setDailyWizard(next);
         botReply(
           BOT_DM_ID,
-          `💬 **Step 3/4 — Gift Comment** (${dailyWizard.groupTitle})\n**Winners:** Top **${dailyWizard.topN}** · **Gift:** ${gift.label}\n\nWould you like to include a custom message with each delivered gift?`,
+          `💬 **Step 3/4 — Winner Note** (${dailyWizard.groupTitle})\n**Winners:** Top **${dailyWizard.topN}** · **Prize:** ${prize.label}\n\nWould you like to include a custom note when announcing winners?`,
           msgId,
           buildCommentButtons(dailyWizard.groupId)
         );
@@ -2972,10 +2397,10 @@ export default function TelegramBotPreview() {
       }
       if (dailyWizard.step === 'comment_text') {
         const comment = ['none', 'no', '-'].includes(trimmed.toLowerCase()) ? '' : trimmed;
-        const next: DailyWizardState = { ...dailyWizard, comment, step: 'deposit' };
+        const next: DailyWizardState = { ...dailyWizard, comment, step: 'review' };
         setDailyWizard(next);
-        const dep = buildDepositStep(next, starVaults[dailyWizard.groupId] ?? 0);
-        botReply(BOT_DM_ID, dep.text, msgId, dep.buttons);
+        const rev = buildDailyReviewStep(next);
+        botReply(BOT_DM_ID, rev.text, msgId, rev.buttons);
         return;
       }
     }
@@ -2991,7 +2416,7 @@ export default function TelegramBotPreview() {
         setAirdropWizard({ ...airdropWizard, totalSlots: n, step: 'duration' });
         botReply(
           BOT_DM_ID,
-          `⏳ **Raffle Airdrop — Step 2/6: Duration**\n• **Winners:** **${n}**\n\nPick a duration below or tap **⏱ Custom Time** (e.g. \`45s\`, \`20m\`, \`2h\`, \`1d\`):`,
+          `⏳ **Free Giveaway — Step 2/6: Duration**\n• **Winners:** **${n}**\n\nPick a duration below or tap **⏱ Custom Time** (e.g. \`45s\`, \`20m\`, \`2h\`, \`1d\`):`,
           msgId,
           [
             [
@@ -3021,16 +2446,16 @@ export default function TelegramBotPreview() {
         setAirdropWizard({ ...airdropWizard, durationSec: sec, step: 'gift' });
         botReply(
           BOT_DM_ID,
-          `🎁 **Raffle Airdrop — Step 3/6: Choose Gift**\n• **Winners:** **${airdropWizard.totalSlots}** · **Duration:** **${formatAirdropDuration(sec)}**\n\nSelect a gift or type a Star amount (1–100):`,
+          `🎁 **Free Giveaway — Step 3/6: Prize**\n• **Winners:** **${airdropWizard.totalSlots}** · **Duration:** **${formatAirdropDuration(sec)}**\n\nType any custom prize text (e.g. \`50 USDT\`, \`Discord Nitro\`, \`VIP Role\`) or tap a quick preset:`,
           msgId,
           [
             [
-              { label: '🧸 Teddy (15⭐)', callbackData: 'drop:gift:teddy' },
-              { label: '❤️ Heart (15⭐)', callbackData: 'drop:gift:heart' },
+              { label: '🧸 Teddy Gift', callbackData: 'drop:gift:teddy' },
+              { label: '❤️ Heart Gift', callbackData: 'drop:gift:heart' },
             ],
             [
-              { label: '🎁 Gift Box (25⭐)', callbackData: 'drop:gift:giftbox' },
-              { label: '💎 Diamond (100⭐)', callbackData: 'drop:gift:diamond' },
+              { label: '🎁 Gift Box', callbackData: 'drop:gift:giftbox' },
+              { label: '💎 Diamond Prize', callbackData: 'drop:gift:diamond' },
             ],
             [{ label: 'Cancel', callbackData: 'drop:cancel' }],
           ]
@@ -3038,22 +2463,17 @@ export default function TelegramBotPreview() {
         return;
       }
       if (airdropWizard.step === 'gift') {
-        const gift = resolveGiftSpec(trimmed);
-        if (gift.error) {
-          botReply(BOT_DM_ID, gift.error, msgId);
-          return;
-        }
+        const prize = resolvePrizeSpec(trimmed);
         const hostVal = airdropWizard.hostName || defaultHost;
         setAirdropWizard({
           ...airdropWizard,
-          giftLabel: gift.label,
-          giftCost: gift.cost,
+          giftLabel: prize.label,
           hostName: hostVal,
           step: 'host',
         });
         botReply(
           BOT_DM_ID,
-          `👤 **Raffle Airdrop — Step 4/6: Host Name**\n• **Current Host:** \`${hostVal}\`\n\nTap below to keep this name, or type any custom host / brand name:`,
+          `👤 **Free Giveaway — Step 4/6: Host Name**\n• **Current Host:** \`${hostVal}\`\n\nTap below to keep this name, or type any custom host / brand name:`,
           msgId,
           [
             [{ label: `✅ Use ${hostVal.slice(0, 24)}`, callbackData: 'drop:host:keep' }],
@@ -3067,7 +2487,7 @@ export default function TelegramBotPreview() {
         setAirdropWizard({ ...airdropWizard, hostName: nextHost, step: 'required_chat' });
         botReply(
           BOT_DM_ID,
-          `📢 **Raffle Airdrop — Step 5/6: Required Channel / Group**\n• **Host:** ${nextHost}\n\nSend a \`@channel\` handle (e.g. \`@comworldwide\`) or tap **Skip**:`,
+          `📢 **Free Giveaway — Step 5/6: Required Channel / Group**\n• **Host:** ${nextHost}\n\nSend a \`@channel\` handle (e.g. \`@comworldwide\`) or tap **Skip**:`,
           msgId,
           [
             [{ label: '⏭ Skip (Open to Everyone)', callbackData: 'drop:req:skip' }],
@@ -3080,20 +2500,17 @@ export default function TelegramBotPreview() {
         const cond = ['skip', 'none', 'no'].includes(trimmed.toLowerCase()) ? null : trimmed.split(/\s+/)[0];
         const next: AirdropWizardState = { ...airdropWizard, mustJoinChat: cond, step: 'ready' };
         setAirdropWizard(next);
-        const subtotal = next.totalSlots * next.giftCost;
-        const fee = sender.id !== BOT_OWNER_ID && subtotal >= 100 ? Math.floor((subtotal * 10) / 100) : 0;
-        const total = subtotal + fee;
         botReply(
           BOT_DM_ID,
-          `💳 **Raffle Airdrop — Review & Launch**\n\n` +
+          `🎉 **Free Giveaway — Review & Launch**\n\n` +
             `• **Host:** ${next.hostName}\n` +
             `• **Prize:** ${next.totalSlots}× ${next.giftLabel}\n` +
             `• **Duration:** ${formatAirdropDuration(next.durationSec)}\n` +
             `• **Condition:** ${next.mustJoinChat ? `Join ${next.mustJoinChat}` : 'Open to everyone'}\n` +
-            `• **Total Required:** **${total}⭐**`,
+            `• **Cost:** **100% Free (Host delivers)**`,
           msgId,
           [
-            [{ label: `💳 Pay ${total}⭐ & Launch Airdrop`, callbackData: 'drop:launch' }],
+            [{ label: '🚀 Launch Free Giveaway', callbackData: 'drop:launch' }],
             [{ label: 'Cancel', callbackData: 'drop:cancel' }],
           ]
         );
@@ -3191,9 +2608,9 @@ export default function TelegramBotPreview() {
   const currentChatTitle = isBotDm ? BOT_NAME : activeGroup?.groupTitle ?? BOT_NAME;
 
   const currentChatSubtitle = isBotDm
-    ? `@${BOT_USERNAME} · Gifting & Giveaways`
+    ? `@${BOT_USERNAME} · Free Giveaways`
     : activeGroup
-    ? `${activeGroup.memberCount} members · Vault ${starVaults[activeGroup.groupId] ?? activeGroup.starBalance}⭐`
+    ? `${activeGroup.memberCount} members`
     : '';
 
   return (
@@ -3321,7 +2738,7 @@ export default function TelegramBotPreview() {
                     onClick={() => triggerEvent('daily')}
                     className="w-full px-4 py-2 text-left text-xs text-[#f4f4f5] hover:bg-[#dc2626] transition-colors cursor-pointer"
                   >
-                    Open /daily 24h Race Vault
+                    Open /daily 24h Race Setup
                   </button>
                   <button
                     onClick={() => triggerEvent('member_chat')}
@@ -3514,7 +2931,7 @@ export default function TelegramBotPreview() {
                                 >
                                   <img
                                     src="/assets/aistudio/giftbot_logo_5b32a279.png"
-                                    alt="Elite Gifts Logo"
+                                    alt="Elite Giveaways Logo"
                                     className="w-full h-full object-cover scale-[1.46]"
                                   />
                                 </div>

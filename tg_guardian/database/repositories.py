@@ -8,12 +8,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import (
+    CryptoInvoice,
     DailyChatCount,
     GiftAirdrop,
     GiftAirdropBroadcast,
     GiftAirdropClaim,
     Group,
     GroupSettings,
+    PendingAutoDelete,
     StarPayment,
     User,
 )
@@ -421,10 +423,15 @@ class GuardianRepository:
         required_chat_id: int | None = None,
         required_chat_title: str | None = None,
         required_chat_url: str | None = None,
+        extra_required_chats: str | None = None,
+        ref_bonus_max: int = 0,
+        is_custom_prize: bool = False,
+        banner_file_id: str | None = None,
         charge_id: str | None = None,
     ) -> GiftAirdrop:
         now = datetime.now(timezone.utc)
         clean_host = host_name.strip()[:64] if host_name and host_name.strip() else None
+        clean_banner = banner_file_id.strip()[:255] if banner_file_id and banner_file_id.strip() else None
         drop = GiftAirdrop(
             code=code[:32],
             creator_id=creator_id,
@@ -432,7 +439,7 @@ class GuardianRepository:
             host_name=clean_host,
             gift_id=gift_id[:64] if gift_id else None,
             gift_label=gift_label[:64],
-            gift_cost=max(1, int(gift_cost)),
+            gift_cost=0 if is_custom_prize else max(1, int(gift_cost)),
             comment=comment[:128],
             total_slots=max(1, int(total_slots)),
             claimed_slots=0,
@@ -445,6 +452,10 @@ class GuardianRepository:
             required_chat_id=required_chat_id,
             required_chat_title=required_chat_title[:255] if required_chat_title else None,
             required_chat_url=required_chat_url[:255] if required_chat_url else None,
+            extra_required_chats=extra_required_chats,
+            ref_bonus_max=max(0, int(ref_bonus_max)),
+            is_custom_prize=bool(is_custom_prize),
+            banner_file_id=clean_banner,
             broadcast_sent=False,
             charge_id=charge_id[:128] if charge_id else None,
             created_at=now,
@@ -600,6 +611,255 @@ class GuardianRepository:
         )
         await self.session.flush()
 
+    async def reset_and_mark_airdrop_winners(
+        self, airdrop_id: int, winner_user_ids: list[int]
+    ) -> None:
+        await self.session.execute(
+            update(GiftAirdropClaim)
+            .where(GiftAirdropClaim.airdrop_id == airdrop_id)
+            .values(is_winner=False)
+        )
+        if winner_user_ids:
+            await self.session.execute(
+                update(GiftAirdropClaim)
+                .where(
+                    GiftAirdropClaim.airdrop_id == airdrop_id,
+                    GiftAirdropClaim.user_id.in_(winner_user_ids),
+                )
+                .values(is_winner=True)
+            )
+        await self.session.flush()
+
+    async def replace_airdrop_winner(
+        self, airdrop_id: int, old_winner_id: int, new_winner_id: int
+    ) -> None:
+        await self.session.execute(
+            update(GiftAirdropClaim)
+            .where(
+                GiftAirdropClaim.airdrop_id == airdrop_id,
+                GiftAirdropClaim.user_id == old_winner_id,
+            )
+            .values(is_winner=False)
+        )
+        await self.session.execute(
+            update(GiftAirdropClaim)
+            .where(
+                GiftAirdropClaim.airdrop_id == airdrop_id,
+                GiftAirdropClaim.user_id == new_winner_id,
+            )
+            .values(is_winner=True)
+        )
+        await self.session.flush()
+
+    async def count_active_custom_giveaways(self, user_id: int) -> int:
+        stmt = select(func.count(GiftAirdrop.id)).where(
+            GiftAirdrop.creator_id == user_id,
+            GiftAirdrop.is_custom_prize.is_(True),
+            GiftAirdrop.is_active.is_(True),
+        )
+        return int((await self.session.execute(stmt)).scalar_one() or 0)
+
+    async def get_last_custom_giveaway_created_at(self, user_id: int) -> datetime | None:
+        stmt = (
+            select(GiftAirdrop.created_at)
+            .where(
+                GiftAirdrop.creator_id == user_id,
+                GiftAirdrop.is_custom_prize.is_(True),
+            )
+            .order_by(GiftAirdrop.created_at.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def upsert_pending_auto_deletes(
+        self, chat_id: int, message_ids: list[int], delete_at: datetime
+    ) -> None:
+        for mid in dict.fromkeys(int(m) for m in message_ids if m):
+            stmt = self._upsert_stmt(PendingAutoDelete).values(
+                chat_id=int(chat_id),
+                message_id=mid,
+                delete_at=delete_at,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[PendingAutoDelete.chat_id, PendingAutoDelete.message_id],
+                set_={"delete_at": delete_at},
+            )
+            await self.session.execute(stmt)
+        await self.session.flush()
+
+    async def list_due_auto_deletes(
+        self, now: datetime, limit: int = 200
+    ) -> list[PendingAutoDelete]:
+        stmt = (
+            select(PendingAutoDelete)
+            .where(PendingAutoDelete.delete_at <= now)
+            .order_by(PendingAutoDelete.delete_at.asc())
+            .limit(max(1, min(limit, 500)))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def delete_pending_auto_deletes(
+        self, chat_id: int, message_ids: list[int]
+    ) -> None:
+        clean = [int(m) for m in message_ids if m]
+        if not clean:
+            return
+        await self.session.execute(
+            delete(PendingAutoDelete).where(
+                PendingAutoDelete.chat_id == int(chat_id),
+                PendingAutoDelete.message_id.in_(clean),
+            )
+        )
+        await self.session.flush()
+
+    async def delete_pending_auto_delete_ids(self, row_ids: list[int]) -> None:
+        if not row_ids:
+            return
+        await self.session.execute(
+            delete(PendingAutoDelete).where(PendingAutoDelete.id.in_(row_ids))
+        )
+        await self.session.flush()
+
+    async def create_crypto_invoice(
+        self,
+        *,
+        code: str,
+        memo: str,
+        user_id: int,
+        username: str | None,
+        order_type: str,
+        asset: str,
+        network: str,
+        amount_stars: int,
+        expected_amount_raw: str,
+        display_amount: str,
+        usd_amount: str,
+        ton_usd_rate: str,
+        recipient_address: str,
+        order_json: str,
+        chat_id: int,
+        expires_at: datetime,
+        message_id: int | None = None,
+    ) -> CryptoInvoice:
+        inv = CryptoInvoice(
+            code=code,
+            memo=memo,
+            user_id=int(user_id),
+            username=(username or None),
+            order_type=order_type,
+            asset=asset.upper(),
+            network=network,
+            amount_stars=int(amount_stars),
+            expected_amount_raw=str(expected_amount_raw),
+            display_amount=display_amount,
+            usd_amount=usd_amount,
+            ton_usd_rate=ton_usd_rate,
+            recipient_address=recipient_address,
+            order_json=order_json,
+            status="pending",
+            chat_id=int(chat_id),
+            message_id=message_id,
+            expires_at=expires_at,
+        )
+        self.session.add(inv)
+        await self.session.flush()
+        return inv
+
+    async def set_crypto_invoice_message_id(self, invoice_id: int, message_id: int) -> None:
+        await self.session.execute(
+            update(CryptoInvoice)
+            .where(CryptoInvoice.id == int(invoice_id))
+            .values(message_id=int(message_id))
+        )
+        await self.session.flush()
+
+    async def get_crypto_invoice_by_code(self, code: str) -> CryptoInvoice | None:
+        stmt = select(CryptoInvoice).where(CryptoInvoice.code == code)
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_pending_crypto_invoices(
+        self, now: datetime, limit: int = 100
+    ) -> list[CryptoInvoice]:
+        stmt = (
+            select(CryptoInvoice)
+            .where(
+                CryptoInvoice.status == "pending",
+                CryptoInvoice.expires_at > now,
+            )
+            .order_by(CryptoInvoice.created_at.asc())
+            .limit(max(1, min(limit, 200)))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def expire_due_crypto_invoices(self, now: datetime) -> list[CryptoInvoice]:
+        stmt = select(CryptoInvoice).where(
+            CryptoInvoice.status == "pending",
+            CryptoInvoice.expires_at <= now,
+        )
+        rows = list((await self.session.execute(stmt)).scalars().all())
+        if not rows:
+            return []
+        ids = [int(r.id) for r in rows]
+        await self.session.execute(
+            update(CryptoInvoice)
+            .where(CryptoInvoice.id.in_(ids), CryptoInvoice.status == "pending")
+            .values(status="expired")
+        )
+        await self.session.flush()
+        return rows
+
+    async def tx_hash_exists(self, tx_hash: str) -> bool:
+        if not tx_hash:
+            return False
+        stmt = select(CryptoInvoice.id).where(CryptoInvoice.tx_hash == tx_hash).limit(1)
+        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def claim_crypto_invoice_paid(
+        self,
+        invoice_id: int,
+        *,
+        tx_hash: str,
+        sender_address: str | None = None,
+        paid_at: datetime | None = None,
+    ) -> bool:
+        """Atomically marks a pending invoice paid with a unique tx_hash (replay-safe)."""
+        if not tx_hash:
+            return False
+        ts = paid_at or datetime.now(timezone.utc)
+        try:
+            res = await self.session.execute(
+                update(CryptoInvoice)
+                .where(
+                    CryptoInvoice.id == int(invoice_id),
+                    CryptoInvoice.status == "pending",
+                )
+                .values(
+                    status="paid",
+                    tx_hash=str(tx_hash)[:128],
+                    sender_address=(sender_address[:128] if sender_address else None),
+                    paid_at=ts,
+                )
+            )
+            await self.session.flush()
+            return bool(res.rowcount and int(res.rowcount) == 1)
+        except IntegrityError:
+            await self.session.rollback()
+            return False
+
+    async def mark_crypto_invoice_status(
+        self, invoice_id: int, status: str
+    ) -> bool:
+        res = await self.session.execute(
+            update(CryptoInvoice)
+            .where(
+                CryptoInvoice.id == int(invoice_id),
+                CryptoInvoice.status == "pending",
+            )
+            .values(status=str(status)[:24])
+        )
+        await self.session.flush()
+        return bool(res.rowcount and int(res.rowcount) == 1)
+
     async def count_recent_airdrop_broadcasts(self, since: datetime) -> int:
         stmt = select(func.count(GiftAirdrop.id)).where(
             GiftAirdrop.broadcast_sent.is_(True),
@@ -702,6 +962,7 @@ class GuardianRepository:
         user_id: int,
         username: str | None = None,
         first_name: str | None = None,
+        referred_by: int | None = None,
     ) -> tuple[str, int]:
         """Records 1 raffle entry per user atomically. Returns (status, total_entries)."""
         drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
@@ -713,6 +974,11 @@ class GuardianRepository:
         if existing is not None:
             return "already_entered", int(drop.claimed_slots)
 
+        clean_ref = (
+            int(referred_by)
+            if referred_by and int(referred_by) > 0 and int(referred_by) != int(user_id)
+            else None
+        )
         try:
             async with self.session.begin_nested():
                 self.session.add(
@@ -722,6 +988,8 @@ class GuardianRepository:
                         username=username[:64] if username else None,
                         first_name=first_name[:64] if first_name else None,
                         is_winner=False,
+                        referred_by=clean_ref,
+                        bonus_entries=0,
                     )
                 )
                 await self.session.flush()
@@ -738,6 +1006,34 @@ class GuardianRepository:
         drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
         return "ok", int(drop.claimed_slots) if drop else 0
 
+    async def credit_airdrop_referral_bonus(
+        self,
+        airdrop_id: int,
+        referrer_id: int,
+        ref_bonus_max: int,
+    ) -> tuple[int, int] | None:
+        """Awards +1 bonus entry to an existing entrant up to ref_bonus_max. Returns (new_bonus, cap) or None."""
+        cap = max(0, int(ref_bonus_max))
+        if cap <= 0 or referrer_id <= 0:
+            return None
+        claim = await self.get_airdrop_claim(airdrop_id, referrer_id)
+        if claim is None:
+            return None
+        res = await self.session.execute(
+            update(GiftAirdropClaim)
+            .where(
+                GiftAirdropClaim.airdrop_id == airdrop_id,
+                GiftAirdropClaim.user_id == referrer_id,
+                GiftAirdropClaim.bonus_entries < cap,
+            )
+            .values(bonus_entries=GiftAirdropClaim.bonus_entries + 1)
+        )
+        await self.session.flush()
+        if (res.rowcount or 0) <= 0:
+            return None
+        updated = await self.get_airdrop_claim(airdrop_id, referrer_id)
+        return (int(updated.bonus_entries), cap) if updated is not None else (1, cap)
+
     async def get_user_host_stats(self, user_id: int) -> dict[str, int]:
         """Aggregates DB-backed giveaway/airdrop/race hosting counts and Stars spent for a user."""
         airdrop_stmt = select(
@@ -753,6 +1049,16 @@ class GuardianRepository:
             GiftAirdrop.is_active.is_(True),
         )
         active_airdrops = int((await self.session.execute(active_stmt)).scalar() or 0)
+
+        winners_stmt = (
+            select(func.count(GiftAirdropClaim.id))
+            .join(GiftAirdrop, GiftAirdropClaim.airdrop_id == GiftAirdrop.id)
+            .where(
+                GiftAirdrop.creator_id == user_id,
+                GiftAirdropClaim.is_winner.is_(True),
+            )
+        )
+        winners_picked = int((await self.session.execute(winners_stmt)).scalar() or 0)
 
         pay_stmt = (
             select(
@@ -783,6 +1089,7 @@ class GuardianRepository:
             "airdrops_hosted": airdrops_hosted,
             "active_airdrops": active_airdrops,
             "total_airdrop_entries": total_entries,
+            "winners_picked": winners_picked,
             "airdrop_orders": airdrop_orders,
             "airdrop_stars": airdrop_stars,
             "daily_deposits": daily_deposits,

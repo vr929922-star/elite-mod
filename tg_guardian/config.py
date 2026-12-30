@@ -34,6 +34,22 @@ class Settings(BaseSettings):
     health_host: str = Field(default="127.0.0.1")
     health_port: int = Field(default=8081)
     scheduler_interval_sec: int = Field(default=15, ge=5, le=120)
+    stats_cache_chat_id: int | None = Field(
+        default=None,
+        description="Optional private channel/chat ID used to silently upload inline Host Stats PNG cards",
+    )
+
+    @field_validator("stats_cache_chat_id", mode="before")
+    @classmethod
+    def parse_optional_chat_id(cls, value: str | int | None) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                return None
+            return int(cleaned)
+        return int(value)
 
     @field_validator("super_admin_ids", mode="before")
     @classmethod

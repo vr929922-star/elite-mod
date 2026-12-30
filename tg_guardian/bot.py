@@ -30,7 +30,7 @@ from middlewares.error_handler import StructuredErrorMiddleware
 from middlewares.permissions import PermissionContextMiddleware
 from modules.giveaway.daily_stars import process_due_daily_payouts
 from modules.giveaway.service import giveaway_service
-from utils.auto_delete import cancel_pending_auto_deletes
+from utils.auto_delete import cancel_pending_auto_deletes, sweep_due_auto_deletes
 from utils.custom_emoji import CustomEmojiRequestMiddleware
 from utils.logging_setup import configure_logging
 
@@ -47,18 +47,17 @@ GROUP_COMMANDS = [
 ]
 
 PRIVATE_COMMANDS = [
-    BotCommand(command="start", description="Open Gifts & Giveaways menu"),
+    BotCommand(command="start", description="Open Giveaways & Races menu"),
     BotCommand(command="stats", description="View your Host Stats PNG card"),
     BotCommand(command="help", description="Open command reference"),
     BotCommand(command="pickgc", description="Select connected group/channel"),
-    BotCommand(command="giveaway", description="Hold Still or Chat Race giveaway"),
-    BotCommand(command="daily", description="24-hour top-chatter race & Star vault"),
-    BotCommand(command="airdrop", description="Timed raffle gift airdrop (custom time)"),
-    BotCommand(command="endairdrop", description="End active airdrop & draw winners now"),
+    BotCommand(command="giveaway", description="Timed raffle, Hold Still, or Chat Race"),
+    BotCommand(command="daily", description="24h free top-chatter race setup"),
+    BotCommand(command="airdrop", description="Host a free timed raffle giveaway (alias)"),
+    BotCommand(command="endairdrop", description="End active giveaway & draw winners now"),
     BotCommand(command="endgiveaway", description="Stop active live event"),
-    BotCommand(command="sendgifts", description="Send Telegram Star gifts (up to 100⭐)"),
-    BotCommand(command="cancel", description="Cancel active setup and payment button"),
-    BotCommand(command="dashboard", description="Owner: Live Giveaways, Groups, People & Payments"),
+    BotCommand(command="cancel", description="Cancel active giveaway setup"),
+    BotCommand(command="dashboard", description="Owner: Live Giveaways, Groups, People & History"),
     BotCommand(command="broadcast", description="Owner: send an update to users and groups"),
     BotCommand(command="id", description="Get your Telegram user ID"),
 ]
@@ -93,12 +92,17 @@ async def run_sweeper(
         except Exception:
             logger.exception("Sweeper iteration failed")
 
+        try:
+            await sweep_due_auto_deletes(bot)
+        except Exception:
+            logger.exception("Auto-delete sweeper failed")
+
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
 
 
 async def run_giveaway_ticker(bot: Bot, stop_event: asyncio.Event) -> None:
-    """Resolves active live giveaways and due timed airdrop raffles every second."""
+    """Resolves active live giveaways and due timed raffle giveaways."""
     while not stop_event.is_set():
         try:
             await giveaway_service.process_finished(bot)
@@ -257,6 +261,10 @@ async def main() -> None:
                 "required_chat_id": "BIGINT",
                 "required_chat_title": "VARCHAR(255)",
                 "required_chat_url": "VARCHAR(255)",
+                "extra_required_chats": "TEXT",
+                "ref_bonus_max": "INTEGER NOT NULL DEFAULT 0",
+                "is_custom_prize": "BOOLEAN NOT NULL DEFAULT 0",
+                "banner_file_id": "VARCHAR(255)",
                 "broadcast_sent": "BOOLEAN NOT NULL DEFAULT 0",
             }.items():
                 if existing_ad_cols and col_name not in existing_ad_cols:
@@ -273,6 +281,8 @@ async def main() -> None:
             for col_name, col_ddl in {
                 "first_name": "VARCHAR(64)",
                 "is_winner": "BOOLEAN NOT NULL DEFAULT 0",
+                "referred_by": "BIGINT",
+                "bonus_entries": "INTEGER NOT NULL DEFAULT 0",
             }.items():
                 if existing_adc_cols and col_name not in existing_adc_cols:
                     sync_conn.exec_driver_sql(
@@ -359,9 +369,15 @@ async def main() -> None:
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_id" BIGINT',
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_title" VARCHAR(255)',
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_url" VARCHAR(255)',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "extra_required_chats" TEXT',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "ref_bonus_max" INTEGER NOT NULL DEFAULT 0',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "is_custom_prize" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "banner_file_id" VARCHAR(255)',
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "broadcast_sent" BOOLEAN NOT NULL DEFAULT FALSE',
                 'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "first_name" VARCHAR(64)',
                 'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "is_winner" BOOLEAN NOT NULL DEFAULT FALSE',
+                'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "referred_by" BIGINT',
+                'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "bonus_entries" INTEGER NOT NULL DEFAULT 0',
             ]
             for stmt in pg_migrations:
                 sync_conn.exec_driver_sql(stmt)
@@ -436,7 +452,7 @@ async def main() -> None:
     giveaway.schedule_stale_broadcast_cleanup(bot)
     await configure_bot_commands(bot)
 
-    logger.info("Elite Gifts & Giveaways (@elitemoderationbot) starting long polling...")
+    logger.info("Elite Giveaways (@elitemoderationbot) starting long polling...")
     try:
         polling_task = asyncio.create_task(
             dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
@@ -466,7 +482,7 @@ async def main() -> None:
         if redis is not None:
             await redis.aclose()
         await close_engine()
-        logger.info("Elite Gifts & Giveaways shut down cleanly")
+        logger.info("Elite Giveaways shut down cleanly")
 
 
 if __name__ == "__main__":

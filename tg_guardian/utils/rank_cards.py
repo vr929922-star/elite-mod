@@ -858,15 +858,12 @@ def render_user_stats_card_png(
     user_id: int,
     first_name: str,
     username: str | None,
-    total_stars_spent: int,
-    airdrops_hosted: int,
-    active_airdrops: int,
-    total_airdrop_entries: int,
-    daily_deposits: int,
-    daily_stars: int,
-    sendgifts_orders: int,
-    sendgifts_stars: int,
+    airdrops_hosted: int = 0,
+    active_airdrops: int = 0,
+    total_airdrop_entries: int = 0,
+    winners_picked: int = 0,
     avatar_bytes: bytes | None = None,
+    **_legacy_kwargs: object,
 ) -> bytes:
     """Renders the minimalist Host Stats Card PNG in the Graphite & Ivory + Crimson theme."""
     if Image is None:
@@ -879,7 +876,7 @@ def render_user_stats_card_png(
         "Host",
         "Stats",
         None,
-        "Elite Gifts",
+        "Elite Giveaways",
         show_logo=True,
         show_title=True,
         margin_x=49,
@@ -906,18 +903,18 @@ def render_user_stats_card_png(
     draw.text((294, 174), safe_name, font=name_font, fill=TEXT_DARK)
     draw.text((294, 246), safe_handle, font=handle_font, fill=TEXT_MUTED)
 
-    # Right Crimson Hero Tile: Total Stars Spent
-    stars_val = max(0, int(total_stars_spent))
-    stars_str = f"{stars_val:,}"
+    # Right Crimson Hero Tile: Giveaways Hosted
+    hosted_val = max(0, int(airdrops_hosted))
+    hosted_str = f"{hosted_val:,}"
     tile_w = 304
-    stars_box = _make_crimson_gradient((tile_w, 180), radius=32)
-    sb_draw = ImageDraw.Draw(stars_box)
+    hero_box = _make_crimson_gradient((tile_w, 180), radius=32)
+    hb_draw = ImageDraw.Draw(hero_box)
     lbl_font = _font(21, bold=True)
-    val_size = 58 if len(stars_str) <= 5 else (48 if len(stars_str) <= 7 else 38)
+    val_size = 58 if len(hosted_str) <= 5 else (48 if len(hosted_str) <= 7 else 38)
     val_font = _font(val_size, bold=True)
-    _draw_centered_text(sb_draw, tile_w / 2, 50, "Stars Spent", lbl_font, TEXT_WHITE_SOFT)
-    _draw_centered_text(sb_draw, tile_w / 2, 114, stars_str, val_font, TEXT_WHITE)
-    canvas.paste(stars_box, (1231 - 39 - tile_w, 144), stars_box)
+    _draw_centered_text(hb_draw, tile_w / 2, 50, "Giveaways", lbl_font, TEXT_WHITE_SOFT)
+    _draw_centered_text(hb_draw, tile_w / 2, 114, hosted_str, val_font, TEXT_WHITE)
+    canvas.paste(hero_box, (1231 - 39 - tile_w, 144), hero_box)
 
     # Bottom 3-Column Clean Ivory Stat Cards
     gap = 20
@@ -928,24 +925,22 @@ def render_user_stats_card_png(
 
     tiles = [
         (
-            "Airdrops Hosted",
-            f"{max(0, int(airdrops_hosted)):,}",
-            f"{active_airdrops} active · {total_airdrop_entries:,} entries"
-            if active_airdrops > 0
-            else f"{total_airdrop_entries:,} total entries",
+            "Active Now",
+            f"{max(0, int(active_airdrops)):,}",
+            "live giveaways",
             _draw_gift_badge_icon(64),
         ),
         (
-            "Daily Races",
-            f"{max(0, int(daily_deposits)):,}",
-            f"{max(0, int(daily_stars)):,} stars funded",
-            _draw_trophy_badge(64),
+            "Total Entries",
+            f"{max(0, int(total_airdrop_entries)):,}",
+            "participants joined",
+            _draw_star_badge(64),
         ),
         (
-            "Direct Gifts",
-            f"{max(0, int(sendgifts_orders)):,}",
-            f"{max(0, int(sendgifts_stars)):,} stars sent",
-            _draw_star_badge(64),
+            "Winners Picked",
+            f"{max(0, int(winners_picked)):,}",
+            "verified draws",
+            _draw_trophy_badge(64),
         ),
     ]
 
@@ -968,4 +963,6 @@ def render_user_stats_card_png(
     out = io.BytesIO()
     canvas.convert("RGB").save(out, format="PNG", optimize=True)
     return out.getvalue()
+
+
 

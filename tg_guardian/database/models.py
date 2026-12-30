@@ -9,6 +9,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     func,
 )
@@ -155,6 +156,10 @@ class GiftAirdrop(Base):
     required_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     required_chat_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     required_chat_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    extra_required_chats: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ref_bonus_max: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_custom_prize: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    banner_file_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     broadcast_sent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     charge_id: Mapped[str | None] = mapped_column(String(128))
     card_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -180,6 +185,8 @@ class GiftAirdropClaim(Base):
     username: Mapped[str | None] = mapped_column(String(64))
     first_name: Mapped[str | None] = mapped_column(String(64))
     is_winner: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    referred_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    bonus_entries: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     claimed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -200,3 +207,55 @@ class GiftAirdropBroadcast(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class PendingAutoDelete(Base):
+    __tablename__ = "pending_auto_deletes"
+    __table_args__ = (
+        UniqueConstraint("chat_id", "message_id", name="uq_pending_auto_delete_target"),
+        Index("ix_pending_auto_deletes_delete_at", "delete_at"),
+    )
+
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    delete_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class CryptoInvoice(Base):
+    __tablename__ = "crypto_invoices"
+    __table_args__ = (
+        Index("ix_crypto_invoices_status_expires", "status", "expires_at"),
+        Index("ix_crypto_invoices_user_created", "user_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(PKInt, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    memo: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64))
+    order_type: Mapped[str] = mapped_column(String(24), nullable=False)  # buygift | airdrop | daily_deposit
+    asset: Mapped[str] = mapped_column(String(12), nullable=False)       # TON | USDT
+    network: Mapped[str] = mapped_column(String(16), default="testnet", nullable=False)
+    amount_stars: Mapped[int] = mapped_column(Integer, nullable=False)
+    expected_amount_raw: Mapped[str] = mapped_column(String(64), nullable=False)  # integer nanotons or micro-USDT
+    display_amount: Mapped[str] = mapped_column(String(48), nullable=False)
+    usd_amount: Mapped[str] = mapped_column(String(32), nullable=False)
+    ton_usd_rate: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    recipient_address: Mapped[str] = mapped_column(String(128), nullable=False)
+    order_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
+    tx_hash: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True)
+    sender_address: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
