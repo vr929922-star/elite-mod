@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Download, RefreshCw, X } from 'lucide-react';
 import { UserProfileState, WebAppGiveaway } from '../../types/webapp';
 import { renderEligibilityCardDataUrl } from '../../utils/eligibilityCardPng';
@@ -69,14 +69,26 @@ export default function EligibilityModal({
     ]
   );
 
-  const pngUrl = serverPngUrl || fallbackPngUrl;
+  const [imgFailed, setImgFailed] = useState(false);
 
-  const handleDownload = () => {
+  useEffect(() => {
+    setImgFailed(false);
+  }, [serverPngUrl]);
+
+  const pngUrl = !imgFailed && serverPngUrl ? serverPngUrl : fallbackPngUrl;
+
+  const handleDownload = async () => {
     if (!pngUrl) return;
-    const link = document.createElement('a');
-    link.href = pngUrl;
-    link.download = `eligibility-${giveaway.id}.png`;
-    link.click();
+    try {
+      const link = document.createElement('a');
+      link.href = pngUrl;
+      link.download = `eligibility-${giveaway.id}.png`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch {
+      // Fallback safely ignored in restricted WebViews
+    }
   };
 
   return (
@@ -128,6 +140,9 @@ export default function EligibilityModal({
             <img
               src={pngUrl}
               alt={`Eligibility card for ${giveaway.prize}`}
+              onError={() => {
+                if (!imgFailed) setImgFailed(true);
+              }}
               referrerPolicy="no-referrer"
               className="w-full h-auto block"
             />

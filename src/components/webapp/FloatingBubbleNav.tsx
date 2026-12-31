@@ -20,7 +20,7 @@ export default function FloatingBubbleNav({ activeTab, onChange }: FloatingBubbl
   );
 
   return (
-    <div className="fixed bottom-4 left-0 right-0 z-40 px-4 pointer-events-none">
+    <div className="fixed bottom-[max(16px,env(safe-area-inset-bottom))] left-0 right-0 z-40 px-4 pointer-events-none">
       <nav
         aria-label="Primary navigation"
         className="pointer-events-auto relative mx-auto max-w-[440px] h-[68px] rounded-[30px] glass-nav grid grid-cols-4 items-center px-2"

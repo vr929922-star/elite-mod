@@ -209,20 +209,30 @@ async def _serialize_giveaway(
     drop: GiftAirdrop,
     user_id: int,
     group_username_map: dict[int, str | None],
+    *,
+    member_cache: dict[int, bool] | None = None,
 ) -> dict[str, Any]:
     req_chats = _get_all_required_chats(drop)
     bonus_chats = _get_bonus_channels(drop)
 
+    async def _check_member(cid: int) -> bool:
+        if member_cache is not None and cid in member_cache:
+            return member_cache[cid]
+        ok = await _is_user_member(bot, cid, user_id)
+        if member_cache is not None:
+            member_cache[cid] = ok
+        return ok
+
     joined_handles: list[str] = []
     if drop.is_active:
         for ch in req_chats:
-            if await _is_user_member(bot, int(ch["id"]), user_id):
+            if await _check_member(int(ch["id"])):
                 joined_handles.append(_chat_handle_display(ch).lower())
 
     joined_bonus_handles: list[str] = []
     if drop.is_active:
         for bch in bonus_chats:
-            if await _is_user_member(bot, int(bch["id"]), user_id):
+            if await _check_member(int(bch["id"])):
                 joined_bonus_handles.append(_chat_handle_display(bch).lower())
 
     msgs_done = 0
@@ -349,6 +359,10 @@ def register_webapp_routes(
         username_raw = str(tg_user.get("username") or "").strip()
         username = f"@{username_raw}" if username_raw else f"ID {user_id}"
 
+        me = await bot.get_me()
+        bot_username = me.username or ""
+        member_cache: dict[int, bool] = {}
+
         session_factory = get_session_factory()
         async with session_factory() as session:
             repo = GuardianRepository(session)
@@ -364,7 +378,6 @@ def register_webapp_routes(
                 admin_groups = cached[1]
             else:
                 admin_groups = []
-                me = await bot.get_me()
                 for grp, _ in groups_rows:
                     gid = int(grp.group_id)
                     bot_role = await _is_user_admin(bot, gid, me.id)
@@ -388,17 +401,40 @@ def register_webapp_routes(
                     )
                 _ADMIN_GROUPS_CACHE[user_id] = (now_mono, admin_groups)
 
+            admin_group_ids = {int(g["id"]) for g in admin_groups}
             recent_drops = await repo.list_recent_airdrops(limit=25)
             serialized: list[dict[str, Any]] = []
             for drop in recent_drops:
+                # Scope visibility for public hosting: creator, admin of hosted group, entered user, or member
+                is_creator = int(drop.creator_id) == user_id
+                host_chat_id = int(drop.card_chat_id or drop.required_chat_id or 0)
+                is_group_admin = host_chat_id in admin_group_ids
+                visible = is_creator or is_group_admin
+                if not visible:
+                    claim = await repo.get_airdrop_claim(drop.id, user_id)
+                    if claim is not None:
+                        visible = True
+                if not visible and host_chat_id:
+                    if host_chat_id in member_cache:
+                        visible = member_cache[host_chat_id]
+                    else:
+                        visible = await _is_user_member(bot, host_chat_id, user_id)
+                        member_cache[host_chat_id] = visible
+                if not visible:
+                    continue
                 serialized.append(
-                    await _serialize_giveaway(bot, repo, drop, user_id, group_username_map)
+                    await _serialize_giveaway(
+                        bot,
+                        repo,
+                        drop,
+                        user_id,
+                        group_username_map,
+                        member_cache=member_cache,
+                    )
                 )
 
             host_stats = await repo.get_user_host_stats(user_id)
 
-        me_info = await bot.get_me()
-        bot_username = me_info.username or ""
         return web.json_response(
             {
                 "botUsername": bot_username,
@@ -785,6 +821,13 @@ def register_webapp_routes(
                 await session.commit()
             except TelegramAPIError as exc:
                 logger.warning("Could not post giveaway card to %s: %s", target_group_id, exc)
+                # Remove unposted record so failed launches don't linger in active or ended lists
+                await session.delete(drop)
+                await session.commit()
+                return web.json_response(
+                    {"error": "Could not post the giveaway card in that group. Give the bot permission to post messages and try again."},
+                    status=400,
+                )
 
             groups_rows = await repo.list_groups_with_settings()
             group_username_map = {int(g.group_id): g.username for g, _ in groups_rows}
@@ -810,12 +853,26 @@ def register_webapp_routes(
                 candidate = (resolved_dist / rel_path).resolve()
                 if str(candidate).startswith(str(resolved_dist) + os.sep) and candidate.is_file():
                     mime, _ = mimetypes.guess_type(str(candidate))
+                    cache_ctrl = (
+                        "public, max-age=31536000, immutable"
+                        if rel_path.startswith("assets/") and "-" in Path(rel_path).stem
+                        else "public, max-age=3600"
+                    )
                     return web.FileResponse(
                         candidate,
-                        headers={"Content-Type": mime or "application/octet-stream"},
+                        headers={
+                            "Content-Type": mime or "application/octet-stream",
+                            "Cache-Control": cache_ctrl,
+                        },
                     )
             if index_html.is_file():
-                return web.FileResponse(index_html, headers={"Content-Type": "text/html; charset=utf-8"})
+                return web.FileResponse(
+                    index_html,
+                    headers={
+                        "Content-Type": "text/html; charset=utf-8",
+                        "Cache-Control": "no-cache, must-revalidate",
+                    },
+                )
             return web.Response(text="Web App build not found.", status=404)
 
         app.router.add_get("/", serve_spa)

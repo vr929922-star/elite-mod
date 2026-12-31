@@ -170,6 +170,8 @@ export default function MiniApp() {
   const [showCommandsModal, setShowCommandsModal] = useState(false);
   const [copiedRef, setCopiedRef] = useState(false);
   const [pngVersion, setPngVersion] = useState(0);
+  const [statsBlobUrl, setStatsBlobUrl] = useState<string>('');
+  const [modalBlobUrl, setModalBlobUrl] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
   const [busyCode, setBusyCode] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
@@ -249,10 +251,57 @@ export default function MiniApp() {
     [statsGiveaway]
   );
 
-  const statsServerPngUrl = useMemo(() => {
-    if (!initData || !statsGiveaway) return '';
-    return `/api/eligibility/${encodeURIComponent(statsGiveaway.id)}.png?initData=${encodeURIComponent(initData)}&v=${pngVersion}`;
+  useEffect(() => {
+    if (!initData || !statsGiveaway) {
+      setStatsBlobUrl('');
+      return;
+    }
+    let cancelled = false;
+    let objectUrl = '';
+    fetch(`/api/eligibility/${encodeURIComponent(statsGiveaway.id)}.png?v=${pngVersion}`, {
+      headers: { 'X-Telegram-Init-Data': initData },
+    })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (!blob || cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setStatsBlobUrl(objectUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setStatsBlobUrl('');
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
   }, [initData, statsGiveaway, pngVersion]);
+
+  useEffect(() => {
+    if (!initData || !eligibilityTargetId) {
+      setModalBlobUrl('');
+      return;
+    }
+    let cancelled = false;
+    let objectUrl = '';
+    fetch(`/api/eligibility/${encodeURIComponent(eligibilityTargetId)}.png?v=${pngVersion}`, {
+      headers: { 'X-Telegram-Init-Data': initData },
+    })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (!blob || cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setModalBlobUrl(objectUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setModalBlobUrl('');
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [initData, eligibilityTargetId, pngVersion]);
+
+  const statsServerPngUrl = statsBlobUrl;
 
   const statsFallbackPngUrl = useMemo(() => {
     if (!statsGiveaway || !statsSummary || !profile) return '';
@@ -303,8 +352,8 @@ export default function MiniApp() {
     }
   };
 
-  const handleCreateGiveaway = async (draft: WebAppGiveaway) => {
-    if (!initData) return;
+  const handleCreateGiveaway = async (draft: WebAppGiveaway): Promise<boolean> => {
+    if (!initData) return false;
     try {
       const res = await fetch('/api/giveaways', {
         method: 'POST',
@@ -317,9 +366,12 @@ export default function MiniApp() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         showToast(data.error || 'Could not launch giveaway');
-        return;
+        return false;
       }
-      const created = data.giveaway as WebAppGiveaway;
+      const serverCreated = data.giveaway as WebAppGiveaway;
+      const created: WebAppGiveaway = draft.bannerDataUrl
+        ? { ...serverCreated, bannerDataUrl: draft.bannerDataUrl }
+        : serverCreated;
       setGiveaways((prev) => [created, ...prev]);
       setProfile((prev) => (prev ? { ...prev, hostedCount: prev.hostedCount + 1 } : prev));
       setWizardMode(null);
@@ -329,8 +381,10 @@ export default function MiniApp() {
       setActiveTab('giveaways');
       setPreviewTarget({ giveaway: created, justLaunched: true });
       showToast(`${created.prize} launched`);
+      return true;
     } catch {
       showToast('Network error launching giveaway');
+      return false;
     }
   };
 
@@ -374,13 +428,26 @@ export default function MiniApp() {
 
   const handleCopyInvite = async () => {
     if (!profile) return;
+    const text = `https://t.me/${botUsername}?start=ref_${profile.id}`;
     try {
-      await navigator.clipboard.writeText(`https://t.me/${botUsername}?start=ref_${profile.id}`);
-      setCopiedRef(true);
-      window.setTimeout(() => setCopiedRef(false), 1800);
+      await navigator.clipboard.writeText(text);
     } catch {
-      showToast('Could not copy link');
+      try {
+        const el = document.createElement('textarea');
+        el.value = text;
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        el.remove();
+      } catch {
+        showToast('Could not copy link');
+        return;
+      }
     }
+    setCopiedRef(true);
+    window.setTimeout(() => setCopiedRef(false), 1800);
   };
 
   const handleDownloadStatsPng = () => {
@@ -972,11 +1039,7 @@ export default function MiniApp() {
         <EligibilityModal
           giveaway={eligibilityTarget}
           profile={profile}
-          serverPngUrl={
-            initData
-              ? `/api/eligibility/${encodeURIComponent(eligibilityTarget.id)}.png?initData=${encodeURIComponent(initData)}&v=${pngVersion}`
-              : undefined
-          }
+          serverPngUrl={modalBlobUrl || undefined}
           onRefresh={fetchBootstrap}
           onClose={() => setEligibilityTargetId(null)}
         />

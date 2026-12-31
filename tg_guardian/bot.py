@@ -149,7 +149,17 @@ async def start_health_server(
                 status=503,
             )
 
-    app = web.Application()
+    @web.middleware
+    async def security_headers_middleware(request: web.Request, handler) -> web.StreamResponse:
+        resp = await handler(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        return resp
+
+    app = web.Application(
+        client_max_size=8 * 1024 * 1024,
+        middlewares=[security_headers_middleware],
+    )
     app.router.add_get("/healthz", healthz)
 
     if bot is not None:
@@ -491,7 +501,7 @@ async def main() -> None:
 
     webapp_url = (cfg.webapp_url or os.environ.get("WEBAPP_URL", "")).strip()
     if webapp_url.startswith("https://"):
-        with suppress(Exception):
+        try:
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
                     text="Open App",
@@ -499,6 +509,10 @@ async def main() -> None:
                 )
             )
             logger.info("Registered Telegram Menu Button -> %s", webapp_url)
+        except Exception as exc:
+            logger.warning("Could not register Telegram Menu Button (%s): %s", webapp_url, exc)
+    else:
+        logger.warning("WEBAPP_URL not set to an https:// URL — Telegram Menu Button skipped.")
 
     logger.info("Elite Giveaways (@elitemoderationbot) starting long polling...")
     try:

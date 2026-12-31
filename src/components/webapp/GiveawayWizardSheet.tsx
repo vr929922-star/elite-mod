@@ -25,7 +25,7 @@ interface GiveawayWizardSheetProps {
   groups: ManagedGroup[];
   profile: UserProfileState;
   onClose: () => void;
-  onCreate: (giveaway: WebAppGiveaway) => void;
+  onCreate: (giveaway: WebAppGiveaway) => Promise<boolean> | void;
 }
 
 const DURATION_PRESETS = [
@@ -64,7 +64,7 @@ export default function GiveawayWizardSheet({
 }: GiveawayWizardSheetProps) {
   const [mode, setMode] = useState<GiveawayMode>(initialMode);
   const [step, setStep] = useState<number>(1);
-  const [groupId, setGroupId] = useState<string>(initialGroupId || groups[0]?.id || '-100101');
+  const [groupId, setGroupId] = useState<string>(initialGroupId || groups[0]?.id || '');
   const [prize, setPrize] = useState<string>(
     initialMode === 'race'
       ? '500 Stars Sprint'
@@ -109,6 +109,8 @@ export default function GiveawayWizardSheet({
   const [invBonusEnabled, setInvBonusEnabled] = useState<boolean>(initialMode === 'giveaway');
   const [invMaxBonus, setInvMaxBonus] = useState<number>(5);
   const [openBonusSection, setOpenBonusSection] = useState<'channels' | 'messages' | 'invites' | null>('channels');
+  const [groupPickerOpen, setGroupPickerOpen] = useState<boolean>(false);
+  const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -159,8 +161,19 @@ export default function GiveawayWizardSheet({
   };
 
   const handleBannerPick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setErrorMsg('');
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setErrorMsg('Use a PNG, JPEG, or WebP banner image.');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setErrorMsg('Banner image must be 5 MB or smaller.');
+      e.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') setBannerDataUrl(reader.result);
@@ -168,72 +181,107 @@ export default function GiveawayWizardSheet({
     reader.readAsDataURL(file);
   };
 
-  const handleNext = () => {
+  const handleNext = async () => {
+    if (submitting) return;
     setErrorMsg('');
-    if (step === 1 && !prize.trim()) {
-      setErrorMsg('Enter a prize title to continue.');
-      return;
+    if (step === 1) {
+      if (!selectedGroup) {
+        setErrorMsg('Select a target group first.');
+        return;
+      }
+      if (!prize.trim()) {
+        setErrorMsg('Enter a prize title to continue.');
+        return;
+      }
     }
-    if (mode === 'giveaway' && step === 2 && requiredChannels.length === 0) {
-      setErrorMsg('Add at least one required channel or group.');
-      return;
+    if (mode === 'giveaway' && step === 2) {
+      // Auto-add any pending handle the user typed without pressing "Add"
+      let effectiveReq = requiredChannels;
+      if (reqInput.trim()) {
+        const tokens = reqInput.split(/[\s,;]+/).map(normalizeHandle).filter(Boolean);
+        if (tokens.length > 0) {
+          const next = [...requiredChannels];
+          const seen = new Set(next.map((c) => c.toLowerCase()));
+          for (const tok of tokens) {
+            if (next.length >= MAX_REQUIRED_CHANNELS) break;
+            if (seen.has(tok.toLowerCase())) continue;
+            seen.add(tok.toLowerCase());
+            next.push(tok);
+          }
+          effectiveReq = next;
+          setRequiredChannels(next);
+          setBonusChannels((prev) => prev.filter((b) => !seen.has(b.handle.toLowerCase())));
+          setReqInput('');
+        }
+      }
+      if (effectiveReq.length === 0) {
+        setErrorMsg('Add at least one required channel or group.');
+        return;
+      }
     }
     if (step < totalSteps) {
       setStep((prev) => prev + 1);
       return;
     }
+    if (!selectedGroup) {
+      setErrorMsg('Select a valid target group first.');
+      return;
+    }
     const now = Date.now();
     const customSec = Number(customMinutes) > 0 ? Math.round(Number(customMinutes) * 60) : 0;
-    const finalDur = customSec > 0 ? Math.max(60, customSec) : durationSec;
+    const finalDur = customSec > 0 ? Math.min(604800, Math.max(60, customSec)) : durationSec;
     const finalReq =
       mode === 'giveaway'
         ? requiredChannels
-        : selectedGroup
-          ? [selectedGroup.handle]
-          : [];
+        : [selectedGroup.handle];
     const reqSet = new Set(finalReq.map((c) => c.toLowerCase()));
     const cleanBonusCh =
       mode === 'giveaway'
         ? bonusChannels.filter((b) => !reqSet.has(b.handle.toLowerCase())).slice(0, MAX_BONUS_CHANNELS)
         : [];
 
-    onCreate({
-      id: `gw-${now.toString(36)}`,
-      mode,
-      groupId: selectedGroup?.id || '-100101',
-      groupTitle: selectedGroup?.title || 'Group',
-      groupHandle: selectedGroup?.handle || '@group',
-      prize: prize.trim(),
-      winners: Math.max(1, winners),
-      hostHandle: hostHandle.trim() || profile.username,
-      note: note.trim(),
-      durationSec: finalDur,
-      endsAt: now + finalDur * 1000,
-      createdAt: now,
-      status: 'active',
-      bannerDataUrl,
-      requiredChannels: finalReq,
-      minMessages: mode === 'giveaway' ? Math.max(0, minMessages) : 0,
-      bonusChannels: cleanBonusCh,
-      messageBonus:
-        mode === 'giveaway' && msgBonusEnabled
-          ? {
-              enabled: true,
-              messagesPerEntry: Math.max(1, msgPerEntry),
-              maxBonusEntries: Math.max(1, Math.min(5, msgMaxBonus)),
-            }
-          : { enabled: false, messagesPerEntry: 5, maxBonusEntries: 3 },
-      inviteBonus:
-        mode === 'giveaway' && invBonusEnabled
-          ? { enabled: true, maxBonusEntries: Math.max(1, Math.min(20, invMaxBonus)) }
-          : { enabled: false, maxBonusEntries: 5 },
-      participants: 0,
-      userEntered: false,
-      userMessagesCompleted: 0,
-      userJoinedChannels: [],
-      userJoinedBonusChannels: [],
-      userInvitesCompleted: 0,
-    });
+    setSubmitting(true);
+    try {
+      await onCreate({
+        id: `gw-${now.toString(36)}`,
+        mode,
+        groupId: selectedGroup.id,
+        groupTitle: selectedGroup.title,
+        groupHandle: selectedGroup.handle,
+        prize: prize.trim(),
+        winners: Math.max(1, winners),
+        hostHandle: hostHandle.trim() || profile.username,
+        note: note.trim(),
+        durationSec: finalDur,
+        endsAt: now + finalDur * 1000,
+        createdAt: now,
+        status: 'active',
+        bannerDataUrl,
+        requiredChannels: finalReq,
+        minMessages: mode === 'giveaway' ? Math.max(0, minMessages) : 0,
+        bonusChannels: cleanBonusCh,
+        messageBonus:
+          mode === 'giveaway' && msgBonusEnabled
+            ? {
+                enabled: true,
+                messagesPerEntry: Math.max(1, msgPerEntry),
+                maxBonusEntries: Math.max(1, Math.min(5, msgMaxBonus)),
+              }
+            : { enabled: false, messagesPerEntry: 5, maxBonusEntries: 3 },
+        inviteBonus:
+          mode === 'giveaway' && invBonusEnabled
+            ? { enabled: true, maxBonusEntries: Math.max(1, Math.min(20, invMaxBonus)) }
+            : { enabled: false, maxBonusEntries: 5 },
+        participants: 0,
+        userEntered: false,
+        userMessagesCompleted: 0,
+        userJoinedChannels: [],
+        userJoinedBonusChannels: [],
+        userInvitesCompleted: 0,
+      });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const modeLabel =
@@ -333,28 +381,87 @@ export default function GiveawayWizardSheet({
                 </div>
               )}
 
-              {/* Target Group */}
-              <div>
+              {/* Target Group — custom dark glass picker (avoids ugly Android native radio dialog) */}
+              <div className="relative">
                 <label className="block text-xs font-medium text-white/65 mb-1.5">
                   Target group
                 </label>
-                <select
-                  value={selectedGroup?.id || groupId}
-                  onChange={(e) => {
-                    setGroupId(e.target.value);
-                    const g = groups.find((item) => item.id === e.target.value);
-                    if (g && requiredChannels.length <= 1) {
-                      setRequiredChannels([g.handle]);
-                    }
-                  }}
-                  className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm text-white focus:outline-none focus:border-rose-400"
+                <button
+                  type="button"
+                  onClick={() => setGroupPickerOpen((open) => !open)}
+                  className={`w-full h-14 px-3.5 rounded-2xl bg-black/35 border text-left flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                    groupPickerOpen ? 'border-rose-400/70 bg-black/50' : 'border-white/14 hover:border-white/25'
+                  }`}
                 >
-                  {eligibleGroups.map((g) => (
-                    <option key={g.id} value={g.id} className="bg-[#1b0810] text-white">
-                      {g.title} ({g.handle})
-                    </option>
-                  ))}
-                </select>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-full bg-rose-500/20 border border-rose-300/25 flex items-center justify-center text-[11px] font-bold text-rose-100 shrink-0">
+                      {selectedGroup?.initials || 'G'}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-white truncate">
+                        {selectedGroup?.title || 'Select group'}
+                      </p>
+                      <p className="text-[11.5px] text-white/55 truncate">
+                        {selectedGroup?.handle || ''}{selectedGroup?.role ? ` · ${selectedGroup.role}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-white/60 shrink-0 transition-transform duration-150 ${
+                      groupPickerOpen ? 'rotate-180 text-rose-200' : ''
+                    }`}
+                  />
+                </button>
+
+                {groupPickerOpen && (
+                  <div className="mt-2 rounded-2xl bg-[#1f0a13]/95 backdrop-blur-xl border border-rose-300/20 shadow-2xl overflow-hidden divide-y divide-white/8">
+                    {eligibleGroups.map((g) => {
+                      const active = g.id === (selectedGroup?.id || groupId);
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => {
+                            setGroupId(g.id);
+                            if (requiredChannels.length <= 1) {
+                              setRequiredChannels([g.handle]);
+                            }
+                            setGroupPickerOpen(false);
+                          }}
+                          className={`w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${
+                            active ? 'bg-rose-500/20' : 'hover:bg-white/6'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              className={`w-9 h-9 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0 ${
+                                active
+                                  ? 'bg-rose-500 text-white'
+                                  : 'bg-white/10 border border-white/14 text-white/85'
+                              }`}
+                            >
+                              {g.initials}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-white truncate">
+                                {g.title}
+                              </p>
+                              <p className="text-[11.5px] text-white/55 truncate">
+                                {g.handle} · {g.role}
+                              </p>
+                            </div>
+                          </div>
+                          {active && (
+                            <div className="w-6 h-6 rounded-full bg-rose-500/25 border border-rose-400/50 flex items-center justify-center shrink-0">
+                              <Check className="w-3.5 h-3.5 text-rose-200" strokeWidth={2.5} />
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <p className="mt-1.5 text-[11px] text-white/50">
                   Only channels &amp; groups where both you and the bot are admin appear here.
                 </p>
@@ -403,7 +510,7 @@ export default function GiveawayWizardSheet({
                   type="text"
                   value={hostHandle}
                   onChange={(e) => setHostHandle(e.target.value)}
-                  placeholder="@winolol"
+                  placeholder="@yourhandle"
                   className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
                 />
               </div>
@@ -908,17 +1015,21 @@ export default function GiveawayWizardSheet({
         <div className="px-5 py-4 border-t border-white/10 bg-[#120509]/85 backdrop-blur-md flex items-center gap-3 shrink-0">
           <button
             type="button"
+            disabled={submitting}
             onClick={() => (step > 1 ? setStep(step - 1) : onClose())}
-            className="h-12 px-5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-sm font-medium text-white cursor-pointer whitespace-nowrap"
+            className="h-12 px-5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-sm font-medium text-white cursor-pointer whitespace-nowrap disabled:opacity-50"
           >
             Back
           </button>
           <button
             type="button"
+            disabled={submitting}
             onClick={handleNext}
-            className="flex-1 h-12 px-5 rounded-2xl btn-crimson text-sm font-semibold text-white flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+            className="flex-1 h-12 px-5 rounded-2xl btn-crimson text-sm font-semibold text-white flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-60"
           >
-            {isReviewStep ? (
+            {submitting ? (
+              'Launching...'
+            ) : isReviewStep ? (
               <>
                 <Check className="w-4 h-4" />
                 Launch {modeLabel}
