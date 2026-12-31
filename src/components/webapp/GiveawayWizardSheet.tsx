@@ -99,7 +99,7 @@ export default function GiveawayWizardSheet({
   const [groupId, setGroupId] = useState<string>(initialGroupId || groups[0]?.id || '');
   const [prize, setPrize] = useState<string>('');
   const [winners, setWinners] = useState<number>(initialMode === 'race' ? 3 : 1);
-  const [hostHandle, setHostHandle] = useState<string>(profile.username || '@host');
+  const [hostHandle, setHostHandle] = useState<string>('');
   const [note, setNote] = useState<string>('');
   const [durationMode, setDurationMode] = useState<DurationMode>('preset');
   const [durationSec, setDurationSec] = useState<number>(
@@ -685,13 +685,13 @@ export default function GiveawayWizardSheet({
                   type="text"
                   value={hostHandle}
                   onChange={(e) => setHostHandle(e.target.value)}
-                  placeholder="@yourhandle"
+                  placeholder="Enter host @handle (optional)"
                   className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
                 />
               </div>
 
               {/* Also post to (optional) — cross-posting */}
-              {mode === 'giveaway' && otherGroups.length > 0 && (
+              {mode === 'giveaway' && (
                 <div className="space-y-2">
                   <button
                     type="button"
@@ -718,44 +718,52 @@ export default function GiveawayWizardSheet({
 
                   {crossPostOpen && (
                     <div className="space-y-1.5">
-                      {otherGroups.map((g) => {
-                        const added = crossPostIds.includes(g.id);
-                        return (
-                          <button
-                            key={g.id}
-                            type="button"
-                            onClick={() => toggleCrossPost(g.id)}
-                            className={`w-full px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${
-                              added
-                                ? 'bg-rose-500/18 border-rose-400/45'
-                                : 'bg-black/30 border-white/12 hover:bg-white/6'
-                            }`}
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <ChatAvatar
-                                chatId={g.id}
-                                initials={g.initials}
-                                initData={initData}
-                                sizeClass="w-9 h-9 text-[11px]"
-                                active={added}
-                              />
-                              <span className="text-[13.5px] font-medium text-white truncate">
-                                {g.title}
-                              </span>
-                            </div>
-                            <span
-                              className={`text-xs font-semibold shrink-0 transition-colors ${
-                                added ? 'text-rose-300' : 'text-white/55'
-                              }`}
-                            >
-                              {added ? 'added' : 'add'}
-                            </span>
-                          </button>
-                        );
-                      })}
-                      <p className="text-[11.5px] text-white/50 px-1 pt-0.5">
-                        Posts to the current chat plus the selected chats (up to {MAX_CROSS_POST_CHATS} more).
-                      </p>
+                      {otherGroups.length === 0 ? (
+                        <p className="text-[11.5px] text-white/50 px-3 py-2.5 rounded-2xl bg-black/25 border border-white/10">
+                          Connect another group or channel where both you and the bot are admin to cross-post.
+                        </p>
+                      ) : (
+                        <>
+                          {otherGroups.map((g) => {
+                            const added = crossPostIds.includes(g.id);
+                            return (
+                              <button
+                                key={g.id}
+                                type="button"
+                                onClick={() => toggleCrossPost(g.id)}
+                                className={`w-full px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${
+                                  added
+                                    ? 'bg-rose-500/18 border-rose-400/45'
+                                    : 'bg-black/30 border-white/12 hover:bg-white/6'
+                                }`}
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <ChatAvatar
+                                    chatId={g.id}
+                                    initials={g.initials}
+                                    initData={initData}
+                                    sizeClass="w-9 h-9 text-[11px]"
+                                    active={added}
+                                  />
+                                  <span className="text-[13.5px] font-medium text-white truncate">
+                                    {g.title}
+                                  </span>
+                                </div>
+                                <span
+                                  className={`text-xs font-semibold shrink-0 transition-colors ${
+                                    added ? 'text-rose-300' : 'text-white/55'
+                                  }`}
+                                >
+                                  {added ? 'added' : 'add'}
+                                </span>
+                              </button>
+                            );
+                          })}
+                          <p className="text-[11.5px] text-white/50 px-1 pt-0.5">
+                            Posts to the current chat plus the selected chats (up to {MAX_CROSS_POST_CHATS} more).
+                          </p>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1267,7 +1275,7 @@ export default function GiveawayWizardSheet({
                   </p>
                   <p className="text-white/80">
                     <span className="font-semibold text-white">Hosted By:</span>{' '}
-                    <span className="text-rose-300">{hostHandle}</span>
+                    <span className="text-rose-300">{hostHandle.trim() || profile.username}</span>
                   </p>
 
                   {mode === 'giveaway' && (

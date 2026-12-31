@@ -20,7 +20,10 @@ import {
   WebAppGiveaway,
   WebAppTab,
 } from '../../types/webapp';
-import { renderEligibilityCardDataUrl } from '../../utils/eligibilityCardPng';
+import {
+  renderEligibilityCardDataUrl,
+  renderNoActiveGiveawayCardDataUrl,
+} from '../../utils/eligibilityCardPng';
 import BotCommandsModal from './BotCommandsModal';
 import ChatAvatar from './ChatAvatar';
 import EligibilityModal from './EligibilityModal';
@@ -173,6 +176,7 @@ export default function MiniApp() {
   const [pngVersion, setPngVersion] = useState(0);
   const [statsBlobUrl, setStatsBlobUrl] = useState<string>('');
   const [modalBlobUrl, setModalBlobUrl] = useState<string>('');
+  const [logoImg, setLogoImg] = useState<HTMLImageElement | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [busyCode, setBusyCode] = useState<string | null>(null);
   const [connectHandle, setConnectHandle] = useState<string>('');
@@ -245,9 +249,9 @@ export default function MiniApp() {
   );
 
   const statsGiveaway = useMemo(() => {
-    const pool = activeGiveaways.length > 0 ? activeGiveaways : giveaways;
-    return pool.find((g) => g.id === statsSelectedId) || pool[0] || null;
-  }, [activeGiveaways, giveaways, statsSelectedId]);
+    if (activeGiveaways.length === 0) return null;
+    return activeGiveaways.find((g) => g.id === statsSelectedId) || activeGiveaways[0] || null;
+  }, [activeGiveaways, statsSelectedId]);
 
   const statsSummary = useMemo(
     () => (statsGiveaway ? getEligibilitySummary(statsGiveaway) : null),
@@ -255,13 +259,20 @@ export default function MiniApp() {
   );
 
   useEffect(() => {
-    if (!initData || !statsGiveaway) {
+    const img = new Image();
+    img.onload = () => setLogoImg(img);
+    img.src = '/assets/aistudio/giftbot_logo_5b32a279.png';
+  }, []);
+
+  useEffect(() => {
+    if (!initData) {
       setStatsBlobUrl('');
       return;
     }
+    const targetCode = statsGiveaway ? statsGiveaway.id : 'empty';
     let cancelled = false;
     let objectUrl = '';
-    fetch(`/api/eligibility/${encodeURIComponent(statsGiveaway.id)}.png?v=${pngVersion}`, {
+    fetch(`/api/eligibility/${encodeURIComponent(targetCode)}.png?v=${pngVersion}`, {
       headers: { 'X-Telegram-Init-Data': initData },
     })
       .then((res) => (res.ok ? res.blob() : null))
@@ -307,7 +318,9 @@ export default function MiniApp() {
   const statsServerPngUrl = statsBlobUrl;
 
   const statsFallbackPngUrl = useMemo(() => {
-    if (!statsGiveaway || !statsSummary || !profile) return '';
+    if (!statsGiveaway || !statsSummary || !profile) {
+      return renderNoActiveGiveawayCardDataUrl(logoImg);
+    }
     return renderEligibilityCardDataUrl({
       userName: profile.firstName,
       userHandle: profile.username,
@@ -330,7 +343,7 @@ export default function MiniApp() {
         : 0,
       avatarInitials: (profile.firstName || 'U').slice(0, 2).toUpperCase(),
     });
-  }, [statsGiveaway, statsSummary, profile]);
+  }, [statsGiveaway, statsSummary, profile, logoImg]);
 
   const eligibilityTarget = useMemo(
     () => giveaways.find((g) => g.id === eligibilityTargetId) || null,
@@ -509,12 +522,11 @@ export default function MiniApp() {
   };
 
   const handleDownloadStatsPng = () => {
-    if (!statsGiveaway) return;
     const url = statsServerPngUrl || statsFallbackPngUrl;
     if (!url) return;
     const link = document.createElement('a');
     link.href = url;
-    link.download = `eligibility-${statsGiveaway.id}.png`;
+    link.download = statsGiveaway ? `eligibility-${statsGiveaway.id}.png` : 'eligibility-none.png';
     link.click();
   };
 
@@ -956,12 +968,37 @@ export default function MiniApp() {
                 </section>
 
                 {!statsGiveaway ? (
-                  <div className="glass-card rounded-[26px] p-8 text-center space-y-2">
-                    <p className="text-sm font-semibold text-white">No active giveaways yet</p>
-                    <p className="text-xs text-white/58">
-                      Once a giveaway is live in one of your groups, your real <code className="text-white/80">/eligibility</code> PNG card will appear here.
-                    </p>
-                  </div>
+                  <>
+                    <section className="glass-card rounded-[28px] p-3">
+                      <div className="rounded-[20px] overflow-hidden bg-[#1d0911]">
+                        <img
+                          src={statsServerPngUrl || statsFallbackPngUrl}
+                          alt="No active GIVEAWAYS going on right now"
+                          onError={(e) => {
+                            if (statsFallbackPngUrl && e.currentTarget.src !== statsFallbackPngUrl) {
+                              e.currentTarget.src = statsFallbackPngUrl;
+                            }
+                          }}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-auto block"
+                        />
+                      </div>
+                    </section>
+
+                    <div className="flex items-center justify-between gap-3 px-1">
+                      <p className="text-[12.5px] text-white/58 leading-snug">
+                        No active giveaways right now
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleDownloadStatsPng}
+                        className="h-11 px-5 rounded-full btn-crimson text-[13px] font-semibold text-white flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        Download PNG
+                      </button>
+                    </div>
+                  </>
                 ) : (
                   <>
                     <div className="flex items-center gap-2 overflow-x-auto pb-1 -mx-4 px-4">

@@ -217,9 +217,9 @@ def _new_burgundy_canvas(w: int, h: int) -> Image.Image:
             else:
                 cr, cg, cb = int(br), int(bg), int(bb)
             px[x, y] = (cr, cg, cb, 255)
-    # Subtle outer frame border
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((1, 1, w - 2, h - 2), radius=30, outline=(255, 255, 255, 28), width=2)
+    # Subtle outer frame border (RGBA draw properly blends alpha instead of overwriting channel)
+    d = ImageDraw.Draw(img, "RGBA")
+    d.rounded_rectangle((1, 1, w - 2, h - 2), radius=30, outline=(255, 255, 255, 24), width=2)
     return img
 
 
@@ -991,6 +991,7 @@ def _draw_progress_ring(
     *,
     is_eligible: bool = False,
     remaining: int = 0,
+    sub_label_override: str | None = None,
 ) -> Image.Image:
     """Draws an anti-aliased circular percentage ring in the dark burgundy glass theme."""
     scale = 3
@@ -1015,14 +1016,18 @@ def _draw_progress_ring(
     pct_font = _font(max(34, int(diameter * 0.25)), bold=True)
     sub_font = _font(max(16, int(diameter * 0.085)), bold=False)
     _draw_centered_text(rd, diameter / 2, diameter / 2 - int(diameter * 0.04), f"{pct}%", pct_font, TEXT_PRIMARY)
-    sub_label = "Eligible" if is_eligible else (f"{remaining} left" if remaining > 0 else "Progress")
+    sub_label = (
+        sub_label_override
+        if sub_label_override is not None
+        else ("Eligible" if is_eligible else (f"{remaining} left" if remaining > 0 else "Progress"))
+    )
     _draw_centered_text(
         rd,
         diameter / 2,
         diameter / 2 + int(diameter * 0.16),
         sub_label,
         sub_font,
-        TEXT_MUTED,
+        EMERALD if is_eligible else TEXT_MUTED,
     )
     return ring
 
@@ -1044,17 +1049,36 @@ def render_eligibility_card_png(
     invite_bonus: int = 0,
     avatar_bytes: bytes | None = None,
 ) -> bytes:
-    """Renders the minimal dark burgundy /eligibility PNG card with circular percentage ring."""
+    """Renders the dark burgundy /eligibility PNG card with bot logo header, avatar, and gate ring."""
     if Image is None:
         raise RuntimeError("Pillow is required to render eligibility cards")
 
     req = max(0, int(messages_required))
     done = max(0, int(messages_completed))
     remaining = max(0, req - done)
-    pct = 100 if req == 0 else min(100, int(round((done / req) * 100)))
-    channels_ok = total_required == 0 or joined_required >= total_required
-    missing_ch = max(0, total_required - joined_required)
+    tot_req_ch = max(0, int(total_required))
+    joined_ch = max(0, min(tot_req_ch, int(joined_required))) if tot_req_ch > 0 else 0
+    channels_ok = tot_req_ch == 0 or joined_ch >= tot_req_ch
+    missing_ch = max(0, tot_req_ch - joined_ch)
     is_eligible = channels_ok and remaining == 0
+
+    if is_eligible:
+        pct = 100
+        ring_sub = "Eligible"
+    elif req == 0 and tot_req_ch > 0:
+        pct = int(round((joined_ch / tot_req_ch) * 100))
+        ring_sub = f"{missing_ch} ch left"
+    elif req > 0 and tot_req_ch == 0:
+        pct = min(99, int(round((done / req) * 100)))
+        ring_sub = f"{remaining} left"
+    elif req > 0 and tot_req_ch > 0:
+        ch_ratio = joined_ch / tot_req_ch
+        msg_ratio = min(1.0, done / req)
+        pct = min(99, int(round(((ch_ratio + msg_ratio) / 2.0) * 100)))
+        ring_sub = f"{remaining} left" if remaining > 0 else f"{missing_ch} ch left"
+    else:
+        pct = 100
+        ring_sub = "Eligible"
 
     ch_b = max(0, int(channel_bonus))
     msg_b = max(0, int(msg_bonus))
@@ -1063,27 +1087,62 @@ def render_eligibility_card_png(
 
     w, h = 1280, 640
     canvas = _new_burgundy_canvas(w, h)
+    _draw_header(
+        canvas,
+        "Giveaway",
+        "Eligibility",
+        group_username,
+        _clean_text(group_title, "Giveaway"),
+        show_logo=True,
+        show_title=True,
+        margin_x=49,
+        top_y=36,
+        logo_size=44,
+    )
+
+    _draw_rounded_card(canvas, (49, 108, 1231, 591), radius=30)
+
+    display_name = _clean_text(first_name, f"User {user_id}")
+    avatar = _make_circular_avatar(avatar_bytes, display_name, 78)
+    canvas.alpha_composite(avatar, (84, 140))
+
     draw = ImageDraw.Draw(canvas)
+    name_font = _font(32, bold=True)
+    handle_font = _font(22, bold=False)
+    lbl_font = _font(23, bold=False)
+    big_font = _font(92, bold=True)
+    status_font = _font(28, bold=True)
+    foot_font = _font(22, bold=False)
 
-    title_font = _font(44, bold=True)
-    sub_font = _font(27, bold=False)
-    lbl_font = _font(25, bold=False)
-    big_font = _font(104, bold=True)
-    status_font = _font(30, bold=True)
-    foot_font = _font(24, bold=False)
+    handle_part = (
+        f"@{username.strip().lstrip('@')}"
+        if username and username.strip()
+        else display_name
+    )
+    prize_clean = _clean_text(prize_label, "Giveaway")
+    draw.text(
+        (182, 144),
+        _fit_text(draw, handle_part, name_font, 620),
+        font=name_font,
+        fill=TEXT_PRIMARY,
+    )
+    draw.text(
+        (182, 186),
+        _fit_text(draw, f"Prize: {prize_clean}  ·  @elitemoderationbot", handle_font, 620),
+        font=handle_font,
+        fill=TEXT_MUTED,
+    )
 
-    heading = _clean_text(group_title, _clean_text(prize_label, "Giveaway"))
-    if not heading.lower().endswith("giveaway"):
-        heading = f"{heading} Giveaway"
-    draw.text((68, 86), _fit_text(draw, heading, title_font, 720), font=title_font, fill=TEXT_PRIMARY)
-
-    handle_part = f"@{username.strip().lstrip('@')}" if username and username.strip() else _clean_text(first_name, f"User {user_id}")
-    subtitle = f"{handle_part}  ·  @elitemoderationbot"
-    draw.text((68, 146), _fit_text(draw, subtitle, sub_font, 720), font=sub_font, fill=TEXT_MUTED)
-
-    draw.text((68, 256), "Messages completed", font=lbl_font, fill=TEXT_MUTED)
-    big_count = f"{done:,}/{req:,}" if (req > 0 and not is_eligible) else f"{done:,}"
-    draw.text((68, 294), big_count, font=big_font, fill=TEXT_PRIMARY)
+    if req > 0:
+        draw.text((84, 256), "Messages completed", font=lbl_font, fill=TEXT_MUTED)
+        big_count = f"{done:,}/{req:,}" if not is_eligible else f"{done:,}"
+    elif tot_req_ch > 0:
+        draw.text((84, 256), "Required channels joined", font=lbl_font, fill=TEXT_MUTED)
+        big_count = f"{joined_ch}/{tot_req_ch}"
+    else:
+        draw.text((84, 256), "Entry requirement", font=lbl_font, fill=TEXT_MUTED)
+        big_count = "Open"
+    draw.text((84, 294), big_count, font=big_font, fill=TEXT_PRIMARY)
 
     if is_eligible:
         status_txt = "Eligible to enter this giveaway"
@@ -1101,13 +1160,83 @@ def render_eligibility_card_png(
         m_word = "message" if remaining == 1 else "messages"
         status_txt = f"{remaining:,} more {m_word} needed to qualify"
         status_col = ROSE_WARN
-    draw.text((68, 434), _fit_text(draw, status_txt, status_font, 720), font=status_font, fill=status_col)
+    draw.text((84, 428), _fit_text(draw, status_txt, status_font, 720), font=status_font, fill=status_col)
 
     bonus_line = f"Bonus entries: +{total_b}  (Messages +{msg_b} · Channels +{ch_b} · Invites +{inv_b})"
-    draw.text((68, 534), _fit_text(draw, bonus_line, foot_font, 760), font=foot_font, fill=TEXT_MUTED)
+    draw.text((84, 514), _fit_text(draw, bonus_line, foot_font, 740), font=foot_font, fill=TEXT_MUTED)
 
-    ring = _draw_progress_ring(344, pct, is_eligible=is_eligible, remaining=remaining)
-    canvas.alpha_composite(ring, (848, 148))
+    ring = _draw_progress_ring(
+        312,
+        pct,
+        is_eligible=is_eligible,
+        remaining=remaining,
+        sub_label_override=ring_sub,
+    )
+    canvas.alpha_composite(ring, (868, 192))
+
+    out = io.BytesIO()
+    canvas.convert("RGB").save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+def render_no_active_giveaway_png(
+    *,
+    group_title: str | None = None,
+    group_username: str | None = None,
+) -> bytes:
+    """Renders dark burgundy glass PNG card when no active giveaways are linked/running."""
+    if Image is None:
+        raise RuntimeError("Pillow is required to render eligibility cards")
+
+    w, h = 1280, 640
+    canvas = _new_burgundy_canvas(w, h)
+    _draw_rounded_card(canvas, (52, 52, w - 52, h - 52), radius=34)
+
+    # Soft crimson backdrop behind the centered bot logo
+    logo_size = 128
+    logo_x = (w - logo_size) // 2
+    logo_y = 132
+    ring = Image.new("RGBA", (logo_size + 28, logo_size + 28), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(ring)
+    rd.rounded_rectangle(
+        (0, 0, logo_size + 27, logo_size + 27),
+        radius=36,
+        fill=(255, 255, 255, 18),
+        outline=(225, 29, 72, 120),
+        width=2,
+    )
+    canvas.alpha_composite(ring, (logo_x - 14, logo_y - 14))
+    logo_img = _build_bot_logo_icon(logo_size)
+    canvas.alpha_composite(logo_img, (logo_x, logo_y))
+
+    draw = ImageDraw.Draw(canvas)
+    title_font = _font(44, bold=True)
+    sub_font = _font(26, bold=False)
+
+    msg = "No active GIVEAWAYS going on right now"
+    _draw_centered_text(
+        draw,
+        w / 2,
+        356,
+        _fit_text(draw, msg, title_font, w - 160),
+        title_font,
+        TEXT_PRIMARY,
+    )
+
+    chat_label = (
+        f"@{group_username.strip().lstrip('@')}"
+        if group_username and group_username.strip()
+        else _clean_text(group_title, "")
+    )
+    sub_txt = f"{chat_label}  ·  @elitemoderationbot" if chat_label else "@elitemoderationbot"
+    _draw_centered_text(
+        draw,
+        w / 2,
+        416,
+        _fit_text(draw, sub_txt, sub_font, w - 180),
+        sub_font,
+        TEXT_MUTED,
+    )
 
     out = io.BytesIO()
     canvas.convert("RGB").save(out, format="PNG", optimize=True)

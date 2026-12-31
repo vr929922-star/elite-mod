@@ -22,7 +22,11 @@ from config import get_settings
 from database.engine import get_session_factory
 from database.models import GiftAirdrop
 from database.repositories import GuardianRepository
-from utils.rank_cards import fetch_user_avatar_bytes, render_eligibility_card_png
+from utils.rank_cards import (
+    fetch_user_avatar_bytes,
+    render_eligibility_card_png,
+    render_no_active_giveaway_png,
+)
 
 logger = logging.getLogger("elitemoderationbot.webapp_api")
 
@@ -600,6 +604,13 @@ def register_webapp_routes(
         code = request.match_info.get("code", "").strip()
         if not code:
             return web.json_response({"error": "Missing giveaway code"}, status=400)
+        if code.lower() in {"empty", "none"}:
+            empty_png = render_no_active_giveaway_png()
+            return web.Response(
+                body=empty_png,
+                content_type="image/png",
+                headers={"Cache-Control": "no-store"},
+            )
         user_id = int(tg_user["id"])
 
         session_factory = get_session_factory()
@@ -631,13 +642,18 @@ def register_webapp_routes(
             claim = await repo.get_airdrop_claim(drop.id, user_id)
             inv_bonus = int(getattr(claim, "bonus_entries", 0) or 0) if claim else 0
 
+        req_url = str(getattr(drop, "required_chat_url", None) or "")
+        grp_uname: str | None = None
+        if req_url.startswith("https://t.me/") and not req_url.startswith("https://t.me/+"):
+            grp_uname = req_url.split("https://t.me/", 1)[1].split("/", 1)[0].split("?", 1)[0] or None
+
         avatar_bytes = await fetch_user_avatar_bytes(bot, user_id)
         png_bytes = render_eligibility_card_png(
             user_id=user_id,
             first_name=str(tg_user.get("first_name") or f"User {user_id}"),
             username=tg_user.get("username"),
             group_title=str(drop.required_chat_title or "Giveaway"),
-            group_username=None,
+            group_username=grp_uname,
             prize_label=str(drop.gift_label or "Giveaway"),
             messages_completed=msgs_done,
             messages_required=msgs_req,
@@ -955,7 +971,10 @@ def register_webapp_routes(
                 code=code,
                 creator_id=user_id,
                 creator_username=tg_user.get("username"),
-                host_name=str(body.get("hostHandle") or tg_user.get("first_name") or "").strip()[:64] or None,
+                host_name=(
+                    str(body.get("hostHandle") or "").strip()[:64]
+                    or (f"@{tg_user['username']}" if tg_user.get("username") else str(tg_user.get("first_name") or "").strip()[:64] or None)
+                ),
                 gift_id=None,
                 gift_label=prize,
                 gift_cost=0,
@@ -1229,7 +1248,10 @@ def register_webapp_routes(
         primary = resolved_req[0]
         extras = resolved_req[1:]
         target_chat_title = str(body.get("groupTitle") or primary["title"])[:255]
-        host_name = str(body.get("hostHandle") or tg_user.get("first_name") or "").strip()[:64] or None
+        host_name = (
+            str(body.get("hostHandle") or "").strip()[:64]
+            or (f"@{tg_user['username']}" if tg_user.get("username") else str(tg_user.get("first_name") or "").strip()[:64] or None)
+        )
         _DM_PREVIEW_DRAFTS[token] = {
             "created_mono": time.monotonic(),
             "user_id": user_id,

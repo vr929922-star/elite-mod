@@ -1167,6 +1167,29 @@ class GuardianRepository:
         self, group_id: int
     ) -> GiftAirdrop | None:
         gid = int(group_id)
+        now = datetime.now(timezone.utc)
+
+        # 1. Match any active giveaway posted/cross-posted directly to this chat
+        post_stmt = (
+            select(GiftAirdrop)
+            .join(GiftAirdropPost, GiftAirdropPost.airdrop_id == GiftAirdrop.id)
+            .where(
+                GiftAirdrop.is_active.is_(True),
+                GiftAirdropPost.chat_id == gid,
+            )
+            .order_by(GiftAirdrop.created_at.desc())
+        )
+        post_res = await self.session.execute(post_stmt)
+        for drop in post_res.scalars().all():
+            ends_at = getattr(drop, "ends_at", None)
+            if ends_at is not None:
+                if ends_at.tzinfo is None:
+                    ends_at = ends_at.replace(tzinfo=timezone.utc)
+                if ends_at <= now:
+                    continue
+            return drop
+
+        # 2. Match primary/card chat or any required chat linked to this group/channel
         stmt = (
             select(GiftAirdrop)
             .where(GiftAirdrop.is_active.is_(True))
@@ -1175,18 +1198,22 @@ class GuardianRepository:
         res = await self.session.execute(stmt)
         drops = list(res.scalars().all())
         for drop in drops:
+            ends_at = getattr(drop, "ends_at", None)
+            if ends_at is not None:
+                if ends_at.tzinfo is None:
+                    ends_at = ends_at.replace(tzinfo=timezone.utc)
+                if ends_at <= now:
+                    continue
             if int(drop.required_chat_id or 0) == gid:
                 return drop
             if int(getattr(drop, "card_chat_id", 0) or 0) == gid:
                 return drop
-            for attr in ("extra_post_chats_json", "extra_required_chats_json"):
-                raw = getattr(drop, attr, None)
-                if not raw:
-                    continue
+            raw_extra = getattr(drop, "extra_required_chats", None)
+            if raw_extra:
                 try:
-                    items = json.loads(raw)
+                    items = json.loads(raw_extra)
                 except Exception:
-                    continue
+                    items = []
                 if isinstance(items, list):
                     for item in items:
                         try:

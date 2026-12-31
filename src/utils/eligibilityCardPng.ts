@@ -43,63 +43,110 @@ export function renderEligibilityCardDataUrl(
   const requiredMsgs = Math.max(0, Math.floor(input.messagesRequired));
   const completedMsgs = Math.max(0, Math.floor(input.messagesCompleted));
   const remainingMsgs = Math.max(0, requiredMsgs - completedMsgs);
-  const msgPct =
-    requiredMsgs === 0 ? 100 : Math.min(100, Math.round((completedMsgs / requiredMsgs) * 100));
-  const channelsOk =
-    input.totalRequiredCount === 0 || input.joinedRequiredCount >= input.totalRequiredCount;
-  const missingChannels = Math.max(0, input.totalRequiredCount - input.joinedRequiredCount);
+  const totReqCh = Math.max(0, Math.floor(input.totalRequiredCount));
+  const joinedCh = totReqCh > 0 ? Math.max(0, Math.min(totReqCh, Math.floor(input.joinedRequiredCount))) : 0;
+  const channelsOk = totReqCh === 0 || joinedCh >= totReqCh;
+  const missingChannels = Math.max(0, totReqCh - joinedCh);
   const isEligible = channelsOk && remainingMsgs === 0;
   const totalBonus =
     input.bonusChannelEntries + input.bonusMessageEntries + input.bonusInviteEntries;
+
+  let ringPct = 100;
+  let ringSub = 'Eligible';
+  if (!isEligible) {
+    if (requiredMsgs === 0 && totReqCh > 0) {
+      ringPct = Math.round((joinedCh / totReqCh) * 100);
+      ringSub = `${missingChannels} ch left`;
+    } else if (requiredMsgs > 0 && totReqCh === 0) {
+      ringPct = Math.min(99, Math.round((completedMsgs / requiredMsgs) * 100));
+      ringSub = `${remainingMsgs} left`;
+    } else if (requiredMsgs > 0 && totReqCh > 0) {
+      const chRatio = joinedCh / totReqCh;
+      const msgRatio = Math.min(1, completedMsgs / requiredMsgs);
+      ringPct = Math.min(99, Math.round(((chRatio + msgRatio) / 2) * 100));
+      ringSub = remainingMsgs > 0 ? `${remainingMsgs} left` : `${missingChannels} ch left`;
+    }
+  }
 
   // Deep burgundy-obsidian glassmorphic background matching the Mini App
   const bg = ctx.createLinearGradient(0, 0, W, H);
   bg.addColorStop(0, '#2a0e19');
   bg.addColorStop(0.55, '#1d0911');
   bg.addColorStop(1, '#220a14');
-  drawRoundedRect(ctx, 0, 0, W, H, 40);
+  drawRoundedRect(ctx, 0, 0, W, H, 32);
   ctx.fillStyle = bg;
   ctx.fill();
 
-  // Subtle crimson ambient glow
-  const glow = ctx.createRadialGradient(W * 0.22, H * 0.12, 30, W * 0.22, H * 0.12, 540);
-  glow.addColorStop(0, 'rgba(208, 32, 82, 0.22)');
+  const glow = ctx.createRadialGradient(W * 0.2, H * 0.14, 30, W * 0.2, H * 0.14, 540);
+  glow.addColorStop(0, 'rgba(208, 32, 82, 0.24)');
   glow.addColorStop(1, 'rgba(208, 32, 82, 0)');
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, W, H);
 
-  // Inner frosted border
-  drawRoundedRect(ctx, 2, 2, W - 4, H - 4, 38);
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
-  ctx.lineWidth = 3;
-  ctx.stroke();
-
-  // Title: "<Group> Giveaway"
-  const heading = input.groupTitle
-    ? `${input.groupTitle} Giveaway`
-    : input.prizeLabel || 'Giveaway Eligibility';
+  // Header
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';
   ctx.fillStyle = '#ffffff';
-  ctx.font = '700 44px Archivo, system-ui, sans-serif';
-  ctx.fillText(fitText(ctx, heading, 720), 68, 126);
+  ctx.font = '700 30px Archivo, system-ui, sans-serif';
+  ctx.fillText('Giveaway', 49, 68);
+  const gwW = ctx.measureText('Giveaway').width;
+  ctx.fillStyle = 'rgba(202, 184, 192, 0.9)';
+  ctx.font = '400 30px "Public Sans", system-ui, sans-serif';
+  ctx.fillText('Eligibility', 49 + gwW + 10, 68);
 
-  // Subtitle: "Participant · @elitemoderationbot"
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
-  ctx.font = '500 28px "Public Sans", system-ui, sans-serif';
-  const subLabel = `Participant · @elitemoderationbot`;
-  ctx.fillText(fitText(ctx, subLabel, 720), 68, 174);
-
-  // "Messages completed" label
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.56)';
-  ctx.font = '500 26px "Public Sans", system-ui, sans-serif';
-  ctx.fillText('Messages completed', 68, 286);
-
-  // Big bold completed count
+  const pillTxt = fitText(ctx, input.groupTitle || 'Giveaway', 380);
+  ctx.font = '700 21px Archivo, system-ui, sans-serif';
+  const pw = Math.max(120, ctx.measureText(pillTxt).width + 48);
+  const px = W - 49 - pw;
+  drawRoundedRect(ctx, px, 36, pw, 44, 22);
+  ctx.fillStyle = '#c81e4f';
+  ctx.fill();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
   ctx.fillStyle = '#ffffff';
-  ctx.font = '700 104px Archivo, system-ui, sans-serif';
-  const bigCount = requiredMsgs > 0 && !isEligible ? `${completedMsgs}/${requiredMsgs}` : `${completedMsgs}`;
-  ctx.fillText(bigCount, 68, 396);
+  ctx.fillText(pillTxt, px + pw / 2, 58);
+
+  // Inner frosted glass card
+  drawRoundedRect(ctx, 49, 108, W - 98, 483, 30);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Handle + Prize
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 32px Archivo, system-ui, sans-serif';
+  ctx.fillText(fitText(ctx, input.userHandle || input.userName || 'Participant', 680), 84, 174);
+
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
+  ctx.font = '500 22px "Public Sans", system-ui, sans-serif';
+  ctx.fillText(
+    fitText(ctx, `Prize: ${input.prizeLabel || 'Giveaway'}  ·  @elitemoderationbot`, 680),
+    84,
+    212
+  );
+
+  // Metric headline
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.56)';
+  ctx.font = '500 23px "Public Sans", system-ui, sans-serif';
+  let bigCount = `${completedMsgs}`;
+  if (requiredMsgs > 0) {
+    ctx.fillText('Messages completed', 84, 276);
+    bigCount = !isEligible ? `${completedMsgs}/${requiredMsgs}` : `${completedMsgs}`;
+  } else if (totReqCh > 0) {
+    ctx.fillText('Required channels joined', 84, 276);
+    bigCount = `${joinedCh}/${totReqCh}`;
+  } else {
+    ctx.fillText('Entry requirement', 84, 276);
+    bigCount = 'Open';
+  }
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 92px Archivo, system-ui, sans-serif';
+  ctx.fillText(bigCount, 84, 376);
 
   // Eligibility status line
   let statusText = 'Eligible to enter this giveaway';
@@ -117,30 +164,27 @@ export function renderEligibilityCardDataUrl(
     }
   }
   ctx.fillStyle = statusColor;
-  ctx.font = '600 30px "Public Sans", system-ui, sans-serif';
-  ctx.fillText(fitText(ctx, statusText, 720), 68, 466);
+  ctx.font = '600 28px "Public Sans", system-ui, sans-serif';
+  ctx.fillText(fitText(ctx, statusText, 720), 84, 452);
 
   // Footer bonus breakdown line
   ctx.fillStyle = 'rgba(255, 255, 255, 0.56)';
-  ctx.font = '500 24px "Public Sans", system-ui, sans-serif';
+  ctx.font = '500 22px "Public Sans", system-ui, sans-serif';
   const bonusLine = `Bonus entries: +${totalBonus}  (Messages +${input.bonusMessageEntries} · Channels +${input.bonusChannelEntries} · Invites +${input.bonusInviteEntries})`;
-  ctx.fillText(fitText(ctx, bonusLine, 760), 68, 558);
+  ctx.fillText(fitText(ctx, bonusLine, 740), 84, 536);
 
   // Right Circular Percentage Progress Ring
-  const cx = 1018;
-  const cy = 320;
-  const radius = 166;
-  const strokeW = 30;
+  const cx = 1024;
+  const cy = 348;
+  const radius = 148;
+  const strokeW = 28;
 
-  // Ring track
   ctx.beginPath();
   ctx.arc(cx, cy, radius, 0, Math.PI * 2);
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
   ctx.lineWidth = strokeW;
   ctx.stroke();
 
-  // Progress arc
-  const ringPct = channelsOk ? msgPct : Math.min(msgPct, 99);
   if (ringPct > 0) {
     const startAngle = -Math.PI / 2;
     const endAngle = startAngle + (Math.PI * 2 * ringPct) / 100;
@@ -152,16 +196,90 @@ export function renderEligibilityCardDataUrl(
     ctx.stroke();
   }
 
-  // Center percentage text
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#ffffff';
-  ctx.font = '700 84px Archivo, system-ui, sans-serif';
-  ctx.fillText(`${msgPct}%`, cx, cy - 12);
+  ctx.font = '700 78px Archivo, system-ui, sans-serif';
+  ctx.fillText(`${ringPct}%`, cx, cy - 12);
 
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+  ctx.fillStyle = isEligible ? '#34e0a1' : 'rgba(255, 255, 255, 0.65)';
+  ctx.font = '500 25px "Public Sans", system-ui, sans-serif';
+  ctx.fillText(ringSub, cx, cy + 48);
+
+  return canvas.toDataURL('image/png');
+}
+
+export function renderNoActiveGiveawayCardDataUrl(
+  logoImg?: HTMLImageElement | null
+): string {
+  const W = 1280;
+  const H = 640;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  const bg = ctx.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#2a0e19');
+  bg.addColorStop(0.55, '#1d0911');
+  bg.addColorStop(1, '#220a14');
+  drawRoundedRect(ctx, 0, 0, W, H, 40);
+  ctx.fillStyle = bg;
+  ctx.fill();
+
+  const glow = ctx.createRadialGradient(W * 0.5, H * 0.3, 20, W * 0.5, H * 0.3, 520);
+  glow.addColorStop(0, 'rgba(208, 32, 82, 0.24)');
+  glow.addColorStop(1, 'rgba(208, 32, 82, 0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+
+  drawRoundedRect(ctx, 52, 52, W - 104, H - 104, 34);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  const logoSize = 128;
+  const logoX = (W - logoSize) / 2;
+  const logoY = 132;
+  drawRoundedRect(ctx, logoX - 14, logoY - 14, logoSize + 28, logoSize + 28, 36);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.07)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(225, 29, 72, 0.48)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  if (logoImg && logoImg.complete && logoImg.naturalWidth > 0) {
+    ctx.save();
+    drawRoundedRect(ctx, logoX, logoY, logoSize, logoSize, 30);
+    ctx.clip();
+    const sx = Math.floor(logoImg.naturalWidth * 0.1582);
+    const sy = Math.floor(logoImg.naturalHeight * 0.1582);
+    const sw = Math.floor(logoImg.naturalWidth * 0.6836);
+    const sh = Math.floor(logoImg.naturalHeight * 0.6836);
+    ctx.drawImage(logoImg, sx, sy, sw, sh, logoX, logoY, logoSize, logoSize);
+    ctx.restore();
+  } else {
+    drawRoundedRect(ctx, logoX, logoY, logoSize, logoSize, 30);
+    ctx.fillStyle = '#f7f4ed';
+    ctx.fill();
+  }
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 44px Archivo, system-ui, sans-serif';
+  ctx.fillText(
+    fitText(ctx, 'No active GIVEAWAYS going on right now', W - 160),
+    W / 2,
+    356
+  );
+
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
   ctx.font = '500 26px "Public Sans", system-ui, sans-serif';
-  ctx.fillText(isEligible ? 'Eligible' : `${remainingMsgs} left`, cx, cy + 52);
+  ctx.fillText('@elitemoderationbot', W / 2, 416);
 
   return canvas.toDataURL('image/png');
 }

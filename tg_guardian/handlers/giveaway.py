@@ -5734,10 +5734,14 @@ async def cb_endairdrop_action(callback: CallbackQuery, session: AsyncSession) -
 
 @router.message(Command("eligibility"))
 async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
-    """Returns a minimal PNG eligibility card ONLY, showing message progress and a percentage ring."""
+    """Returns a minimal PNG eligibility card ONLY, or an empty-state PNG card with bot logo."""
     if not message.from_user:
         return
-    from utils.rank_cards import fetch_user_avatar_bytes, render_eligibility_card_png
+    from utils.rank_cards import (
+        fetch_user_avatar_bytes,
+        render_eligibility_card_png,
+        render_no_active_giveaway_png,
+    )
 
     user = message.from_user
     repo = GuardianRepository(session)
@@ -5746,10 +5750,32 @@ async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
 
     drop: GiftAirdrop | None = None
     if arg_code:
-        drop = await repo.get_gift_airdrop_by_code(arg_code)
+        cand = await repo.get_gift_airdrop_by_code(arg_code)
+        if cand is not None and bool(getattr(cand, "is_active", False)):
+            drop = cand
     elif message.chat.type in {"group", "supergroup"}:
         drop = await repo.get_latest_active_airdrop_for_chat(message.chat.id)
+    elif message.chat.type == "private":
+        active_drops = await repo.list_active_airdrops()
+        for cand in active_drops:
+            if int(cand.creator_id) == user.id or await repo.get_airdrop_claim(cand.id, user.id) is not None:
+                drop = cand
+                break
+        if drop is None and active_drops:
+            drop = active_drops[0]
+
     if drop is None:
+        empty_png = render_no_active_giveaway_png(
+            group_title=getattr(message.chat, "title", None)
+            if message.chat.type in {"group", "supergroup", "channel"}
+            else None,
+            group_username=getattr(message.chat, "username", None)
+            if message.chat.type in {"group", "supergroup", "channel"}
+            else None,
+        )
+        await message.reply_photo(
+            photo=BufferedInputFile(empty_png, filename="eligibility_none.png"),
+        )
         return
 
     all_chats = _get_all_required_chats(drop)
@@ -5764,7 +5790,8 @@ async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
         if await _check_user_joined_chat(message.bot, int(bch["id"]), user.id):
             ch_bonus += 1
 
-    msgs_done = await repo.get_user_airdrop_message_count(drop.required_chat_id, drop.code, user.id)
+    msg_chat_id = drop.required_chat_id or getattr(drop, "card_chat_id", None)
+    msgs_done = await repo.get_user_airdrop_message_count(msg_chat_id, drop.code, user.id)
     msgs_req = max(0, int(getattr(drop, "min_messages", 0) or 0))
     msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
     msg_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
