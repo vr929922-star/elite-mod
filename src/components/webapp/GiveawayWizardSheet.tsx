@@ -20,6 +20,7 @@ import {
 
 interface GiveawayWizardSheetProps {
   initialMode: GiveawayMode;
+  supportedModes?: GiveawayMode[];
   initialGroupId?: string;
   groups: ManagedGroup[];
   profile: UserProfileState;
@@ -54,6 +55,7 @@ function normalizeHandle(raw: string): string {
 
 export default function GiveawayWizardSheet({
   initialMode,
+  supportedModes,
   initialGroupId,
   groups,
   profile,
@@ -301,31 +303,35 @@ export default function GiveawayWizardSheet({
           {step === 1 && (
             <>
               {/* Mode switcher */}
-              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-black/30 border border-white/10">
-                {(
-                  [
-                    { id: 'giveaway', label: 'Giveaway' },
-                    { id: 'race', label: 'Chat Race' },
-                    { id: 'still', label: 'Hold Still' },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setMode(item.id);
-                      setStep(1);
-                    }}
-                    className={`h-10 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                      mode === item.id
-                        ? 'btn-crimson text-white'
-                        : 'text-white/65 hover:text-white hover:bg-white/6'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
+              {(!supportedModes || supportedModes.length > 1) && (
+                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-black/30 border border-white/10">
+                  {(
+                    [
+                      { id: 'giveaway', label: 'Giveaway' },
+                      { id: 'race', label: 'Chat Race' },
+                      { id: 'still', label: 'Hold Still' },
+                    ] as const
+                  )
+                    .filter((item) => !supportedModes || supportedModes.includes(item.id))
+                    .map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setMode(item.id);
+                          setStep(1);
+                        }}
+                        className={`h-10 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                          mode === item.id
+                            ? 'btn-crimson text-white'
+                            : 'text-white/65 hover:text-white hover:bg-white/6'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                </div>
+              )}
 
               {/* Target Group */}
               <div>

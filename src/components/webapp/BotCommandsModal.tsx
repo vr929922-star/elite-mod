@@ -1,18 +1,14 @@
-import { MessageSquare, Terminal, X } from 'lucide-react';
+import { Terminal, X } from 'lucide-react';
 import { BOT_COMMANDS } from '../../data/botCommands';
 
 interface BotCommandsModalProps {
   onClose: () => void;
-  onOpenBotSimulator: () => void;
 }
 
-export default function BotCommandsModal({
-  onClose,
-  onOpenBotSimulator,
-}: BotCommandsModalProps) {
+export default function BotCommandsModal({ onClose }: BotCommandsModalProps) {
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-md p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-md p-0 sm:p-4"
       onClick={onClose}
     >
       <div
@@ -27,7 +23,7 @@ export default function BotCommandsModal({
             <div className="min-w-0">
               <h2 className="text-lg font-bold text-white truncate">Bot commands</h2>
               <p className="text-xs text-white/55 truncate">
-                Group, private DM & owner commands
+                Group, private DM &amp; owner commands
               </p>
             </div>
           </div>
@@ -60,20 +56,6 @@ export default function BotCommandsModal({
               )}
             </div>
           ))}
-        </div>
-
-        <div className="pt-4 mt-4 border-t border-white/10">
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onOpenBotSimulator();
-            }}
-            className="w-full h-11 rounded-2xl btn-crimson text-xs font-semibold text-white flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <MessageSquare className="w-4 h-4" />
-            Open Bot Chat Simulator
-          </button>
         </div>
       </div>
     </div>

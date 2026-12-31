@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sys
 from contextlib import suppress
+from pathlib import Path
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher
@@ -18,6 +20,8 @@ from aiogram.types import (
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
     BotCommandScopeDefault,
+    MenuButtonWebApp,
+    WebAppInfo,
 )
 from redis.asyncio import Redis
 
@@ -33,10 +37,12 @@ from modules.giveaway.service import giveaway_service
 from utils.auto_delete import cancel_pending_auto_deletes, sweep_due_auto_deletes
 from utils.custom_emoji import CustomEmojiRequestMiddleware
 from utils.logging_setup import configure_logging
+from webapp_api import register_webapp_routes
 
 logger = logging.getLogger("elitemoderationbot.bot")
 
 GROUP_COMMANDS = [
+    BotCommand(command="eligibility", description="Check your active giveaway eligibility card"),
     BotCommand(command="dailyrace", description="Show active 24h daily race Top 10 card"),
     BotCommand(command="leaderboard", description="Show group Top 10 chatters card"),
     BotCommand(command="rank", description="Show member rank card (or reply/tag)"),
@@ -121,7 +127,11 @@ async def run_giveaway_ticker(bot: Bot, stop_event: asyncio.Event) -> None:
 
 
 async def start_health_server(
-    redis: Redis | None, host: str, port: int
+    redis: Redis | None,
+    host: str,
+    port: int,
+    *,
+    bot: Bot | None = None,
 ) -> web.AppRunner:
     async def healthz(_: web.Request) -> web.Response:
         if redis is None:
@@ -141,11 +151,18 @@ async def start_health_server(
 
     app = web.Application()
     app.router.add_get("/healthz", healthz)
+
+    if bot is not None:
+        root_dist = Path(__file__).resolve().parent.parent / "dist"
+        local_dist = Path(__file__).resolve().parent / "dist"
+        dist_dir = root_dist if root_dist.is_dir() else (local_dist if local_dist.is_dir() else None)
+        register_webapp_routes(app, bot, dist_dir=dist_dir)
+
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, host=host, port=port)
     await site.start()
-    logger.info("Health endpoint bound to http://%s:%d/healthz", host, port)
+    logger.info("Web & health server bound to http://%s:%d", host, port)
     return runner
 
 
@@ -456,13 +473,32 @@ async def main() -> None:
         with suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
 
-    health_runner = await start_health_server(redis, cfg.health_host, cfg.health_port)
+    env_server_port = os.environ.get("SERVER_PORT", "").strip()
+    if cfg.server_port:
+        bind_host, bind_port = "0.0.0.0", int(cfg.server_port)
+    elif env_server_port.isdigit():
+        bind_host, bind_port = "0.0.0.0", int(env_server_port)
+    else:
+        bind_host, bind_port = cfg.health_host, cfg.health_port
+
+    health_runner = await start_health_server(redis, bind_host, bind_port, bot=bot)
     sweeper_task = asyncio.create_task(
         run_sweeper(bot, redis, cfg.scheduler_interval_sec, stop_event)
     )
     giveaway_task = asyncio.create_task(run_giveaway_ticker(bot, stop_event))
     giveaway.schedule_stale_broadcast_cleanup(bot)
     await configure_bot_commands(bot)
+
+    webapp_url = (cfg.webapp_url or os.environ.get("WEBAPP_URL", "")).strip()
+    if webapp_url.startswith("https://"):
+        with suppress(Exception):
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Open App",
+                    web_app=WebAppInfo(url=webapp_url),
+                )
+            )
+            logger.info("Registered Telegram Menu Button -> %s", webapp_url)
 
     logger.info("Elite Giveaways (@elitemoderationbot) starting long polling...")
     try:

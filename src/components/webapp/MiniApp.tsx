@@ -1,41 +1,62 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Check,
   ChevronRight,
+  Copy,
   Download,
+  ExternalLink,
   Flag,
   Gift,
-  MessageSquarePlus,
   Plus,
+  RefreshCw,
   Terminal,
   Timer,
 } from 'lucide-react';
-import { DEFAULT_GROUPS } from '../../data/defaultGroups';
-import {
-  buildSeedGiveaways,
-  SEED_GROUPS,
-  SEED_PROFILE,
-} from '../../data/webappSeed';
 import {
   GiveawayMode,
+  ManagedGroup,
   UserProfileState,
   WebAppGiveaway,
   WebAppTab,
 } from '../../types/webapp';
 import { renderEligibilityCardDataUrl } from '../../utils/eligibilityCardPng';
-import { downloadGuardianZip } from '../../utils/exportZip';
 import BotCommandsModal from './BotCommandsModal';
 import EligibilityModal from './EligibilityModal';
 import FloatingBubbleNav from './FloatingBubbleNav';
 import GiveawayPreviewModal from './GiveawayPreviewModal';
 import GiveawayWizardSheet from './GiveawayWizardSheet';
 
-interface MiniAppProps {
-  onOpenBotSimulator: () => void;
+interface TelegramWebAppInstance {
+  initData?: string;
+  initDataUnsafe?: {
+    user?: {
+      id: number;
+      first_name?: string;
+      username?: string;
+    };
+  };
+  ready?: () => void;
+  expand?: () => void;
+  openTelegramLink?: (url: string) => void;
+  setHeaderColor?: (color: string) => void;
+  setBackgroundColor?: (color: string) => void;
 }
 
-const STORAGE_KEY = 'tg_guardian_webapp_state_v2';
+declare global {
+  interface Window {
+    Telegram?: {
+      WebApp?: TelegramWebAppInstance;
+    };
+  }
+}
+
+interface BootstrapResponse {
+  botUsername: string;
+  profile: UserProfileState;
+  groups: ManagedGroup[];
+  giveaways: WebAppGiveaway[];
+}
 
 function formatTimeLeft(endsAt: number, now: number): string {
   const diff = Math.max(0, Math.floor((endsAt - now) / 1000));
@@ -126,21 +147,17 @@ function MiniProgressRing({ pct, size = 44 }: { pct: number; size?: number }) {
   );
 }
 
-export default function MiniApp({ onOpenBotSimulator }: MiniAppProps) {
+export default function MiniApp() {
+  const tg = typeof window !== 'undefined' ? window.Telegram?.WebApp : undefined;
+  const initData = (tg?.initData || '').trim();
+
   const [activeTab, setActiveTab] = useState<WebAppTab>('home');
-  const [giveaways, setGiveaways] = useState<WebAppGiveaway[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // fall through to seed data
-    }
-    return buildSeedGiveaways();
-  });
-  const [profile, setProfile] = useState<UserProfileState>(SEED_PROFILE);
+  const [loading, setLoading] = useState<boolean>(Boolean(initData));
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [botUsername, setBotUsername] = useState<string>('elitemoderationbot');
+  const [profile, setProfile] = useState<UserProfileState | null>(null);
+  const [groups, setGroups] = useState<ManagedGroup[]>([]);
+  const [giveaways, setGiveaways] = useState<WebAppGiveaway[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [gwFilter, setGwFilter] = useState<'active' | 'ended'>('active');
   const [wizardMode, setWizardMode] = useState<GiveawayMode | null>(null);
@@ -151,29 +168,61 @@ export default function MiniApp({ onOpenBotSimulator }: MiniAppProps) {
   } | null>(null);
   const [statsSelectedId, setStatsSelectedId] = useState<string | null>(null);
   const [showCommandsModal, setShowCommandsModal] = useState(false);
-  const [exportingZip, setExportingZip] = useState(false);
+  const [copiedRef, setCopiedRef] = useState(false);
+  const [pngVersion, setPngVersion] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
+  const [busyCode, setBusyCode] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(giveaways));
-    } catch {
-      // ignore storage quota errors
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((cur) => (cur === msg ? null : cur));
+    }, 2800);
+  }, []);
+
+  const fetchBootstrap = useCallback(async () => {
+    if (!initData) {
+      setLoading(false);
+      return;
     }
-  }, [giveaways]);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await fetch('/api/bootstrap', {
+        headers: { 'X-Telegram-Init-Data': initData },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Could not load your account from the bot.');
+      }
+      const data = (await res.json()) as BootstrapResponse;
+      if (data.botUsername) setBotUsername(data.botUsername);
+      setProfile(data.profile);
+      setGroups(Array.isArray(data.groups) ? data.groups : []);
+      setGiveaways(Array.isArray(data.giveaways) ? data.giveaways : []);
+      setPngVersion((v) => v + 1);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to reach bot server.');
+    } finally {
+      setLoading(false);
+    }
+  }, [initData]);
+
+  useEffect(() => {
+    if (tg) {
+      tg.ready?.();
+      tg.expand?.();
+      tg.setHeaderColor?.('#16060b');
+      tg.setBackgroundColor?.('#120509');
+    }
+    fetchBootstrap();
+  }, [tg, fetchBootstrap]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 15000);
     return () => window.clearInterval(id);
   }, []);
-
-  const showToast = (msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((cur) => (cur === msg ? null : cur));
-    }, 2600);
-  };
 
   const activeGiveaways = useMemo(
     () => giveaways.filter((g) => g.status === 'active'),
@@ -200,8 +249,13 @@ export default function MiniApp({ onOpenBotSimulator }: MiniAppProps) {
     [statsGiveaway]
   );
 
-  const statsPngUrl = useMemo(() => {
-    if (!statsGiveaway || !statsSummary) return '';
+  const statsServerPngUrl = useMemo(() => {
+    if (!initData || !statsGiveaway) return '';
+    return `/api/eligibility/${encodeURIComponent(statsGiveaway.id)}.png?initData=${encodeURIComponent(initData)}&v=${pngVersion}`;
+  }, [initData, statsGiveaway, pngVersion]);
+
+  const statsFallbackPngUrl = useMemo(() => {
+    if (!statsGiveaway || !statsSummary || !profile) return '';
     return renderEligibilityCardDataUrl({
       userName: profile.firstName,
       userHandle: profile.username,
@@ -222,737 +276,716 @@ export default function MiniApp({ onOpenBotSimulator }: MiniAppProps) {
       maxBonusInviteEntries: statsGiveaway.inviteBonus.enabled
         ? statsGiveaway.inviteBonus.maxBonusEntries
         : 0,
-      avatarInitials: 'EG',
+      avatarInitials: (profile.firstName || 'U').slice(0, 2).toUpperCase(),
     });
-  }, [statsGiveaway, statsSummary, profile.firstName, profile.username]);
+  }, [statsGiveaway, statsSummary, profile]);
 
   const eligibilityTarget = useMemo(
     () => giveaways.find((g) => g.id === eligibilityTargetId) || null,
     [giveaways, eligibilityTargetId]
   );
 
-  const handleCreateGiveaway = (created: WebAppGiveaway) => {
-    setGiveaways((prev) => [created, ...prev]);
-    setProfile((prev) => ({ ...prev, hostedCount: prev.hostedCount + 1 }));
-    setWizardMode(null);
-    setSelectedGroupId(null);
-    setGwFilter('active');
-    setStatsSelectedId(created.id);
-    setActiveTab('giveaways');
-    setPreviewTarget({ giveaway: created, justLaunched: true });
-    showToast(`${created.prize} launched`);
+  const openBotCommandHint = (mode: GiveawayMode) => {
+    if (mode === 'giveaway') {
+      if (groups.length === 0) {
+        showToast('Add the bot as admin in a group first');
+        setActiveTab('giveaways');
+        return;
+      }
+      setWizardMode('giveaway');
+      return;
+    }
+    const url = `https://t.me/${botUsername}?start=${mode === 'race' ? 'race' : 'holdstill'}`;
+    if (tg?.openTelegramLink) {
+      tg.openTelegramLink(url);
+    } else {
+      window.location.href = url;
+    }
   };
 
-  const handleSimulateMessage = (id: string, delta = 1) => {
-    setGiveaways((prev) =>
-      prev.map((g) =>
-        g.id === id
-          ? { ...g, userMessagesCompleted: g.userMessagesCompleted + delta }
-          : g
-      )
-    );
-    setProfile((prev) => ({ ...prev, totalMessages: prev.totalMessages + delta }));
+  const handleCreateGiveaway = async (draft: WebAppGiveaway) => {
+    if (!initData) return;
+    try {
+      const res = await fetch('/api/giveaways', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Init-Data': initData,
+        },
+        body: JSON.stringify(draft),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || 'Could not launch giveaway');
+        return;
+      }
+      const created = data.giveaway as WebAppGiveaway;
+      setGiveaways((prev) => [created, ...prev]);
+      setProfile((prev) => (prev ? { ...prev, hostedCount: prev.hostedCount + 1 } : prev));
+      setWizardMode(null);
+      setSelectedGroupId(null);
+      setGwFilter('active');
+      setStatsSelectedId(created.id);
+      setActiveTab('giveaways');
+      setPreviewTarget({ giveaway: created, justLaunched: true });
+      showToast(`${created.prize} launched`);
+    } catch {
+      showToast('Network error launching giveaway');
+    }
   };
 
-  const handleSimulateInvite = (id: string) => {
-    setGiveaways((prev) =>
-      prev.map((g) =>
-        g.id === id
-          ? { ...g, userInvitesCompleted: g.userInvitesCompleted + 1 }
-          : g
-      )
-    );
-    setProfile((prev) => ({ ...prev, totalInvites: prev.totalInvites + 1 }));
-  };
-
-  const handleToggleAllRequiredChannels = (id: string) => {
-    setGiveaways((prev) =>
-      prev.map((g) => {
-        if (g.id !== id) return g;
-        const allLower = g.requiredChannels.map((c) => c.toLowerCase());
-        const allJoined = allLower.every((c) => g.userJoinedChannels.includes(c));
-        return {
-          ...g,
-          userJoinedChannels: allJoined ? [] : allLower,
-        };
-      })
-    );
-  };
-
-  const handleResetProgress = (id: string) => {
-    setGiveaways((prev) =>
-      prev.map((g) =>
-        g.id === id
-          ? {
-              ...g,
-              userMessagesCompleted: 0,
-              userJoinedChannels: [],
-              userJoinedBonusChannels: [],
-              userInvitesCompleted: 0,
-              userEntered: false,
-            }
-          : g
-      )
-    );
-    showToast('Eligibility progress reset');
-  };
-
-  const handleToggleRequiredChannel = (id: string, handle: string) => {
-    const key = handle.toLowerCase();
-    setGiveaways((prev) =>
-      prev.map((g) => {
-        if (g.id !== id) return g;
-        const has = g.userJoinedChannels.includes(key);
-        return {
-          ...g,
-          userJoinedChannels: has
-            ? g.userJoinedChannels.filter((c) => c !== key)
-            : [...g.userJoinedChannels, key],
-        };
-      })
-    );
-  };
-
-  const handleToggleBonusChannel = (id: string, handle: string) => {
-    const key = handle.toLowerCase();
-    setGiveaways((prev) =>
-      prev.map((g) => {
-        if (g.id !== id) return g;
-        const has = g.userJoinedBonusChannels.includes(key);
-        return {
-          ...g,
-          userJoinedBonusChannels: has
-            ? g.userJoinedBonusChannels.filter((c) => c !== key)
-            : [...g.userJoinedBonusChannels, key],
-        };
-      })
-    );
-  };
-
-  const handleParticipate = (gw: WebAppGiveaway) => {
-    const summary = getEligibilitySummary(gw);
+  const handleParticipate = async (gw: WebAppGiveaway) => {
     if (gw.userEntered) {
       setEligibilityTargetId(gw.id);
       return;
     }
-    if (!summary.eligible) {
-      setEligibilityTargetId(gw.id);
-      showToast(
-        !summary.channelsReady
-          ? 'Join all required channels first'
-          : `Send ${summary.msgsRemaining} more message${summary.msgsRemaining === 1 ? '' : 's'} to qualify`
+    if (!initData) return;
+    setBusyCode(gw.id);
+    try {
+      const res = await fetch(`/api/giveaways/${encodeURIComponent(gw.id)}/participate`, {
+        method: 'POST',
+        headers: { 'X-Telegram-Init-Data': initData },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || 'Not eligible yet');
+        setEligibilityTargetId(gw.id);
+        return;
+      }
+      setGiveaways((prev) =>
+        prev.map((g) =>
+          g.id === gw.id
+            ? {
+                ...g,
+                userEntered: true,
+                participants: typeof data.participants === 'number' ? data.participants : g.participants + 1,
+              }
+            : g
+        )
       );
-      return;
+      setProfile((prev) => (prev ? { ...prev, joinedCount: prev.joinedCount + 1 } : prev));
+      showToast(`Entered ${gw.prize}`);
+    } catch {
+      showToast('Network error entering giveaway');
+    } finally {
+      setBusyCode(null);
     }
-    setGiveaways((prev) =>
-      prev.map((g) =>
-        g.id === gw.id
-          ? { ...g, userEntered: true, participants: g.participants + 1 }
-          : g
-      )
-    );
-    setProfile((prev) => ({ ...prev, joinedCount: prev.joinedCount + 1 }));
-    showToast(`Entered ${gw.prize}`);
+  };
+
+  const handleCopyInvite = async () => {
+    if (!profile) return;
+    try {
+      await navigator.clipboard.writeText(`https://t.me/${botUsername}?start=ref_${profile.id}`);
+      setCopiedRef(true);
+      window.setTimeout(() => setCopiedRef(false), 1800);
+    } catch {
+      showToast('Could not copy link');
+    }
   };
 
   const handleDownloadStatsPng = () => {
-    if (!statsPngUrl || !statsGiveaway) return;
+    if (!statsGiveaway) return;
+    const url = statsServerPngUrl || statsFallbackPngUrl;
+    if (!url) return;
     const link = document.createElement('a');
-    link.href = statsPngUrl;
+    link.href = url;
     link.download = `eligibility-${statsGiveaway.id}.png`;
     link.click();
-    showToast('Downloaded eligibility PNG');
   };
 
-  const handleExportBotZip = async () => {
-    if (exportingZip) return;
-    setExportingZip(true);
-    try {
-      await downloadGuardianZip(DEFAULT_GROUPS);
-      showToast('Bot archive downloaded');
-    } catch {
-      showToast('Could not generate archive');
-    } finally {
-      setExportingZip(false);
-    }
-  };
+  // Outside Telegram browser state — clean, honest production prompt (zero fake data / zero zip)
+  if (!initData) {
+    return (
+      <div className="min-h-screen crimson-canvas text-white flex items-center justify-center p-6">
+        <div className="w-full max-w-sm glass-card rounded-[30px] p-8 text-center space-y-5">
+          <div className="mx-auto w-[88px] h-[88px] rounded-[22px] bg-[#f7f4ed] overflow-hidden shadow-lg flex items-center justify-center">
+            <img
+              src="/assets/aistudio/giftbot_logo_5b32a279.png"
+              alt="Elite Giveaways"
+              className="w-full h-full object-cover scale-[1.48]"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-[26px] font-bold tracking-tight text-white">Elite Giveaways</h1>
+            <p className="text-[13.5px] text-white/62 leading-relaxed">
+              Open this Mini App inside Telegram from <span className="text-rose-200 font-medium">@{botUsername}</span> to manage your real groups, live giveaways, and <code className="text-white/80">/eligibility</code> cards.
+            </p>
+          </div>
+          <a
+            href={`https://t.me/${botUsername}`}
+            className="w-full h-12 rounded-2xl btn-crimson text-sm font-semibold text-white flex items-center justify-center gap-2"
+          >
+            Open in Telegram
+            <ExternalLink className="w-4 h-4" />
+          </a>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div className="min-h-screen crimson-canvas text-white pb-28">
+    <div className="min-h-screen crimson-canvas text-white pb-36">
       <main className="mx-auto max-w-md md:max-w-lg px-4 pt-6 space-y-4">
-        {/* HOME TAB */}
-        {activeTab === 'home' && (
-          <div className="min-h-[calc(100vh-140px)] flex flex-col justify-between gap-5">
-            <div className="space-y-4">
-              {/* Centered hero card matching screenshot */}
-              <section className="glass-card rounded-[28px] px-6 py-8 flex flex-col items-center text-center">
-                <div className="w-[88px] h-[88px] rounded-[22px] bg-[#f7f4ed] overflow-hidden shadow-lg flex items-center justify-center">
-                  <img
-                    src="/assets/aistudio/giftbot_logo_5b32a279.png"
-                    alt="Elite Giveaways"
-                    className="w-full h-full object-cover scale-[1.48]"
-                  />
-                </div>
-                <h1 className="mt-5 text-[28px] font-bold tracking-tight text-white">
-                  Elite Giveaways
-                </h1>
-                <p className="mt-1.5 text-[13px] text-white/60">
-                  @elitemoderationbot · 100% free giveaways &amp; daily races
-                </p>
-              </section>
-
-              {/* Three stacked primary mode cards: GIVEAWAY, CHAT RACE, HOLD STILL */}
-              <section className="space-y-3.5">
-                <button
-                  type="button"
-                  onClick={() => setWizardMode('giveaway')}
-                  className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer hover:border-rose-300/35 active:scale-[0.99] transition-all group"
-                >
-                  <div className="flex items-center gap-4 min-w-0">
-                    <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 border border-rose-300/18 flex items-center justify-center shrink-0">
-                      <Gift className="w-6 h-6 text-white" strokeWidth={2} />
-                    </div>
-                    <div className="min-w-0 space-y-0.5">
-                      <h2 className="text-[19px] font-bold tracking-tight text-white">
-                        GIVEAWAY
-                      </h2>
-                      <p className="text-[13px] text-white/58 leading-snug">
-                        Timed raffle · Required channels &amp; min messages
-                      </p>
-                    </div>
-                  </div>
-                  <ArrowRight className="w-5 h-5 text-white/55 group-hover:text-white group-hover:translate-x-0.5 transition-all shrink-0" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setWizardMode('race')}
-                  className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer hover:border-rose-300/35 active:scale-[0.99] transition-all group"
-                >
-                  <div className="flex items-center gap-4 min-w-0">
-                    <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 border border-rose-300/18 flex items-center justify-center shrink-0">
-                      <Flag className="w-6 h-6 text-white" strokeWidth={2} />
-                    </div>
-                    <div className="min-w-0 space-y-0.5">
-                      <h2 className="text-[19px] font-bold tracking-tight text-white">
-                        CHAT RACE
-                      </h2>
-                      <p className="text-[13px] text-white/58 leading-snug">
-                        24h daily or live message race
-                      </p>
-                    </div>
-                  </div>
-                  <ArrowRight className="w-5 h-5 text-white/55 group-hover:text-white group-hover:translate-x-0.5 transition-all shrink-0" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setWizardMode('still')}
-                  className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer hover:border-rose-300/35 active:scale-[0.99] transition-all group"
-                >
-                  <div className="flex items-center gap-4 min-w-0">
-                    <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 border border-rose-300/18 flex items-center justify-center shrink-0">
-                      <Timer className="w-6 h-6 text-white" strokeWidth={2} />
-                    </div>
-                    <div className="min-w-0 space-y-0.5">
-                      <h2 className="text-[19px] font-bold tracking-tight text-white">
-                        HOLD STILL
-                      </h2>
-                      <p className="text-[13px] text-white/58 leading-snug">
-                        Hold the lead until the timer ends
-                      </p>
-                    </div>
-                  </div>
-                  <ArrowRight className="w-5 h-5 text-white/55 group-hover:text-white group-hover:translate-x-0.5 transition-all shrink-0" />
-                </button>
-              </section>
-            </div>
-
-            {/* Subtle bottom quick links matching screenshot */}
-            <div className="flex items-center justify-between px-1 pb-2 text-[13.5px] font-medium text-white/75">
-              <button
-                type="button"
-                onClick={() => setShowCommandsModal(true)}
-                className="hover:text-white cursor-pointer transition-colors"
-              >
-                Bot commands
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('stats')}
-                className="hover:text-white cursor-pointer transition-colors"
-              >
-                Check /eligibility card
-              </button>
-            </div>
+        {loading && !profile ? (
+          <div className="min-h-[70vh] flex flex-col items-center justify-center gap-3 text-white/65">
+            <RefreshCw className="w-6 h-6 animate-spin text-rose-300" />
+            <p className="text-sm">Loading your giveaways...</p>
           </div>
-        )}
-
-        {/* GIVEAWAYS TAB */}
-        {activeTab === 'giveaways' && (
-          <div className="space-y-4">
-            <section className="space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h1 className="text-[28px] font-bold text-white tracking-tight">Giveaways</h1>
-                  <p className="text-[13px] text-white/55">Pick a group to manage</p>
-                </div>
-                {selectedGroupId && (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedGroupId(null)}
-                    className="text-xs text-rose-300 hover:text-rose-200 cursor-pointer whitespace-nowrap"
-                  >
-                    All groups
-                  </button>
-                )}
-              </div>
-
-              <div className="space-y-2.5">
-                {SEED_GROUPS.filter(
-                  (g) => (g.role === 'Owner' || g.role === 'Admin') && g.botIsAdmin !== false
-                ).map((group) => {
-                  const isSelected = selectedGroupId === group.id;
-                  return (
-                    <button
-                      key={group.id}
-                      type="button"
-                      onClick={() =>
-                        setSelectedGroupId((cur) => (cur === group.id ? null : group.id))
-                      }
-                      className={`w-full rounded-[22px] px-3.5 py-3 flex items-center justify-between gap-3 text-left cursor-pointer glass-row ${
-                        isSelected ? 'ring-1 ring-rose-400/60 bg-white/14' : ''
-                      }`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-11 h-11 rounded-full bg-white/12 border border-white/16 flex items-center justify-center text-xs font-bold text-white shrink-0">
-                          {group.initials}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-[14.5px] font-semibold text-white truncate">
-                            {group.title}
-                          </p>
-                          <p className="text-xs text-white/55">{group.role}</p>
-                        </div>
-                      </div>
-                      <ChevronRight className="w-4 h-4 text-white/50 shrink-0" />
-                    </button>
-                  );
-                })}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setWizardMode('giveaway')}
-                className="w-full h-12 rounded-2xl btn-crimson text-sm font-semibold text-white flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                Create giveaway
-              </button>
-            </section>
-
-            {/* Active / Ended giveaway cards */}
-            <section className="space-y-3.5 pt-2">
-              <div className="flex items-center justify-between gap-3">
-                <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-black/30 border border-white/12">
-                  {(['active', 'ended'] as const).map((tab) => (
-                    <button
-                      key={tab}
-                      type="button"
-                      onClick={() => setGwFilter(tab)}
-                      className={`h-9 px-4 rounded-xl text-xs font-semibold capitalize cursor-pointer transition-colors ${
-                        gwFilter === tab ? 'btn-crimson text-white' : 'text-white/60 hover:text-white'
-                      }`}
-                    >
-                      {tab}
-                    </button>
-                  ))}
-                </div>
-                <span className="text-xs text-white/55 tabular-nums">
-                  {filteredGiveaways.length} {filteredGiveaways.length === 1 ? 'item' : 'items'}
-                </span>
-              </div>
-
-              {filteredGiveaways.length === 0 ? (
-                <div className="glass-card rounded-3xl p-8 text-center space-y-2">
-                  <p className="text-sm font-semibold text-white">No {gwFilter} giveaways</p>
-                  <p className="text-xs text-white/55">
-                    Create a new Giveaway, Chat Race, or Hold Still to get started.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {filteredGiveaways.map((gw) => {
-                    const summary = getEligibilitySummary(gw);
-                    const modeName =
-                      gw.mode === 'giveaway'
-                        ? 'Giveaway'
-                        : gw.mode === 'race'
-                          ? 'Chat Race'
-                          : 'Hold Still';
-                    return (
-                      <article key={gw.id} className="glass-card rounded-3xl p-5 space-y-4">
-                        <div className="flex items-start justify-between gap-4">
-                          <div className="min-w-0 space-y-1">
-                            <p className="text-xs text-white/55 tabular-nums">
-                              {modeName} · {gw.groupHandle} · {gw.winners}{' '}
-                              {gw.winners === 1 ? 'winner' : 'winners'}
-                            </p>
-                            <h3 className="text-lg font-bold text-white truncate">{gw.prize}</h3>
-                            <p className="text-xs text-white/65">Hosted by {gw.hostHandle}</p>
-                          </div>
-                          {gw.status === 'active' && (
-                            <MiniProgressRing pct={summary.pct} size={50} />
-                          )}
-                        </div>
-
-                        {gw.mode === 'giveaway' && (
-                          <div className="rounded-2xl bg-black/25 border border-white/10 p-3.5 space-y-1.5 text-xs text-white/80">
-                            <p className="font-semibold text-white">To participate:</p>
-                            {gw.requiredChannels.map((ch) => {
-                              const joined = gw.userJoinedChannels.includes(ch.toLowerCase());
-                              return (
-                                <p key={ch} className="flex items-center justify-between gap-2">
-                                  <span>
-                                    • Join <span className="text-rose-300">{ch}</span>
-                                  </span>
-                                  <span className={joined ? 'text-emerald-300' : 'text-white/45'}>
-                                    {joined ? 'Joined' : 'Pending'}
-                                  </span>
-                                </p>
-                              );
-                            })}
-                            {gw.minMessages > 0 && (
-                              <p className="flex items-center justify-between gap-2 tabular-nums">
-                                <span>
-                                  • Send {gw.minMessages} messages in {gw.groupHandle}
-                                </span>
-                                <span
-                                  className={
-                                    summary.msgsReady ? 'text-emerald-300' : 'text-rose-200'
-                                  }
-                                >
-                                  {summary.msgsDone}/{gw.minMessages}
-                                </span>
-                              </p>
-                            )}
-                          </div>
-                        )}
-
-                        {gw.mode === 'giveaway' &&
-                          (gw.bonusChannels.length > 0 ||
-                            gw.messageBonus.enabled ||
-                            gw.inviteBonus.enabled) && (
-                            <p className="text-xs text-white/65 tabular-nums">
-                              Bonus:{' '}
-                              {[
-                                gw.bonusChannels.length > 0
-                                  ? `${gw.bonusChannels.length} channel${gw.bonusChannels.length === 1 ? '' : 's'} (+${summary.chBonus}/${gw.bonusChannels.length})`
-                                  : null,
-                                gw.messageBonus.enabled
-                                  ? `msgs +${summary.msgBonus}/${gw.messageBonus.maxBonusEntries}`
-                                  : null,
-                                gw.inviteBonus.enabled
-                                  ? `invites +${summary.invBonus}/${gw.inviteBonus.maxBonusEntries}`
-                                  : null,
-                              ]
-                                .filter(Boolean)
-                                .join(' · ')}
-                            </p>
-                          )}
-
-                        <div className="flex items-center justify-between gap-2 text-xs text-white/60 tabular-nums pt-1 border-t border-white/10">
-                          <span>{gw.participants} participants</span>
-                          <span>
-                            {gw.status === 'ended'
-                              ? gw.winnersList?.length
-                                ? `Winner: ${gw.winnersList.join(', ')}`
-                                : 'Completed'
-                              : formatTimeLeft(gw.endsAt, now)}
-                          </span>
-                        </div>
-
-                        {gw.status === 'active' && (
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => handleParticipate(gw)}
-                              className={`flex-1 min-w-[140px] h-11 rounded-2xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-all ${
-                                gw.userEntered
-                                  ? 'bg-emerald-500/20 border border-emerald-400/35 text-emerald-100'
-                                  : summary.eligible
-                                    ? 'btn-crimson text-white'
-                                    : 'bg-white/8 border border-white/14 text-white/75 hover:bg-white/12'
-                              }`}
-                            >
-                              {gw.userEntered ? (
-                                <>
-                                  <Check className="w-4 h-4" />
-                                  Entered (+{summary.totalBonus} bonus)
-                                </>
-                              ) : summary.eligible ? (
-                                'Participate'
-                              ) : (
-                                'Locked — check eligibility'
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPreviewTarget({ giveaway: gw, justLaunched: false })}
-                              className="h-11 px-3.5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-xs font-medium text-white cursor-pointer whitespace-nowrap"
-                            >
-                              Preview
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEligibilityTargetId(gw.id)}
-                              className="h-11 px-3.5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-xs font-medium text-white cursor-pointer whitespace-nowrap"
-                            >
-                              Eligibility PNG
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleSimulateMessage(gw.id)}
-                              aria-label="Simulate sending a message"
-                              className="h-11 w-11 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
-                            >
-                              <MessageSquarePlus className="w-4 h-4" />
-                            </button>
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-          </div>
-        )}
-
-        {/* STATS TAB (matches screenshot: live /eligibility PNG preview + test controls) */}
-        {activeTab === 'stats' && statsGiveaway && statsSummary && (
-          <div className="space-y-5">
-            <section className="space-y-1">
-              <h1 className="text-[28px] font-bold tracking-tight text-white">Stats</h1>
-              <p className="text-[13px] text-white/55">
-                Live <code className="text-white/75">/eligibility</code> PNG card preview
-              </p>
-            </section>
-
-            {/* Horizontal scrollable group selector chips */}
-            <div className="flex items-center gap-2 overflow-x-auto pb-1 -mx-4 px-4">
-              {(activeGiveaways.length > 0 ? activeGiveaways : giveaways).map((gw) => {
-                const isSelected = gw.id === statsGiveaway.id;
-                return (
-                  <button
-                    key={gw.id}
-                    type="button"
-                    onClick={() => setStatsSelectedId(gw.id)}
-                    className={`h-10 px-4 rounded-full text-[13px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-all ${
-                      isSelected
-                        ? 'btn-crimson text-white'
-                        : 'glass-row text-white/80 hover:text-white'
-                    }`}
-                  >
-                    {gw.groupTitle}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Outer glass frame wrapping the genuine PNG card */}
-            <section className="glass-card rounded-[28px] p-3">
-              <div className="rounded-[20px] overflow-hidden bg-[#1d0911]">
-                {statsPngUrl && (
-                  <img
-                    src={statsPngUrl}
-                    alt={`${statsGiveaway.groupTitle} eligibility PNG card`}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-auto block"
-                  />
-                )}
-              </div>
-            </section>
-
-            {/* Download row */}
-            <div className="flex items-center justify-between gap-3 px-1">
-              <p className="text-[12.5px] text-white/58 leading-snug">
-                Generated as a PNG card matching <code className="text-white/75">/eligibility</code>
-              </p>
-              <button
-                type="button"
-                onClick={handleDownloadStatsPng}
-                className="h-11 px-5 rounded-full btn-crimson text-[13px] font-semibold text-white flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                Download PNG
-              </button>
-            </div>
-
-            {/* Test eligibility progress panel */}
-            <section className="glass-card rounded-[26px] p-5 space-y-3.5">
-              <h2 className="text-[14px] font-medium text-white/80">
-                Test eligibility progress
-              </h2>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => handleToggleAllRequiredChannels(statsGiveaway.id)}
-                  className={`h-10 px-4 rounded-full text-[13px] font-semibold cursor-pointer transition-colors whitespace-nowrap ${
-                    statsSummary.channelsReady
-                      ? 'bg-emerald-700/80 border border-emerald-400/35 text-white'
-                      : 'bg-white/10 hover:bg-white/16 border border-white/15 text-white/85'
-                  }`}
-                >
-                  {statsSummary.channelsReady ? 'Channels joined' : 'Join channels'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSimulateMessage(statsGiveaway.id, 1)}
-                  className="h-10 px-4 rounded-full bg-white/10 hover:bg-white/16 border border-white/14 text-[13px] font-semibold text-white cursor-pointer whitespace-nowrap"
-                >
-                  +1 message
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSimulateMessage(statsGiveaway.id, 5)}
-                  className="h-10 px-4 rounded-full bg-white/10 hover:bg-white/16 border border-white/14 text-[13px] font-semibold text-white cursor-pointer whitespace-nowrap"
-                >
-                  +5 messages
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSimulateInvite(statsGiveaway.id)}
-                  className="h-10 px-4 rounded-full bg-white/10 hover:bg-white/16 border border-white/14 text-[13px] font-semibold text-white cursor-pointer whitespace-nowrap"
-                >
-                  +1 invite
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleResetProgress(statsGiveaway.id)}
-                  className="h-10 px-3 text-[13px] font-medium text-white/50 hover:text-white/85 cursor-pointer whitespace-nowrap"
-                >
-                  Reset
-                </button>
-              </div>
-            </section>
-          </div>
-        )}
-
-        {/* PROFILE TAB (matches screenshot: identity card, 2 stat cards, bot commands, bot ZIP export) */}
-        {activeTab === 'profile' && (
-          <div className="space-y-4">
-            <section className="space-y-1">
-              <h1 className="text-[28px] font-bold tracking-tight text-white">Profile</h1>
-              <p className="text-[13px] text-white/55">Host account &amp; bot export</p>
-            </section>
-
-            <section className="glass-card rounded-[26px] p-5 flex items-center gap-4">
-              <div className="w-[58px] h-[58px] rounded-full bg-rose-900/70 border border-rose-300/20 flex items-center justify-center text-[18px] font-bold text-white shrink-0">
-                EG
-              </div>
-              <div className="min-w-0 space-y-0.5">
-                <h2 className="text-[19px] font-bold text-white truncate">Elite Giveaways</h2>
-                <p className="text-[13.5px] font-mono text-white/58 truncate">
-                  @elitemoderationbot
-                </p>
-              </div>
-            </section>
-
-            <section className="grid grid-cols-2 gap-3.5">
-              <div className="glass-card rounded-[24px] p-5 space-y-2.5">
-                <p className="text-[13px] text-white/58">Groups managed</p>
-                <p className="text-[30px] font-bold text-white tabular-nums leading-none">
-                  {SEED_GROUPS.length}
-                </p>
-              </div>
-              <div className="glass-card rounded-[24px] p-5 space-y-2.5">
-                <p className="text-[13px] text-white/58">Events created</p>
-                <p className="text-[30px] font-bold text-white tabular-nums leading-none">
-                  {giveaways.length}
-                </p>
-              </div>
-            </section>
-
+        ) : loadError && !profile ? (
+          <div className="glass-card rounded-[26px] p-6 text-center space-y-4 mt-10">
+            <p className="text-base font-semibold text-white">Unable to connect</p>
+            <p className="text-xs text-white/65">{loadError}</p>
             <button
               type="button"
-              onClick={() => setShowCommandsModal(true)}
-              className="w-full glass-row rounded-[26px] px-5 py-4 flex items-center justify-between gap-3 text-left cursor-pointer"
+              onClick={fetchBootstrap}
+              className="h-11 px-5 rounded-2xl btn-crimson text-xs font-semibold text-white cursor-pointer"
             >
-              <div className="flex items-center gap-3.5 min-w-0">
-                <div className="w-11 h-11 rounded-2xl bg-rose-900/55 border border-rose-300/18 flex items-center justify-center shrink-0">
-                  <Terminal className="w-5 h-5 text-white/90" />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-[15px] font-bold text-white">Bot commands</p>
-                  <p className="text-[12.5px] text-white/58 truncate">
-                    Review all group, private DM &amp; owner commands
-                  </p>
-                </div>
-              </div>
-              <ChevronRight className="w-4 h-4 text-white/50 shrink-0" />
+              Retry
             </button>
-
-            <section className="glass-card rounded-[26px] p-5 space-y-4">
-              <div className="space-y-1.5">
-                <h2 className="text-[16px] font-bold text-white">Download updated bot</h2>
-                <p className="text-[13px] text-white/60 leading-relaxed">
-                  Exports the restored <code className="text-white/80">tg_guardian</code> Python bot
-                  with <code className="text-white/80">min_messages</code>, bonus entry fields, and
-                  the minimal <code className="text-white/80">/eligibility</code> PNG card.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleExportBotZip}
-                disabled={exportingZip}
-                className="w-full h-12 rounded-2xl btn-crimson text-[14px] font-semibold text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-70"
-              >
-                <Download className="w-4 h-4" />
-                {exportingZip ? 'Preparing archive...' : 'Export Bot (.zip)'}
-              </button>
-            </section>
           </div>
+        ) : (
+          <>
+            {/* HOME TAB */}
+            {activeTab === 'home' && (
+              <div className="min-h-[calc(100vh-160px)] flex flex-col justify-between gap-5">
+                <div className="space-y-4">
+                  <section className="glass-card rounded-[28px] px-6 py-8 flex flex-col items-center text-center">
+                    <div className="w-[88px] h-[88px] rounded-[22px] bg-[#f7f4ed] overflow-hidden shadow-lg flex items-center justify-center">
+                      <img
+                        src="/assets/aistudio/giftbot_logo_5b32a279.png"
+                        alt="Elite Giveaways"
+                        className="w-full h-full object-cover scale-[1.48]"
+                      />
+                    </div>
+                    <h1 className="mt-5 text-[28px] font-bold tracking-tight text-white">
+                      Elite Giveaways
+                    </h1>
+                    <p className="mt-1.5 text-[13px] text-white/60">
+                      @{botUsername} · 100% free giveaways &amp; daily races
+                    </p>
+                  </section>
+
+                  <section className="space-y-3.5">
+                    <button
+                      type="button"
+                      onClick={() => openBotCommandHint('giveaway')}
+                      className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer hover:border-rose-300/35 active:scale-[0.99] transition-all group"
+                    >
+                      <div className="flex items-center gap-4 min-w-0">
+                        <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 border border-rose-300/18 flex items-center justify-center shrink-0">
+                          <Gift className="w-6 h-6 text-white" strokeWidth={2} />
+                        </div>
+                        <div className="min-w-0 space-y-0.5">
+                          <h2 className="text-[19px] font-bold tracking-tight text-white">
+                            GIVEAWAY
+                          </h2>
+                          <p className="text-[13px] text-white/58 leading-snug">
+                            Timed raffle · Required channels &amp; min messages
+                          </p>
+                        </div>
+                      </div>
+                      <ArrowRight className="w-5 h-5 text-white/55 group-hover:text-white group-hover:translate-x-0.5 transition-all shrink-0" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => openBotCommandHint('race')}
+                      className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer hover:border-rose-300/35 active:scale-[0.99] transition-all group"
+                    >
+                      <div className="flex items-center gap-4 min-w-0">
+                        <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 border border-rose-300/18 flex items-center justify-center shrink-0">
+                          <Flag className="w-6 h-6 text-white" strokeWidth={2} />
+                        </div>
+                        <div className="min-w-0 space-y-0.5">
+                          <h2 className="text-[19px] font-bold tracking-tight text-white">
+                            CHAT RACE
+                          </h2>
+                          <p className="text-[13px] text-white/58 leading-snug">
+                            24h daily or live message race
+                          </p>
+                        </div>
+                      </div>
+                      <ArrowRight className="w-5 h-5 text-white/55 group-hover:text-white group-hover:translate-x-0.5 transition-all shrink-0" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => openBotCommandHint('still')}
+                      className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer hover:border-rose-300/35 active:scale-[0.99] transition-all group"
+                    >
+                      <div className="flex items-center gap-4 min-w-0">
+                        <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 border border-rose-300/18 flex items-center justify-center shrink-0">
+                          <Timer className="w-6 h-6 text-white" strokeWidth={2} />
+                        </div>
+                        <div className="min-w-0 space-y-0.5">
+                          <h2 className="text-[19px] font-bold tracking-tight text-white">
+                            HOLD STILL
+                          </h2>
+                          <p className="text-[13px] text-white/58 leading-snug">
+                            Hold the lead until the timer ends
+                          </p>
+                        </div>
+                      </div>
+                      <ArrowRight className="w-5 h-5 text-white/55 group-hover:text-white group-hover:translate-x-0.5 transition-all shrink-0" />
+                    </button>
+                  </section>
+                </div>
+
+                <div className="flex items-center justify-between px-1 pb-2 text-[13.5px] font-medium text-white/75">
+                  <button
+                    type="button"
+                    onClick={() => setShowCommandsModal(true)}
+                    className="hover:text-white cursor-pointer transition-colors"
+                  >
+                    Bot commands
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('stats')}
+                    className="hover:text-white cursor-pointer transition-colors"
+                  >
+                    Check /eligibility card
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* GIVEAWAYS TAB */}
+            {activeTab === 'giveaways' && (
+              <div className="space-y-4">
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <h1 className="text-[28px] font-bold text-white tracking-tight">Giveaways</h1>
+                      <p className="text-[13px] text-white/55">
+                        Groups where you &amp; the bot are admin
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={fetchBootstrap}
+                      aria-label="Refresh groups and giveaways"
+                      className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 border border-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+
+                  {groups.length === 0 ? (
+                    <div className="glass-card rounded-[24px] p-5 text-center space-y-1.5">
+                      <p className="text-sm font-semibold text-white">No admin groups found</p>
+                      <p className="text-xs text-white/58">
+                        Add @{botUsername} as admin in a group or channel where you are also an admin, then refresh.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {groups.map((group) => {
+                        const isSelected = selectedGroupId === group.id;
+                        return (
+                          <button
+                            key={group.id}
+                            type="button"
+                            onClick={() =>
+                              setSelectedGroupId((cur) => (cur === group.id ? null : group.id))
+                            }
+                            className={`w-full rounded-[22px] px-3.5 py-3 flex items-center justify-between gap-3 text-left cursor-pointer glass-row ${
+                              isSelected ? 'ring-1 ring-rose-400/60 bg-white/14' : ''
+                            }`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div className="w-11 h-11 rounded-full bg-white/12 border border-white/16 flex items-center justify-center text-xs font-bold text-white shrink-0">
+                                {group.initials}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-[14.5px] font-semibold text-white truncate">
+                                  {group.title}
+                                </p>
+                                <p className="text-xs text-white/55">{group.role}</p>
+                              </div>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-white/50 shrink-0" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={groups.length === 0}
+                    onClick={() => setWizardMode('giveaway')}
+                    className="w-full h-12 rounded-2xl btn-crimson text-sm font-semibold text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45"
+                  >
+                    <Plus className="w-4 h-4" />
+                    Create giveaway
+                  </button>
+                </section>
+
+                <section className="space-y-3.5 pt-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-black/30 border border-white/12">
+                      {(['active', 'ended'] as const).map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => setGwFilter(tab)}
+                          className={`h-9 px-4 rounded-xl text-xs font-semibold capitalize cursor-pointer transition-colors ${
+                            gwFilter === tab ? 'btn-crimson text-white' : 'text-white/60 hover:text-white'
+                          }`}
+                        >
+                          {tab}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="text-xs text-white/55 tabular-nums">
+                      {filteredGiveaways.length} {filteredGiveaways.length === 1 ? 'item' : 'items'}
+                    </span>
+                  </div>
+
+                  {filteredGiveaways.length === 0 ? (
+                    <div className="glass-card rounded-3xl p-8 text-center space-y-2">
+                      <p className="text-sm font-semibold text-white">No {gwFilter} giveaways</p>
+                      <p className="text-xs text-white/55">
+                        Launch a new giveaway to see it live here.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3.5">
+                      {filteredGiveaways.map((gw) => {
+                        const summary = getEligibilitySummary(gw);
+                        return (
+                          <article key={gw.id} className="glass-card rounded-3xl p-5 space-y-4">
+                            <div className="flex items-start justify-between gap-4">
+                              <div className="min-w-0 space-y-1">
+                                <p className="text-xs text-white/55 tabular-nums">
+                                  Giveaway · {gw.groupHandle || gw.groupTitle} · {gw.winners}{' '}
+                                  {gw.winners === 1 ? 'winner' : 'winners'}
+                                </p>
+                                <h3 className="text-lg font-bold text-white truncate">{gw.prize}</h3>
+                                <p className="text-xs text-white/65">Hosted by {gw.hostHandle}</p>
+                              </div>
+                              {gw.status === 'active' && (
+                                <MiniProgressRing pct={summary.pct} size={50} />
+                              )}
+                            </div>
+
+                            <div className="rounded-2xl bg-black/25 border border-white/10 p-3.5 space-y-1.5 text-xs text-white/80">
+                              <p className="font-semibold text-white">To participate:</p>
+                              {gw.requiredChannels.map((ch) => {
+                                const joined = gw.userJoinedChannels.includes(ch.toLowerCase());
+                                return (
+                                  <p key={ch} className="flex items-center justify-between gap-2">
+                                    <span>
+                                      • Join <span className="text-rose-300">{ch}</span>
+                                    </span>
+                                    <span className={joined ? 'text-emerald-300' : 'text-white/45'}>
+                                      {joined ? 'Joined' : 'Pending'}
+                                    </span>
+                                  </p>
+                                );
+                              })}
+                              {gw.minMessages > 0 && (
+                                <p className="flex items-center justify-between gap-2 tabular-nums">
+                                  <span>
+                                    • Send {gw.minMessages} messages in {gw.groupHandle || gw.groupTitle}
+                                  </span>
+                                  <span
+                                    className={
+                                      summary.msgsReady ? 'text-emerald-300' : 'text-rose-200'
+                                    }
+                                  >
+                                    {summary.msgsDone}/{gw.minMessages}
+                                  </span>
+                                </p>
+                              )}
+                            </div>
+
+                            {(gw.bonusChannels.length > 0 ||
+                              gw.messageBonus.enabled ||
+                              gw.inviteBonus.enabled) && (
+                              <p className="text-xs text-white/65 tabular-nums">
+                                Bonus:{' '}
+                                {[
+                                  gw.bonusChannels.length > 0
+                                    ? `${gw.bonusChannels.length} channel${gw.bonusChannels.length === 1 ? '' : 's'} (+${summary.chBonus}/${gw.bonusChannels.length})`
+                                    : null,
+                                  gw.messageBonus.enabled
+                                    ? `msgs +${summary.msgBonus}/${gw.messageBonus.maxBonusEntries}`
+                                    : null,
+                                  gw.inviteBonus.enabled
+                                    ? `invites +${summary.invBonus}/${gw.inviteBonus.maxBonusEntries}`
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </p>
+                            )}
+
+                            <div className="flex items-center justify-between gap-2 text-xs text-white/60 tabular-nums pt-1 border-t border-white/10">
+                              <span>{gw.participants} participants</span>
+                              <span>
+                                {gw.status === 'ended' ? 'Completed' : formatTimeLeft(gw.endsAt, now)}
+                              </span>
+                            </div>
+
+                            {gw.status === 'active' && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={busyCode === gw.id}
+                                  onClick={() => handleParticipate(gw)}
+                                  className={`flex-1 min-w-[140px] h-11 rounded-2xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-60 ${
+                                    gw.userEntered
+                                      ? 'bg-emerald-500/20 border border-emerald-400/35 text-emerald-100'
+                                      : summary.eligible
+                                        ? 'btn-crimson text-white'
+                                        : 'bg-white/8 border border-white/14 text-white/75 hover:bg-white/12'
+                                  }`}
+                                >
+                                  {gw.userEntered ? (
+                                    <>
+                                      <Check className="w-4 h-4" />
+                                      Entered (+{summary.totalBonus} bonus)
+                                    </>
+                                  ) : busyCode === gw.id ? (
+                                    'Checking...'
+                                  ) : summary.eligible ? (
+                                    'Participate'
+                                  ) : (
+                                    'Check eligibility'
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewTarget({ giveaway: gw, justLaunched: false })}
+                                  className="h-11 px-3.5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-xs font-medium text-white cursor-pointer whitespace-nowrap"
+                                >
+                                  Preview
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEligibilityTargetId(gw.id)}
+                                  className="h-11 px-3.5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-xs font-medium text-white cursor-pointer whitespace-nowrap"
+                                >
+                                  Eligibility
+                                </button>
+                              </div>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {/* STATS TAB (real live /eligibility PNG card — ZERO test controls) */}
+            {activeTab === 'stats' && (
+              <div className="space-y-5">
+                <section className="flex items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <h1 className="text-[28px] font-bold tracking-tight text-white">Stats</h1>
+                    <p className="text-[13px] text-white/55">
+                      Live <code className="text-white/75">/eligibility</code> PNG card
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={fetchBootstrap}
+                    aria-label="Refresh eligibility"
+                    className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 border border-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+                  </button>
+                </section>
+
+                {!statsGiveaway ? (
+                  <div className="glass-card rounded-[26px] p-8 text-center space-y-2">
+                    <p className="text-sm font-semibold text-white">No active giveaways yet</p>
+                    <p className="text-xs text-white/58">
+                      Once a giveaway is live in one of your groups, your real <code className="text-white/80">/eligibility</code> PNG card will appear here.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2 overflow-x-auto pb-1 -mx-4 px-4">
+                      {(activeGiveaways.length > 0 ? activeGiveaways : giveaways).map((gw) => {
+                        const isSelected = gw.id === statsGiveaway.id;
+                        return (
+                          <button
+                            key={gw.id}
+                            type="button"
+                            onClick={() => setStatsSelectedId(gw.id)}
+                            className={`h-10 px-4 rounded-full text-[13px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-all ${
+                              isSelected
+                                ? 'btn-crimson text-white'
+                                : 'glass-row text-white/80 hover:text-white'
+                            }`}
+                          >
+                            {gw.groupTitle}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <section className="glass-card rounded-[28px] p-3">
+                      <div className="rounded-[20px] overflow-hidden bg-[#1d0911]">
+                        <img
+                          src={statsServerPngUrl || statsFallbackPngUrl}
+                          alt={`${statsGiveaway.groupTitle} eligibility PNG card`}
+                          onError={(e) => {
+                            if (statsFallbackPngUrl && e.currentTarget.src !== statsFallbackPngUrl) {
+                              e.currentTarget.src = statsFallbackPngUrl;
+                            }
+                          }}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-auto block"
+                        />
+                      </div>
+                    </section>
+
+                    <div className="flex items-center justify-between gap-3 px-1">
+                      <p className="text-[12.5px] text-white/58 leading-snug">
+                        Live status from <code className="text-white/75">/eligibility</code>
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleDownloadStatsPng}
+                        className="h-11 px-5 rounded-full btn-crimson text-[13px] font-semibold text-white flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        Download PNG
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* PROFILE TAB (real Telegram user profile — ZERO bot zip download) */}
+            {activeTab === 'profile' && profile && (
+              <div className="space-y-4">
+                <section className="space-y-1">
+                  <h1 className="text-[28px] font-bold tracking-tight text-white">Profile</h1>
+                  <p className="text-[13px] text-white/55">Your Telegram account &amp; activity</p>
+                </section>
+
+                <section className="glass-card rounded-[26px] p-5 flex items-center gap-4">
+                  <div className="w-[58px] h-[58px] rounded-full bg-rose-900/70 border border-rose-300/20 flex items-center justify-center text-[18px] font-bold text-white shrink-0">
+                    {(profile.firstName || 'U').slice(0, 2).toUpperCase()}
+                  </div>
+                  <div className="min-w-0 space-y-0.5">
+                    <h2 className="text-[19px] font-bold text-white truncate">
+                      {profile.firstName}
+                    </h2>
+                    <p className="text-[13.5px] font-mono text-white/58 truncate">
+                      {profile.username}
+                    </p>
+                  </div>
+                </section>
+
+                <section className="grid grid-cols-2 gap-3.5">
+                  <div className="glass-card rounded-[24px] p-5 space-y-2.5">
+                    <p className="text-[13px] text-white/58">Groups managed</p>
+                    <p className="text-[30px] font-bold text-white tabular-nums leading-none">
+                      {groups.length}
+                    </p>
+                  </div>
+                  <div className="glass-card rounded-[24px] p-5 space-y-2.5">
+                    <p className="text-[13px] text-white/58">Giveaways hosted</p>
+                    <p className="text-[30px] font-bold text-white tabular-nums leading-none">
+                      {profile.hostedCount}
+                    </p>
+                  </div>
+                  <div className="glass-card rounded-[24px] p-5 space-y-2.5">
+                    <p className="text-[13px] text-white/58">Entered</p>
+                    <p className="text-[30px] font-bold text-white tabular-nums leading-none">
+                      {profile.joinedCount}
+                    </p>
+                  </div>
+                  <div className="glass-card rounded-[24px] p-5 space-y-2.5">
+                    <p className="text-[13px] text-white/58">Messages counted</p>
+                    <p className="text-[30px] font-bold text-white tabular-nums leading-none">
+                      {profile.totalMessages}
+                    </p>
+                  </div>
+                </section>
+
+                <section className="glass-card rounded-[26px] p-5 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-white">Invite link</p>
+                    <p className="text-xs font-mono text-white/55 truncate">
+                      t.me/{botUsername}?start=ref_{profile.id}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCopyInvite}
+                    className="h-10 px-4 rounded-xl btn-crimson text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                  >
+                    {copiedRef ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedRef ? 'Copied' : 'Copy'}
+                  </button>
+                </section>
+
+                <button
+                  type="button"
+                  onClick={() => setShowCommandsModal(true)}
+                  className="w-full glass-row rounded-[26px] px-5 py-4 flex items-center justify-between gap-3 text-left cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-11 h-11 rounded-2xl bg-rose-900/55 border border-rose-300/18 flex items-center justify-center shrink-0">
+                      <Terminal className="w-5 h-5 text-white/90" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-[15px] font-bold text-white">Bot commands</p>
+                      <p className="text-[12.5px] text-white/58 truncate">
+                        All group, private DM &amp; admin commands
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-white/50 shrink-0" />
+                </button>
+              </div>
+            )}
+          </>
         )}
       </main>
 
-      {/* Floating bubble bottom navigation bar */}
       <FloatingBubbleNav activeTab={activeTab} onChange={setActiveTab} />
 
-      {/* Multi-step creation sheet */}
-      {wizardMode && (
+      {wizardMode && profile && groups.length > 0 && (
         <GiveawayWizardSheet
           initialMode={wizardMode}
+          supportedModes={['giveaway']}
           initialGroupId={selectedGroupId ?? undefined}
-          groups={SEED_GROUPS}
+          groups={groups}
           profile={profile}
           onClose={() => setWizardMode(null)}
           onCreate={handleCreateGiveaway}
         />
       )}
 
-      {/* Minimal PNG-only /eligibility modal */}
-      {eligibilityTarget && (
+      {eligibilityTarget && profile && (
         <EligibilityModal
           giveaway={eligibilityTarget}
           profile={profile}
+          serverPngUrl={
+            initData
+              ? `/api/eligibility/${encodeURIComponent(eligibilityTarget.id)}.png?initData=${encodeURIComponent(initData)}&v=${pngVersion}`
+              : undefined
+          }
+          onRefresh={fetchBootstrap}
           onClose={() => setEligibilityTargetId(null)}
-          onSimulateMessage={(id) => handleSimulateMessage(id, 1)}
-          onToggleRequiredChannel={handleToggleRequiredChannel}
-          onToggleBonusChannel={handleToggleBonusChannel}
-          onSimulateInvite={handleSimulateInvite}
         />
       )}
 
-      {/* Bot commands modal */}
       {showCommandsModal && (
-        <BotCommandsModal
-          onClose={() => setShowCommandsModal(false)}
-          onOpenBotSimulator={onOpenBotSimulator}
-        />
+        <BotCommandsModal onClose={() => setShowCommandsModal(false)} />
       )}
 
-      {/* Exact Giveaway Post Preview modal (shown after creating & on demand) */}
       {previewTarget && (
         <GiveawayPreviewModal
           giveaway={previewTarget.giveaway}
@@ -961,7 +994,6 @@ export default function MiniApp({ onOpenBotSimulator }: MiniAppProps) {
         />
       )}
 
-      {/* Transient feedback toast */}
       {toast && (
         <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-2xl glass-nav text-xs font-medium text-white whitespace-nowrap shadow-xl">
           {toast}

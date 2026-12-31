@@ -1,26 +1,22 @@
 import { useMemo } from 'react';
-import { Download, MessageSquarePlus, X } from 'lucide-react';
+import { Download, RefreshCw, X } from 'lucide-react';
 import { UserProfileState, WebAppGiveaway } from '../../types/webapp';
 import { renderEligibilityCardDataUrl } from '../../utils/eligibilityCardPng';
 
 interface EligibilityModalProps {
   giveaway: WebAppGiveaway;
   profile: UserProfileState;
+  serverPngUrl?: string;
+  onRefresh?: () => void;
   onClose: () => void;
-  onSimulateMessage: (giveawayId: string) => void;
-  onToggleRequiredChannel: (giveawayId: string, handle: string) => void;
-  onToggleBonusChannel: (giveawayId: string, handle: string) => void;
-  onSimulateInvite: (giveawayId: string) => void;
 }
 
 export default function EligibilityModal({
   giveaway,
   profile,
+  serverPngUrl,
+  onRefresh,
   onClose,
-  onSimulateMessage,
-  onToggleRequiredChannel,
-  onToggleBonusChannel,
-  onSimulateInvite,
 }: EligibilityModalProps) {
   const joinedReqCount = giveaway.requiredChannels.filter((ch) =>
     giveaway.userJoinedChannels.includes(ch.toLowerCase())
@@ -38,7 +34,7 @@ export default function EligibilityModal({
     ? Math.min(giveaway.inviteBonus.maxBonusEntries, giveaway.userInvitesCompleted)
     : 0;
 
-  const pngUrl = useMemo(
+  const fallbackPngUrl = useMemo(
     () =>
       renderEligibilityCardDataUrl({
         userName: profile.firstName,
@@ -73,6 +69,8 @@ export default function EligibilityModal({
     ]
   );
 
+  const pngUrl = serverPngUrl || fallbackPngUrl;
+
   const handleDownload = () => {
     if (!pngUrl) return;
     const link = document.createElement('a');
@@ -83,7 +81,7 @@ export default function EligibilityModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-md p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-md p-0 sm:p-4"
       onClick={onClose}
     >
       <div
@@ -93,15 +91,23 @@ export default function EligibilityModal({
         <div className="flex items-center justify-between gap-3 mb-4">
           <div className="min-w-0">
             <h2 className="text-lg font-semibold text-white truncate">/eligibility Card</h2>
-            <p className="text-xs text-white/60 truncate">
-              PNG card preview · {giveaway.prize}
-            </p>
+            <p className="text-xs text-white/60 truncate">{giveaway.prize}</p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                aria-label="Refresh eligibility"
+                className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/16 border border-white/15 text-white/85 flex items-center justify-center cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={handleDownload}
-              className="h-10 px-4 rounded-xl bg-white/10 hover:bg-white/16 border border-white/15 text-xs font-medium text-white flex items-center gap-2 cursor-pointer whitespace-nowrap"
+              className="h-10 px-4 rounded-xl btn-crimson text-xs font-semibold text-white flex items-center gap-2 cursor-pointer whitespace-nowrap"
             >
               <Download className="w-4 h-4" />
               Save PNG
@@ -117,8 +123,7 @@ export default function EligibilityModal({
           </div>
         </div>
 
-        {/* PNG Card Version ONLY */}
-        <div className="rounded-2xl overflow-hidden border border-white/15 bg-[#13070b]">
+        <div className="rounded-2xl overflow-hidden border border-white/15 bg-[#1d0911]">
           {pngUrl && (
             <img
               src={pngUrl}
@@ -126,68 +131,6 @@ export default function EligibilityModal({
               referrerPolicy="no-referrer"
               className="w-full h-auto block"
             />
-          )}
-        </div>
-
-        {/* Minimal interactive test controls to update card progress live */}
-        <div className="mt-4 pt-4 border-t border-white/10 space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onSimulateMessage(giveaway.id)}
-              className="h-10 px-4 rounded-xl btn-crimson text-xs font-semibold text-white flex items-center gap-2 cursor-pointer whitespace-nowrap"
-            >
-              <MessageSquarePlus className="w-4 h-4" />
-              Send +1 message
-            </button>
-            {giveaway.inviteBonus.enabled && (
-              <button
-                type="button"
-                onClick={() => onSimulateInvite(giveaway.id)}
-                className="h-10 px-4 rounded-xl bg-white/10 hover:bg-white/16 border border-white/15 text-xs font-medium text-white cursor-pointer whitespace-nowrap"
-              >
-                +1 Invite ({giveaway.userInvitesCompleted}/{giveaway.inviteBonus.maxBonusEntries})
-              </button>
-            )}
-          </div>
-
-          {(giveaway.requiredChannels.length > 0 || giveaway.bonusChannels.length > 0) && (
-            <div className="flex flex-wrap gap-2">
-              {giveaway.requiredChannels.map((ch) => {
-                const joined = giveaway.userJoinedChannels.includes(ch.toLowerCase());
-                return (
-                  <button
-                    key={`req-${ch}`}
-                    type="button"
-                    onClick={() => onToggleRequiredChannel(giveaway.id, ch)}
-                    className={`h-9 px-3 rounded-xl text-xs font-medium border cursor-pointer whitespace-nowrap transition-colors ${
-                      joined
-                        ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-100'
-                        : 'bg-white/5 border-white/15 text-white/75 hover:bg-white/10'
-                    }`}
-                  >
-                    {joined ? `Joined ${ch}` : `Join ${ch}`}
-                  </button>
-                );
-              })}
-              {giveaway.bonusChannels.map((b) => {
-                const joined = giveaway.userJoinedBonusChannels.includes(b.handle.toLowerCase());
-                return (
-                  <button
-                    key={`bon-${b.handle}`}
-                    type="button"
-                    onClick={() => onToggleBonusChannel(giveaway.id, b.handle)}
-                    className={`h-9 px-3 rounded-xl text-xs font-medium border cursor-pointer whitespace-nowrap transition-colors ${
-                      joined
-                        ? 'bg-rose-500/25 border-rose-400/50 text-rose-100'
-                        : 'bg-white/5 border-white/15 text-white/75 hover:bg-white/10'
-                    }`}
-                  >
-                    {joined ? `Bonus ${b.handle} (+1)` : `Bonus: ${b.handle}`}
-                  </button>
-                );
-              })}
-            </div>
           )}
         </div>
       </div>

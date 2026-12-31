@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO")
     health_host: str = Field(default="127.0.0.1")
     health_port: int = Field(default=8081)
+    server_port: int | None = Field(default=None)
+    webapp_url: str = Field(default="")
     scheduler_interval_sec: int = Field(default=15, ge=5, le=120)
     stats_cache_chat_id: int | None = Field(
         default=None,
