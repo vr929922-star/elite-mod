@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ImagePlus,
+  Megaphone,
   Minus,
   Plus,
   Trash2,
@@ -17,6 +18,7 @@ import {
   UserProfileState,
   WebAppGiveaway,
 } from '../../types/webapp';
+import ChatAvatar from './ChatAvatar';
 
 interface GiveawayWizardSheetProps {
   initialMode: GiveawayMode;
@@ -24,26 +26,53 @@ interface GiveawayWizardSheetProps {
   initialGroupId?: string;
   groups: ManagedGroup[];
   profile: UserProfileState;
+  initData?: string;
   onClose: () => void;
   onCreate: (giveaway: WebAppGiveaway) => Promise<boolean> | void;
+  onSendPreviewToDm?: (giveaway: WebAppGiveaway) => Promise<boolean> | void;
+  onConnectGroup?: (handle: string) => Promise<ManagedGroup | null>;
 }
 
+type DurationMode = 'preset' | 'custom' | 'end_at';
+type CustomUnit = 'min' | 'hr' | 'day';
+
 const DURATION_PRESETS = [
-  { label: '15m', sec: 900 },
   { label: '1 hour', sec: 3600 },
   { label: '1 day', sec: 86400 },
   { label: '1 week', sec: 604800 },
 ];
 
+const CUSTOM_UNIT_MULT: Record<CustomUnit, number> = {
+  min: 60,
+  hr: 3600,
+  day: 86400,
+};
+
 const MAX_REQUIRED_CHANNELS = 5;
 const MAX_BONUS_CHANNELS = 2;
+const MAX_CROSS_POST_CHATS = 4;
+const MIN_DURATION_SEC = 60;
+const MAX_DURATION_SEC = 604800;
 
 function formatDuration(sec: number): string {
   if (sec < 60) return `${sec}s`;
   if (sec < 3600) return `${Math.round(sec / 60)} min`;
-  if (sec < 86400) return `${Math.round(sec / 3600)} hour${Math.round(sec / 3600) === 1 ? '' : 's'}`;
-  const days = Math.round(sec / 86400);
-  return `${days} day${days === 1 ? '' : 's'}`;
+  if (sec < 86400) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.round((sec % 3600) / 60);
+    if (m > 0 && h < 24) return `${h}h ${m}m`;
+    return `${h} hour${h === 1 ? '' : 's'}`;
+  }
+  const d = Math.floor(sec / 86400);
+  const h = Math.round((sec % 86400) / 3600);
+  if (h > 0 && d < 7) return `${d}d ${h}h`;
+  return `${d} day${d === 1 ? '' : 's'}`;
+}
+
+function toLocalDateTimeInput(ms: number): string {
+  const dt = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
 function normalizeHandle(raw: string): string {
@@ -59,26 +88,28 @@ export default function GiveawayWizardSheet({
   initialGroupId,
   groups,
   profile,
+  initData,
   onClose,
   onCreate,
+  onSendPreviewToDm,
+  onConnectGroup,
 }: GiveawayWizardSheetProps) {
   const [mode, setMode] = useState<GiveawayMode>(initialMode);
   const [step, setStep] = useState<number>(1);
   const [groupId, setGroupId] = useState<string>(initialGroupId || groups[0]?.id || '');
-  const [prize, setPrize] = useState<string>(
-    initialMode === 'race'
-      ? '500 Stars Sprint'
-      : initialMode === 'still'
-        ? '250 Stars Hold Still'
-        : '250 Stars Giveaway'
-  );
+  const [prize, setPrize] = useState<string>('');
   const [winners, setWinners] = useState<number>(initialMode === 'race' ? 3 : 1);
   const [hostHandle, setHostHandle] = useState<string>(profile.username || '@host');
   const [note, setNote] = useState<string>('');
+  const [durationMode, setDurationMode] = useState<DurationMode>('preset');
   const [durationSec, setDurationSec] = useState<number>(
     initialMode === 'still' ? 600 : initialMode === 'race' ? 1800 : 3600
   );
-  const [customMinutes, setCustomMinutes] = useState<string>('');
+  const [customValue, setCustomValue] = useState<string>('30');
+  const [customUnit, setCustomUnit] = useState<CustomUnit>('min');
+  const [endAtLocal, setEndAtLocal] = useState<string>(() =>
+    toLocalDateTimeInput(Date.now() + 2 * 3600 * 1000)
+  );
   const [bannerDataUrl, setBannerDataUrl] = useState<string | undefined>(undefined);
 
   const eligibleGroups = useMemo(
@@ -94,6 +125,12 @@ export default function GiveawayWizardSheet({
     () => eligibleGroups.find((g) => g.id === groupId) || eligibleGroups[0] || groups[0],
     [eligibleGroups, groups, groupId]
   );
+  const otherGroups = useMemo(
+    () => eligibleGroups.filter((g) => g.id !== selectedGroup?.id),
+    [eligibleGroups, selectedGroup?.id]
+  );
+  const [crossPostIds, setCrossPostIds] = useState<string[]>([]);
+  const [crossPostOpen, setCrossPostOpen] = useState<boolean>(true);
   const [reqInput, setReqInput] = useState<string>('');
   const [requiredChannels, setRequiredChannels] = useState<string[]>(
     selectedGroup ? [selectedGroup.handle] : []
@@ -110,6 +147,9 @@ export default function GiveawayWizardSheet({
   const [invMaxBonus, setInvMaxBonus] = useState<number>(5);
   const [openBonusSection, setOpenBonusSection] = useState<'channels' | 'messages' | 'invites' | null>('channels');
   const [groupPickerOpen, setGroupPickerOpen] = useState<boolean>(false);
+  const [connectInput, setConnectInput] = useState<string>('');
+  const [connecting, setConnecting] = useState<boolean>(false);
+  const [sendingDm, setSendingDm] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
 
@@ -181,6 +221,55 @@ export default function GiveawayWizardSheet({
     reader.readAsDataURL(file);
   };
 
+  const resolveDuration = (): { sec: number | null; error?: string } => {
+    if (durationMode === 'custom') {
+      const n = Number(customValue);
+      if (!Number.isFinite(n) || n <= 0) {
+        return { sec: null, error: 'Enter a valid custom duration.' };
+      }
+      const raw = Math.round(n * CUSTOM_UNIT_MULT[customUnit]);
+      if (raw < MIN_DURATION_SEC) {
+        return { sec: null, error: 'Minimum duration is 1 minute.' };
+      }
+      if (raw > MAX_DURATION_SEC) {
+        return { sec: null, error: 'Maximum duration is 7 days.' };
+      }
+      return { sec: raw };
+    }
+    if (durationMode === 'end_at') {
+      if (!endAtLocal) {
+        return { sec: null, error: 'Pick an end date and time.' };
+      }
+      const targetMs = new Date(endAtLocal).getTime();
+      if (!Number.isFinite(targetMs)) {
+        return { sec: null, error: 'Pick a valid end date and time.' };
+      }
+      const diffSec = Math.round((targetMs - Date.now()) / 1000);
+      if (diffSec < MIN_DURATION_SEC) {
+        return { sec: null, error: 'End time must be at least 1 minute from now.' };
+      }
+      if (diffSec > MAX_DURATION_SEC) {
+        return { sec: null, error: 'End time must be within 7 days from now.' };
+      }
+      return { sec: diffSec };
+    }
+    return { sec: Math.min(MAX_DURATION_SEC, Math.max(MIN_DURATION_SEC, durationSec)) };
+  };
+
+  const toggleCrossPost = (id: string) => {
+    setErrorMsg('');
+    setCrossPostIds((prev) => {
+      if (prev.includes(id)) {
+        return prev.filter((item) => item !== id);
+      }
+      if (prev.length >= MAX_CROSS_POST_CHATS) {
+        setErrorMsg(`You can also post to up to ${MAX_CROSS_POST_CHATS} extra chats.`);
+        return prev;
+      }
+      return [...prev, id];
+    });
+  };
+
   const handleNext = async () => {
     if (submitting) return;
     setErrorMsg('');
@@ -191,6 +280,11 @@ export default function GiveawayWizardSheet({
       }
       if (!prize.trim()) {
         setErrorMsg('Enter a prize title to continue.');
+        return;
+      }
+      const dur = resolveDuration();
+      if (dur.sec === null) {
+        setErrorMsg(dur.error || 'Select a valid duration.');
         return;
       }
     }
@@ -227,9 +321,28 @@ export default function GiveawayWizardSheet({
       setErrorMsg('Select a valid target group first.');
       return;
     }
+    const draft = buildDraft();
+    if (!draft) return;
+    setSubmitting(true);
+    try {
+      await onCreate(draft);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const buildDraft = (): WebAppGiveaway | null => {
+    if (!selectedGroup) {
+      setErrorMsg('Select a valid target group or channel first.');
+      return null;
+    }
     const now = Date.now();
-    const customSec = Number(customMinutes) > 0 ? Math.round(Number(customMinutes) * 60) : 0;
-    const finalDur = customSec > 0 ? Math.min(604800, Math.max(60, customSec)) : durationSec;
+    const dur = resolveDuration();
+    if (dur.sec === null) {
+      setErrorMsg(dur.error || 'Select a valid duration.');
+      return null;
+    }
+    const finalDur = dur.sec;
     const finalReq =
       mode === 'giveaway'
         ? requiredChannels
@@ -239,48 +352,82 @@ export default function GiveawayWizardSheet({
       mode === 'giveaway'
         ? bonusChannels.filter((b) => !reqSet.has(b.handle.toLowerCase())).slice(0, MAX_BONUS_CHANNELS)
         : [];
+    const cleanCrossPost =
+      mode === 'giveaway'
+        ? crossPostIds.filter((id) => id !== selectedGroup.id).slice(0, MAX_CROSS_POST_CHATS)
+        : [];
+    return {
+      id: `gw-${now.toString(36)}`,
+      mode,
+      groupId: selectedGroup.id,
+      groupTitle: selectedGroup.title,
+      groupHandle: selectedGroup.handle,
+      crossPostChatIds: cleanCrossPost,
+      prize: prize.trim(),
+      winners: Math.max(1, winners),
+      hostHandle: hostHandle.trim() || profile.username,
+      note: note.trim(),
+      durationSec: finalDur,
+      endsAt: now + finalDur * 1000,
+      createdAt: now,
+      status: 'active',
+      bannerDataUrl,
+      requiredChannels: finalReq,
+      minMessages: mode === 'giveaway' ? Math.max(0, minMessages) : 0,
+      bonusChannels: cleanBonusCh,
+      messageBonus:
+        mode === 'giveaway' && msgBonusEnabled
+          ? {
+              enabled: true,
+              messagesPerEntry: Math.max(1, msgPerEntry),
+              maxBonusEntries: Math.max(1, Math.min(5, msgMaxBonus)),
+            }
+          : { enabled: false, messagesPerEntry: 5, maxBonusEntries: 3 },
+      inviteBonus:
+        mode === 'giveaway' && invBonusEnabled
+          ? { enabled: true, maxBonusEntries: Math.max(1, Math.min(20, invMaxBonus)) }
+          : { enabled: false, maxBonusEntries: 5 },
+      participants: 0,
+      userEntered: false,
+      userMessagesCompleted: 0,
+      userJoinedChannels: [],
+      userJoinedBonusChannels: [],
+      userInvitesCompleted: 0,
+    };
+  };
 
-    setSubmitting(true);
+  const handleSendDm = async () => {
+    if (!onSendPreviewToDm || sendingDm || submitting) return;
+    setErrorMsg('');
+    const draft = buildDraft();
+    if (!draft) return;
+    setSendingDm(true);
     try {
-      await onCreate({
-        id: `gw-${now.toString(36)}`,
-        mode,
-        groupId: selectedGroup.id,
-        groupTitle: selectedGroup.title,
-        groupHandle: selectedGroup.handle,
-        prize: prize.trim(),
-        winners: Math.max(1, winners),
-        hostHandle: hostHandle.trim() || profile.username,
-        note: note.trim(),
-        durationSec: finalDur,
-        endsAt: now + finalDur * 1000,
-        createdAt: now,
-        status: 'active',
-        bannerDataUrl,
-        requiredChannels: finalReq,
-        minMessages: mode === 'giveaway' ? Math.max(0, minMessages) : 0,
-        bonusChannels: cleanBonusCh,
-        messageBonus:
-          mode === 'giveaway' && msgBonusEnabled
-            ? {
-                enabled: true,
-                messagesPerEntry: Math.max(1, msgPerEntry),
-                maxBonusEntries: Math.max(1, Math.min(5, msgMaxBonus)),
-              }
-            : { enabled: false, messagesPerEntry: 5, maxBonusEntries: 3 },
-        inviteBonus:
-          mode === 'giveaway' && invBonusEnabled
-            ? { enabled: true, maxBonusEntries: Math.max(1, Math.min(20, invMaxBonus)) }
-            : { enabled: false, maxBonusEntries: 5 },
-        participants: 0,
-        userEntered: false,
-        userMessagesCompleted: 0,
-        userJoinedChannels: [],
-        userJoinedBonusChannels: [],
-        userInvitesCompleted: 0,
-      });
+      await onSendPreviewToDm(draft);
     } finally {
-      setSubmitting(false);
+      setSendingDm(false);
+    }
+  };
+
+  const handleConnectInline = async () => {
+    if (!onConnectGroup || connecting) return;
+    const raw = connectInput.trim();
+    if (!raw) return;
+    setErrorMsg('');
+    setConnecting(true);
+    try {
+      const added = await onConnectGroup(raw);
+      if (added) {
+        setGroupId(added.id);
+        setCrossPostIds((prev) => prev.filter((id) => id !== added.id));
+        if (requiredChannels.length <= 1) {
+          setRequiredChannels([added.handle]);
+        }
+        setConnectInput('');
+        setGroupPickerOpen(false);
+      }
+    } finally {
+      setConnecting(false);
     }
   };
 
@@ -394,9 +541,13 @@ export default function GiveawayWizardSheet({
                   }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-9 h-9 rounded-full bg-rose-500/20 border border-rose-300/25 flex items-center justify-center text-[11px] font-bold text-rose-100 shrink-0">
-                      {selectedGroup?.initials || 'G'}
-                    </div>
+                    <ChatAvatar
+                      chatId={selectedGroup?.id || ''}
+                      initials={selectedGroup?.initials || 'G'}
+                      initData={initData}
+                      sizeClass="w-9 h-9 text-[11px]"
+                      active
+                    />
                     <div className="min-w-0">
                       <p className="text-sm font-semibold text-white truncate">
                         {selectedGroup?.title || 'Select group'}
@@ -423,6 +574,7 @@ export default function GiveawayWizardSheet({
                           type="button"
                           onClick={() => {
                             setGroupId(g.id);
+                            setCrossPostIds((prev) => prev.filter((id) => id !== g.id));
                             if (requiredChannels.length <= 1) {
                               setRequiredChannels([g.handle]);
                             }
@@ -433,15 +585,13 @@ export default function GiveawayWizardSheet({
                           }`}
                         >
                           <div className="flex items-center gap-3 min-w-0">
-                            <div
-                              className={`w-9 h-9 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0 ${
-                                active
-                                  ? 'bg-rose-500 text-white'
-                                  : 'bg-white/10 border border-white/14 text-white/85'
-                              }`}
-                            >
-                              {g.initials}
-                            </div>
+                            <ChatAvatar
+                              chatId={g.id}
+                              initials={g.initials}
+                              initData={initData}
+                              sizeClass="w-9 h-9 text-[11px]"
+                              active={active}
+                            />
                             <div className="min-w-0">
                               <p className="text-sm font-semibold text-white truncate">
                                 {g.title}
@@ -459,6 +609,31 @@ export default function GiveawayWizardSheet({
                         </button>
                       );
                     })}
+                    {onConnectGroup && (
+                      <div className="p-2.5 bg-black/30 flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={connectInput}
+                          onChange={(e) => setConnectInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleConnectInline();
+                            }
+                          }}
+                          placeholder="Add channel/group @handle"
+                          className="flex-1 h-9 px-3 rounded-xl bg-black/40 border border-white/14 text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-rose-400"
+                        />
+                        <button
+                          type="button"
+                          disabled={connecting || !connectInput.trim()}
+                          onClick={handleConnectInline}
+                          className="h-9 px-3 rounded-xl btn-crimson text-xs font-semibold text-white cursor-pointer disabled:opacity-45 whitespace-nowrap"
+                        >
+                          {connecting ? '...' : 'Add'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -515,24 +690,99 @@ export default function GiveawayWizardSheet({
                 />
               </div>
 
+              {/* Also post to (optional) — cross-posting */}
+              {mode === 'giveaway' && otherGroups.length > 0 && (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setCrossPostOpen((o) => !o)}
+                    className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 hover:border-white/24 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Megaphone className="w-4 h-4 text-rose-300 shrink-0" />
+                      <span className="text-sm font-semibold text-white truncate">
+                        Also post to (optional)
+                      </span>
+                      {crossPostIds.length > 0 && (
+                        <span className="text-[11px] font-semibold text-rose-200 tabular-nums shrink-0">
+                          {crossPostIds.length}/{MAX_CROSS_POST_CHATS}
+                        </span>
+                      )}
+                    </div>
+                    <ChevronDown
+                      className={`w-4 h-4 text-white/60 shrink-0 transition-transform duration-150 ${
+                        crossPostOpen ? 'rotate-180 text-rose-200' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {crossPostOpen && (
+                    <div className="space-y-1.5">
+                      {otherGroups.map((g) => {
+                        const added = crossPostIds.includes(g.id);
+                        return (
+                          <button
+                            key={g.id}
+                            type="button"
+                            onClick={() => toggleCrossPost(g.id)}
+                            className={`w-full px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${
+                              added
+                                ? 'bg-rose-500/18 border-rose-400/45'
+                                : 'bg-black/30 border-white/12 hover:bg-white/6'
+                            }`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <ChatAvatar
+                                chatId={g.id}
+                                initials={g.initials}
+                                initData={initData}
+                                sizeClass="w-9 h-9 text-[11px]"
+                                active={added}
+                              />
+                              <span className="text-[13.5px] font-medium text-white truncate">
+                                {g.title}
+                              </span>
+                            </div>
+                            <span
+                              className={`text-xs font-semibold shrink-0 transition-colors ${
+                                added ? 'text-rose-300' : 'text-white/55'
+                              }`}
+                            >
+                              {added ? 'added' : 'add'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                      <p className="text-[11.5px] text-white/50 px-1 pt-0.5">
+                        Posts to the current chat plus the selected chats (up to {MAX_CROSS_POST_CHATS} more).
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Duration */}
-              <div>
-                <label className="block text-xs font-medium text-white/65 mb-1.5">Duration</label>
-                <div className="grid grid-cols-4 gap-2">
+              <div className="space-y-2.5">
+                <label className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-white/60">
+                  Duration
+                </label>
+
+                {/* Row 1: 3 presets */}
+                <div className="grid grid-cols-3 gap-2">
                   {DURATION_PRESETS.map((preset) => {
-                    const active = !customMinutes && durationSec === preset.sec;
+                    const active = durationMode === 'preset' && durationSec === preset.sec;
                     return (
                       <button
                         key={preset.sec}
                         type="button"
                         onClick={() => {
-                          setCustomMinutes('');
+                          setDurationMode('preset');
                           setDurationSec(preset.sec);
                         }}
-                        className={`h-11 rounded-2xl text-xs font-semibold border cursor-pointer whitespace-nowrap transition-colors ${
+                        className={`h-11 rounded-2xl text-[13px] font-semibold border cursor-pointer whitespace-nowrap transition-colors ${
                           active
-                            ? 'btn-crimson text-white'
-                            : 'bg-black/30 border-white/12 text-white/75 hover:bg-white/10'
+                            ? 'btn-crimson text-white border-transparent'
+                            : 'bg-black/30 border-white/12 text-white/80 hover:bg-white/8'
                         }`}
                       >
                         {preset.label}
@@ -540,15 +790,96 @@ export default function GiveawayWizardSheet({
                     );
                   })}
                 </div>
-                <input
-                  type="number"
-                  min={1}
-                  max={10080}
-                  value={customMinutes}
-                  onChange={(e) => setCustomMinutes(e.target.value)}
-                  placeholder="Custom duration in minutes (optional)"
-                  className="w-full h-11 mt-2 px-4 rounded-2xl bg-black/30 border border-white/12 text-xs text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400 tabular-nums"
-                />
+
+                {/* Row 2: Custom | End at a time */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDurationMode('custom')}
+                    className={`h-11 rounded-2xl text-[13px] font-semibold border cursor-pointer whitespace-nowrap transition-colors ${
+                      durationMode === 'custom'
+                        ? 'btn-crimson text-white border-transparent'
+                        : 'bg-black/30 border-white/12 text-white/80 hover:bg-white/8'
+                    }`}
+                  >
+                    Custom
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDurationMode('end_at')}
+                    className={`h-11 rounded-2xl text-[13px] font-semibold border cursor-pointer whitespace-nowrap transition-colors ${
+                      durationMode === 'end_at'
+                        ? 'btn-crimson text-white border-transparent'
+                        : 'bg-black/30 border-white/12 text-white/80 hover:bg-white/8'
+                    }`}
+                  >
+                    End at a time
+                  </button>
+                </div>
+
+                {/* Custom input + Min / Hr / Day */}
+                {durationMode === 'custom' && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      max={customUnit === 'day' ? 7 : customUnit === 'hr' ? 168 : 10080}
+                      value={customValue}
+                      onChange={(e) => setCustomValue(e.target.value)}
+                      placeholder="30"
+                      className="flex-1 min-w-0 h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm font-medium text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400 tabular-nums"
+                    />
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {(
+                        [
+                          { id: 'min', label: 'Min' },
+                          { id: 'hr', label: 'Hr' },
+                          { id: 'day', label: 'Day' },
+                        ] as const
+                      ).map((unit) => {
+                        const active = customUnit === unit.id;
+                        return (
+                          <button
+                            key={unit.id}
+                            type="button"
+                            onClick={() => setCustomUnit(unit.id)}
+                            className={`h-12 px-3.5 rounded-2xl text-[13px] font-semibold border cursor-pointer whitespace-nowrap transition-colors ${
+                              active
+                                ? 'btn-crimson text-white border-transparent'
+                                : 'bg-black/30 border-white/12 text-white/75 hover:bg-white/8'
+                            }`}
+                          >
+                            {unit.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* End at a time */}
+                {durationMode === 'end_at' && (
+                  <div className="space-y-1.5">
+                    <input
+                      type="datetime-local"
+                      value={endAtLocal}
+                      onChange={(e) => setEndAtLocal(e.target.value)}
+                      min={toLocalDateTimeInput(Date.now() + 60 * 1000)}
+                      max={toLocalDateTimeInput(Date.now() + 7 * 86400 * 1000)}
+                      className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm text-white focus:outline-none focus:border-rose-400 [color-scheme:dark]"
+                    />
+                    {(() => {
+                      const d = resolveDuration();
+                      return d.sec !== null ? (
+                        <p className="text-[11.5px] text-white/55 px-1">
+                          Ends in {formatDuration(d.sec)}
+                        </p>
+                      ) : (
+                        <p className="text-[11.5px] text-rose-300 px-1">{d.error}</p>
+                      );
+                    })()}
+                  </div>
+                )}
               </div>
 
               {/* Optional note */}
@@ -931,8 +1262,8 @@ export default function GiveawayWizardSheet({
                 )}
                 <div className="p-5 space-y-3 text-sm">
                   <p className="text-base font-bold text-white">
-                    {winners > 1 ? `${winners}× ` : ''}
-                    {prize}
+                    🎉 {winners > 1 ? `${winners}× ` : ''}
+                    {prize} 🎉
                   </p>
                   <p className="text-white/80">
                     <span className="font-semibold text-white">Hosted By:</span>{' '}
@@ -982,10 +1313,7 @@ export default function GiveawayWizardSheet({
                   <div className="pt-1 flex items-center justify-between text-xs text-white/65 tabular-nums">
                     <span>Participants: 0 · Winners: {winners}</span>
                     <span>
-                      Ends in{' '}
-                      {Number(customMinutes) > 0
-                        ? formatDuration(Number(customMinutes) * 60)
-                        : formatDuration(durationSec)}
+                      Ends in {formatDuration(resolveDuration().sec ?? durationSec)}
                     </span>
                   </div>
 
@@ -997,10 +1325,20 @@ export default function GiveawayWizardSheet({
                 </div>
               </div>
 
-              <p className="text-xs text-center text-white/55">
-                {winners} {winners === 1 ? 'winner' : 'winners'} ·{' '}
-                {modeLabel} · {selectedGroup?.title}
-              </p>
+              <div className="space-y-1 text-center">
+                <p className="text-xs text-white/55">
+                  {winners} {winners === 1 ? 'winner' : 'winners'} ·{' '}
+                  {modeLabel} · {selectedGroup?.title}
+                </p>
+                {mode === 'giveaway' && crossPostIds.length > 0 && (
+                  <p className="text-[11.5px] text-rose-200/80">
+                    Also posted to:{' '}
+                    {crossPostIds
+                      .map((id) => otherGroups.find((g) => g.id === id)?.title || id)
+                      .join(', ')}
+                  </p>
+                )}
+              </div>
             </>
           )}
 
@@ -1012,35 +1350,47 @@ export default function GiveawayWizardSheet({
         </div>
 
         {/* Sticky footer actions */}
-        <div className="px-5 py-4 border-t border-white/10 bg-[#120509]/85 backdrop-blur-md flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => (step > 1 ? setStep(step - 1) : onClose())}
-            className="h-12 px-5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-sm font-medium text-white cursor-pointer whitespace-nowrap disabled:opacity-50"
-          >
-            Back
-          </button>
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={handleNext}
-            className="flex-1 h-12 px-5 rounded-2xl btn-crimson text-sm font-semibold text-white flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-60"
-          >
-            {submitting ? (
-              'Launching...'
-            ) : isReviewStep ? (
-              <>
-                <Check className="w-4 h-4" />
-                Launch {modeLabel}
-              </>
-            ) : (
-              <>
-                Continue
-                <ArrowRight className="w-4 h-4" />
-              </>
-            )}
-          </button>
+        <div className="px-5 py-4 border-t border-white/10 bg-[#120509]/85 backdrop-blur-md space-y-2.5 shrink-0">
+          {isReviewStep && onSendPreviewToDm && (
+            <button
+              type="button"
+              disabled={sendingDm || submitting}
+              onClick={handleSendDm}
+              className="w-full h-11 px-4 rounded-2xl bg-white/10 hover:bg-white/16 border border-white/16 text-xs font-semibold text-white flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-55"
+            >
+              {sendingDm ? 'Sending preview to DM...' : 'Send preview to bot DM (launch later)'}
+            </button>
+          )}
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              disabled={submitting || sendingDm}
+              onClick={() => (step > 1 ? setStep(step - 1) : onClose())}
+              className="h-12 px-5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-sm font-medium text-white cursor-pointer whitespace-nowrap disabled:opacity-50"
+            >
+              Back
+            </button>
+            <button
+              type="button"
+              disabled={submitting || sendingDm}
+              onClick={handleNext}
+              className="flex-1 h-12 px-5 rounded-2xl btn-crimson text-sm font-semibold text-white flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-60"
+            >
+              {submitting ? (
+                'Launching...'
+              ) : isReviewStep ? (
+                <>
+                  <Check className="w-4 h-4" />
+                  Launch {modeLabel}
+                </>
+              ) : (
+                <>
+                  Continue
+                  <ArrowRight className="w-4 h-4" />
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>

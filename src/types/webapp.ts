@@ -46,6 +46,7 @@ export interface WebAppGiveaway {
   // Mandatory entry gates
   requiredChannels: string[]; // up to 5
   minMessages: number; // 0 = disabled
+  crossPostChatIds?: string[]; // up to 4 extra dual-admin chats
   // Bonus entries
   bonusChannels: BonusChannelEntry[]; // up to 2 channels (+1 each)
   messageBonus: MessageBonusConfig;

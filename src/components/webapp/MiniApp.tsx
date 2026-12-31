@@ -22,6 +22,7 @@ import {
 } from '../../types/webapp';
 import { renderEligibilityCardDataUrl } from '../../utils/eligibilityCardPng';
 import BotCommandsModal from './BotCommandsModal';
+import ChatAvatar from './ChatAvatar';
 import EligibilityModal from './EligibilityModal';
 import FloatingBubbleNav from './FloatingBubbleNav';
 import GiveawayPreviewModal from './GiveawayPreviewModal';
@@ -174,6 +175,8 @@ export default function MiniApp() {
   const [modalBlobUrl, setModalBlobUrl] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
   const [busyCode, setBusyCode] = useState<string | null>(null);
+  const [connectHandle, setConnectHandle] = useState<string>('');
+  const [connectingChat, setConnectingChat] = useState<boolean>(false);
   const [now, setNow] = useState(Date.now());
 
   const showToast = useCallback((msg: string) => {
@@ -336,12 +339,8 @@ export default function MiniApp() {
 
   const openBotCommandHint = (mode: GiveawayMode) => {
     if (mode === 'giveaway') {
-      if (groups.length === 0) {
-        showToast('Add the bot as admin in a group first');
-        setActiveTab('giveaways');
-        return;
-      }
-      setWizardMode('giveaway');
+      setSelectedGroupId(null);
+      setActiveTab('giveaways');
       return;
     }
     const url = `https://t.me/${botUsername}?start=${mode === 'race' ? 'race' : 'holdstill'}`;
@@ -385,6 +384,65 @@ export default function MiniApp() {
     } catch {
       showToast('Network error launching giveaway');
       return false;
+    }
+  };
+
+  const handleSendPreviewToDm = async (draft: WebAppGiveaway): Promise<boolean> => {
+    if (!initData) return false;
+    try {
+      const res = await fetch('/api/giveaways/preview-dm', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Init-Data': initData,
+        },
+        body: JSON.stringify(draft),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || 'Could not send preview to DM');
+        return false;
+      }
+      setWizardMode(null);
+      showToast('Preview sent to your bot DM — launch from there anytime');
+      return true;
+    } catch {
+      showToast('Network error sending preview');
+      return false;
+    }
+  };
+
+  const handleConnectGroup = async (handle: string): Promise<ManagedGroup | null> => {
+    if (!initData) return null;
+    const clean = handle.trim();
+    if (!clean) return null;
+    setConnectingChat(true);
+    try {
+      const res = await fetch('/api/groups/connect', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Init-Data': initData,
+        },
+        body: JSON.stringify({ handle: clean }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || 'Could not connect channel or group');
+        return null;
+      }
+      const added = data.group as ManagedGroup;
+      setGroups((prev) =>
+        prev.some((g) => g.id === added.id) ? prev : [added, ...prev]
+      );
+      setConnectHandle('');
+      showToast(`Connected ${added.title}`);
+      return added;
+    } catch {
+      showToast('Network error connecting chat');
+      return null;
+    } finally {
+      setConnectingChat(false);
     }
   };
 
@@ -625,7 +683,7 @@ export default function MiniApp() {
                     <div>
                       <h1 className="text-[28px] font-bold text-white tracking-tight">Giveaways</h1>
                       <p className="text-[13px] text-white/55">
-                        Groups where you &amp; the bot are admin
+                        Pick a group or channel to manage
                       </p>
                     </div>
                     <button
@@ -653,17 +711,22 @@ export default function MiniApp() {
                           <button
                             key={group.id}
                             type="button"
-                            onClick={() =>
-                              setSelectedGroupId((cur) => (cur === group.id ? null : group.id))
-                            }
+                            onClick={() => {
+                              setSelectedGroupId(group.id);
+                              setWizardMode('giveaway');
+                            }}
                             className={`w-full rounded-[22px] px-3.5 py-3 flex items-center justify-between gap-3 text-left cursor-pointer glass-row ${
                               isSelected ? 'ring-1 ring-rose-400/60 bg-white/14' : ''
                             }`}
                           >
                             <div className="flex items-center gap-3 min-w-0">
-                              <div className="w-11 h-11 rounded-full bg-white/12 border border-white/16 flex items-center justify-center text-xs font-bold text-white shrink-0">
-                                {group.initials}
-                              </div>
+                              <ChatAvatar
+                                chatId={group.id}
+                                initials={group.initials}
+                                initData={initData}
+                                sizeClass="w-11 h-11 text-xs"
+                                active={isSelected}
+                              />
                               <div className="min-w-0">
                                 <p className="text-[14.5px] font-semibold text-white truncate">
                                   {group.title}
@@ -677,6 +740,30 @@ export default function MiniApp() {
                       })}
                     </div>
                   )}
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={connectHandle}
+                      onChange={(e) => setConnectHandle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleConnectGroup(connectHandle);
+                        }
+                      }}
+                      placeholder="Connect channel or group @handle"
+                      className="flex-1 h-11 px-3.5 rounded-2xl bg-black/35 border border-white/14 text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-rose-400"
+                    />
+                    <button
+                      type="button"
+                      disabled={connectingChat || !connectHandle.trim()}
+                      onClick={() => handleConnectGroup(connectHandle)}
+                      className="h-11 px-4 rounded-2xl bg-white/10 hover:bg-white/16 border border-white/15 text-xs font-semibold text-white cursor-pointer disabled:opacity-45 whitespace-nowrap"
+                    >
+                      {connectingChat ? '...' : 'Connect'}
+                    </button>
+                  </div>
 
                   <button
                     type="button"
@@ -1025,13 +1112,17 @@ export default function MiniApp() {
 
       {wizardMode && profile && groups.length > 0 && (
         <GiveawayWizardSheet
+          key={selectedGroupId || 'default'}
           initialMode={wizardMode}
           supportedModes={['giveaway']}
           initialGroupId={selectedGroupId ?? undefined}
           groups={groups}
           profile={profile}
+          initData={initData}
           onClose={() => setWizardMode(null)}
           onCreate={handleCreateGiveaway}
+          onSendPreviewToDm={handleSendPreviewToDm}
+          onConnectGroup={handleConnectGroup}
         />
       )}
 

@@ -20,14 +20,16 @@ router = Router(name="group_events")
 async def on_my_chat_member(
     event: ChatMemberUpdated, session: AsyncSession
 ) -> None:
-    if event.chat.type not in {"group", "supergroup"}:
+    if event.chat.type not in {"group", "supergroup", "channel"}:
         return
     repo = GuardianRepository(session)
     new_status = event.new_chat_member.status
+    is_channel = event.chat.type == "channel"
+    label = "Channel" if is_channel else "Group"
     if new_status in {"member", "administrator"}:
         await repo.get_or_create_group_settings(
             event.chat.id,
-            event.chat.title or "Group",
+            event.chat.title or label,
             event.chat.username,
             sync_username=True,
         )
@@ -35,11 +37,11 @@ async def on_my_chat_member(
         handle_link = (
             f"@{html.escape(event.chat.username)} (https://t.me/{html.escape(event.chat.username)})"
             if event.chat.username
-            else "Private Group"
+            else f"Private {label}"
         )
         notice = (
-            f"🎁 <b>Group Connected!</b>\n"
-            f"• <b>Title:</b> {html.escape(event.chat.title or 'Group')}\n"
+            f"🎁 <b>{label} Connected!</b>\n"
+            f"• <b>Title:</b> {html.escape(event.chat.title or label)}\n"
             f"• <b>Handle/Link:</b> {handle_link}\n"
             f"• <b>Chat ID:</b> <code>{event.chat.id}</code>\n"
             f"• <b>Status:</b> Ready for Giveaways &amp; Daily Races"
@@ -51,6 +53,22 @@ async def on_my_chat_member(
                 pass
     elif new_status in {"left", "kicked"}:
         await repo.set_group_active(event.chat.id, False)
+
+
+@router.channel_post()
+async def on_channel_post_sync(
+    message: Message, session: AsyncSession
+) -> None:
+    """Auto-registers existing channels where the bot is already an admin when a post arrives."""
+    if message.chat.type != "channel":
+        return
+    repo = GuardianRepository(session)
+    await repo.get_or_create_group_settings(
+        message.chat.id,
+        message.chat.title or "Channel",
+        message.chat.username,
+        sync_username=True,
+    )
 
 
 @router.message(F.chat.type.in_({"group", "supergroup"}))

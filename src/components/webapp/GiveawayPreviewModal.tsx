@@ -76,8 +76,8 @@ export default function GiveawayPreviewModal({
           )}
           <div className="p-5 space-y-3 text-sm">
             <p className="text-base font-bold text-white">
-              {giveaway.winners > 1 ? `${giveaway.winners}× ` : ''}
-              {giveaway.prize}
+              🎉 {giveaway.winners > 1 ? `${giveaway.winners}× ` : ''}
+              {giveaway.prize} 🎉
             </p>
             <p className="text-white/80">
               <span className="font-semibold text-white">Hosted By:</span>{' '}

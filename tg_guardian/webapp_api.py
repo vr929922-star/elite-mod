@@ -31,6 +31,28 @@ _ADMIN_GROUPS_CACHE: dict[int, tuple[float, list[dict[str, Any]]]] = {}
 _ADMIN_CACHE_TTL_SEC = 60.0
 _MAX_REQUIRED_CHANNELS = 5
 _MAX_BONUS_CHANNELS = 2
+_MAX_CROSS_POST_CHATS = 4
+_DM_PREVIEW_TTL_SEC = 7200.0
+_DM_PREVIEW_DRAFTS: dict[str, dict[str, Any]] = {}
+_CHAT_AVATAR_CACHE: dict[int, tuple[float, bytes | None]] = {}
+_CHAT_AVATAR_TTL_SEC = 600.0
+
+
+def _prune_dm_preview_drafts() -> None:
+    now = time.monotonic()
+    stale = [k for k, v in _DM_PREVIEW_DRAFTS.items() if now - float(v.get("created_mono", 0)) > _DM_PREVIEW_TTL_SEC]
+    for k in stale:
+        _DM_PREVIEW_DRAFTS.pop(k, None)
+
+
+def peek_dm_preview_draft(token: str) -> dict[str, Any] | None:
+    _prune_dm_preview_drafts()
+    return _DM_PREVIEW_DRAFTS.get((token or "").strip())
+
+
+def consume_dm_preview_draft(token: str) -> dict[str, Any] | None:
+    _prune_dm_preview_drafts()
+    return _DM_PREVIEW_DRAFTS.pop((token or "").strip(), None)
 
 
 def verify_telegram_init_data(
@@ -145,6 +167,28 @@ async def _is_user_admin(bot: Bot, chat_id: int, user_id: int) -> str | None:
             return "Admin"
     except TelegramAPIError:
         return None
+    return None
+
+
+async def _can_bot_verify_joins(bot: Bot, chat: Any, bot_id: int, ref: str) -> str | None:
+    """Return an error string if the bot cannot verify joins in chat, else None.
+
+    Matches the bot DM wizard: host admin is NOT required for bonus join entries.
+    For channels, Telegram requires the bot to be admin; for groups/supergroups,
+    being a member is enough.
+    """
+    chat_type = getattr(chat, "type", None)
+    if chat_type not in {"channel", "group", "supergroup"}:
+        return f"{ref} must be a Telegram channel or group."
+    try:
+        member = await bot.get_chat_member(int(chat.id), bot_id)
+        status = getattr(member, "status", None)
+        if status in {"left", "kicked"}:
+            return f"Add the bot to {ref} first so it can verify joins."
+        if chat_type == "channel" and status not in {"administrator", "creator"}:
+            return f"Bot must be an admin in {ref} to verify channel joins."
+    except TelegramAPIError:
+        return f"Add the bot to {ref} (as admin for channels) so it can verify joins."
     return None
 
 
@@ -298,7 +342,12 @@ async def _serialize_giveaway(
     }
 
 
-def _build_airdrop_card_fallback_html(drop: GiftAirdrop, bot_username: str | None) -> str:
+def _build_airdrop_card_fallback_html(
+    drop: GiftAirdrop,
+    bot_username: str | None,
+    *,
+    is_preview: bool = False,
+) -> str:
     req_chats = _get_all_required_chats(drop)
     bonus_chats = _get_bonus_channels(drop)
     host = html.escape(
@@ -306,20 +355,24 @@ def _build_airdrop_card_fallback_html(drop: GiftAirdrop, bot_username: str | Non
         if drop.creator_username
         else (drop.host_name or "Host")
     )
-    prize_html = html.escape(str(drop.gift_label or "Giveaway"))
+    prize_raw = str(drop.gift_label or "Giveaway").strip()
+    winners = max(1, int(drop.total_slots or 1))
+    prize_display = f"{winners}× {prize_raw}" if winners > 1 else prize_raw
+    prize_html = html.escape(prize_display)
     group_html = html.escape(str(drop.required_chat_title or "the group"))
+    # Always lead with 🎉 ... 🎉 so CustomEmojiRequestMiddleware maps premium emojis automatically
     lines = [
-        f"🎁 <b>{drop.total_slots}× {prize_html}</b>",
+        f"<b>🎉 {prize_html} 🎉</b>",
+        "",
         f"<b>Hosted By:</b> {host}",
         "",
-        "<b>To Participate:</b>",
+        "<b>Giveaway Conditions:</b>",
     ]
     for ch in req_chats:
         lines.append(f"• Join {html.escape(_chat_handle_display(ch))}")
     min_msgs = max(0, int(getattr(drop, "min_messages", 0) or 0))
     if min_msgs > 0:
         lines.append(f"• Send <b>{min_msgs}</b> messages in {group_html}")
-    lines.append("• Tap Participate")
 
     msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
     msg_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
@@ -335,9 +388,52 @@ def _build_airdrop_card_fallback_html(drop: GiftAirdrop, bot_username: str | Non
             lines.append(f"• +1 per friend invited (max +{ref_max})")
     if drop.comment:
         lines.append(f"\n<i>{html.escape(str(drop.comment))}</i>")
+
+    dur_sec = max(60, int(drop.duration_sec or 3600))
+    if is_preview:
+        mins = max(1, round(dur_sec / 60))
+        dur_label = f"{mins} min" if mins < 60 else (f"{round(dur_sec / 3600)}h" if dur_sec < 86400 else f"{round(dur_sec / 86400)}d")
+        lines.append(f"\n<b>Entries:</b> 0\n<b>Giveaway ends in:</b> {dur_label}")
+    elif drop.ends_at:
+        unix_ts = int(drop.ends_at.timestamp())
+        lines.append(f'\n<b>Entries:</b> {int(drop.claimed_slots or 0)}\n<b>Giveaway ends in:</b> <tg-time unix="{unix_ts}" format="r">soon</tg-time>')
+    lines.append("\nClick the button below to enter the giveaway 👇")
     if bot_username:
-        lines.append("\nCheck progress: /eligibility")
+        lines.append("Check progress: /eligibility")
     return "\n".join(lines)
+
+
+async def post_webapp_giveaway_card(
+    bot: Bot,
+    drop: GiftAirdrop,
+    *,
+    chat_id: int,
+    bot_username: str | None,
+    banner_bytes: bytes | None = None,
+    banner_ext: str = "png",
+):
+    from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+
+    join_url = f"https://t.me/{bot_username}?start=drop_{drop.code}" if bot_username else None
+    entry_btn = (
+        InlineKeyboardButton(text="🎉 Enter the Giveaway", url=join_url)
+        if join_url
+        else InlineKeyboardButton(text="🎉 Enter the Giveaway", callback_data=f"adclaim:{drop.code}")
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[entry_btn]])
+    card_html = _build_airdrop_card_fallback_html(drop, bot_username)
+    if banner_bytes:
+        return await bot.send_photo(
+            chat_id=chat_id,
+            photo=BufferedInputFile(banner_bytes, filename=f"banner.{banner_ext}"),
+            caption=card_html,
+            reply_markup=kb,
+        )
+    return await bot.send_message(
+        chat_id=chat_id,
+        text=card_html,
+        reply_markup=kb,
+    )
 
 
 def register_webapp_routes(
@@ -401,8 +497,52 @@ def register_webapp_routes(
                     )
                 _ADMIN_GROUPS_CACHE[user_id] = (now_mono, admin_groups)
 
-            admin_group_ids = {int(g["id"]) for g in admin_groups}
             recent_drops = await repo.list_recent_airdrops(limit=25)
+
+            # Auto-discover channels already referenced in giveaways so they appear in the picker too
+            known_group_ids = {int(grp.group_id) for grp, _ in groups_rows}
+            discovered_ids: set[int] = set()
+            for drop in recent_drops:
+                for ch in _get_all_required_chats(drop) + _get_bonus_channels(drop):
+                    cid = int(ch["id"])
+                    if cid and cid not in known_group_ids:
+                        discovered_ids.add(cid)
+                if drop.card_chat_id and int(drop.card_chat_id) not in known_group_ids:
+                    discovered_ids.add(int(drop.card_chat_id))
+            if discovered_ids:
+                for cid in list(discovered_ids)[:15]:
+                    bot_role = await _is_user_admin(bot, cid, me.id)
+                    if not bot_role:
+                        continue
+                    user_role = await _is_user_admin(bot, cid, user_id)
+                    if not user_role:
+                        continue
+                    try:
+                        chat_obj = await bot.get_chat(cid)
+                        title = str(getattr(chat_obj, "title", None) or f"Channel {cid}")
+                        uname = getattr(chat_obj, "username", None)
+                        await repo.get_or_create_group_settings(cid, title, uname, sync_username=True)
+                        await session.commit()
+                        handle = f"@{uname.lstrip('@')}" if uname else str(cid)
+                        if all(int(g["id"]) != cid for g in admin_groups):
+                            admin_groups.append(
+                                {
+                                    "id": str(cid),
+                                    "title": title,
+                                    "handle": handle,
+                                    "initials": _initials(title),
+                                    "role": user_role,
+                                    "botIsAdmin": True,
+                                    "members": 0,
+                                }
+                            )
+                        group_username_map[cid] = uname
+                        known_group_ids.add(cid)
+                    except TelegramAPIError:
+                        continue
+                _ADMIN_GROUPS_CACHE[user_id] = (now_mono, admin_groups)
+
+            admin_group_ids = {int(g["id"]) for g in admin_groups}
             serialized: list[dict[str, Any]] = []
             for drop in recent_drops:
                 # Scope visibility for public hosting: creator, admin of hosted group, entered user, or member
@@ -576,6 +716,57 @@ def register_webapp_routes(
             {"status": status, "participants": total_entries, "msgBonus": msg_bonus, "channelBonus": ch_bonus}
         )
 
+    async def api_chat_avatar(request: web.Request) -> web.Response:
+        """Returns the real Telegram avatar photo for a group/channel (cached in memory)."""
+        tg_user = _extract_verified_user(request, bot_token)
+        if tg_user is None:
+            return web.json_response({"error": "Invalid Telegram initData"}, status=401)
+        raw_id = request.match_info.get("chat_id", "").strip()
+        try:
+            cid = int(raw_id)
+        except ValueError:
+            return web.Response(status=400)
+
+        now_mono = time.monotonic()
+        cached = _CHAT_AVATAR_CACHE.get(cid)
+        if cached and (now_mono - cached[0]) < _CHAT_AVATAR_TTL_SEC:
+            if not cached[1]:
+                return web.Response(status=404)
+            return web.Response(
+                body=cached[1],
+                content_type="image/jpeg",
+                headers={"Cache-Control": "private, max-age=600"},
+            )
+
+        data: bytes | None = None
+        try:
+            chat_obj = await bot.get_chat(cid)
+            photo = getattr(chat_obj, "photo", None)
+            file_id = getattr(photo, "small_file_id", None) if photo else None
+            if file_id:
+                tg_file = await bot.get_file(file_id)
+                if tg_file.file_path:
+                    from io import BytesIO
+
+                    buf = BytesIO()
+                    await bot.download_file(tg_file.file_path, destination=buf)
+                    data = buf.getvalue() or None
+        except TelegramAPIError:
+            data = None
+
+        _CHAT_AVATAR_CACHE[cid] = (now_mono, data)
+        if len(_CHAT_AVATAR_CACHE) > 200:
+            oldest = sorted(_CHAT_AVATAR_CACHE.items(), key=lambda kv: kv[1][0])[:50]
+            for k, _ in oldest:
+                _CHAT_AVATAR_CACHE.pop(k, None)
+        if not data:
+            return web.Response(status=404)
+        return web.Response(
+            body=data,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=600"},
+        )
+
     async def api_create_giveaway(request: web.Request) -> web.Response:
         tg_user = _extract_verified_user(request, bot_token)
         if tg_user is None:
@@ -600,11 +791,12 @@ def register_webapp_routes(
 
         me = await bot.get_me()
         bot_role = await _is_user_admin(bot, target_group_id, me.id)
-        if not bot_role:
-            return web.json_response({"error": "Bot must be an admin in that group first."}, status=403)
         user_role = await _is_user_admin(bot, target_group_id, user_id)
-        if not user_role:
-            return web.json_response({"error": "You must be an admin or owner in that group."}, status=403)
+        if not bot_role or not user_role:
+            return web.json_response(
+                {"error": "Bot/host is not an admin in that channel."},
+                status=403,
+            )
 
         def _safe_int(val: Any, default: int) -> int:
             try:
@@ -634,14 +826,9 @@ def register_webapp_routes(
                 cid = int(chat.id)
                 if cid in seen_ids:
                     continue
-                if not await _is_user_admin(bot, cid, me.id):
+                if not await _is_user_admin(bot, cid, me.id) or not await _is_user_admin(bot, cid, user_id):
                     return web.json_response(
-                        {"error": f"Bot must be an admin in required channel {ref}."},
-                        status=400,
-                    )
-                if not await _is_user_admin(bot, cid, user_id):
-                    return web.json_response(
-                        {"error": f"You must be an admin in required channel {ref}."},
+                        {"error": f"Bot/host is not an admin in {ref}."},
                         status=403,
                     )
                 seen_ids.add(cid)
@@ -652,7 +839,7 @@ def register_webapp_routes(
                 )
             except TelegramAPIError:
                 return web.json_response(
-                    {"error": f"Bot cannot access required channel {ref}. Add the bot there first."},
+                    {"error": f"Bot/host is not an admin in {ref}."},
                     status=400,
                 )
 
@@ -674,16 +861,9 @@ def register_webapp_routes(
                 cid = int(chat.id)
                 if cid in seen_ids:
                     continue
-                if not await _is_user_admin(bot, cid, me.id):
-                    return web.json_response(
-                        {"error": f"Bot must be an admin in bonus channel {ref}."},
-                        status=400,
-                    )
-                if not await _is_user_admin(bot, cid, user_id):
-                    return web.json_response(
-                        {"error": f"You must be an admin in bonus channel {ref}."},
-                        status=403,
-                    )
+                verify_err = await _can_bot_verify_joins(bot, chat, me.id, ref)
+                if verify_err:
+                    return web.json_response({"error": verify_err}, status=403)
                 seen_ids.add(cid)
                 uname = getattr(chat, "username", None)
                 url = f"https://t.me/{uname}" if uname else getattr(chat, "invite_link", None)
@@ -692,9 +872,36 @@ def register_webapp_routes(
                 )
             except TelegramAPIError:
                 return web.json_response(
-                    {"error": f"Bot cannot access bonus channel {ref}. Add the bot there first."},
+                    {"error": f"Could not access {ref}. Add the bot there first."},
                     status=400,
                 )
+
+        # Validate optional cross-post destinations (up to 4 extra dual-admin chats)
+        raw_cross = body.get("crossPostChatIds") or []
+        resolved_cross: list[dict[str, Any]] = []
+        cross_seen: set[int] = {target_group_id}
+        for raw_cid in raw_cross[:_MAX_CROSS_POST_CHATS]:
+            try:
+                xcid = int(raw_cid)
+            except (TypeError, ValueError):
+                continue
+            if xcid in cross_seen:
+                continue
+            if not await _is_user_admin(bot, xcid, me.id) or not await _is_user_admin(bot, xcid, user_id):
+                return web.json_response(
+                    {"error": "Bot/host is not an admin in that channel."},
+                    status=403,
+                )
+            cross_seen.add(xcid)
+            try:
+                xchat = await bot.get_chat(xcid)
+                xtitle = str(getattr(xchat, "title", None) or xcid)[:255]
+            except TelegramAPIError:
+                return web.json_response(
+                    {"error": "Bot/host is not an admin in that channel."},
+                    status=400,
+                )
+            resolved_cross.append({"id": xcid, "title": xtitle})
 
         msg_bonus_cfg = body.get("messageBonus") or {}
         if msg_bonus_cfg.get("enabled"):
@@ -774,36 +981,14 @@ def register_webapp_routes(
 
             # Post giveaway card into target group and persist target so live ticker updates it
             try:
-                from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
-
-                join_url = (
-                    f"https://t.me/{me.username}?start=ad_{drop.code}"
-                    if me.username
-                    else None
+                posted = await post_webapp_giveaway_card(
+                    bot,
+                    drop,
+                    chat_id=target_group_id,
+                    bot_username=me.username,
+                    banner_bytes=banner_bytes,
+                    banner_ext=banner_ext,
                 )
-                kb = (
-                    InlineKeyboardMarkup(
-                        inline_keyboard=[
-                            [InlineKeyboardButton(text="Participate", url=join_url)]
-                        ]
-                    )
-                    if join_url
-                    else None
-                )
-                card_html = _build_airdrop_card_fallback_html(drop, me.username)
-                if banner_bytes:
-                    posted = await bot.send_photo(
-                        chat_id=target_group_id,
-                        photo=BufferedInputFile(banner_bytes, filename=f"banner.{banner_ext}"),
-                        caption=card_html,
-                        reply_markup=kb,
-                    )
-                else:
-                    posted = await bot.send_message(
-                        chat_id=target_group_id,
-                        text=card_html,
-                        reply_markup=kb,
-                    )
                 target_chat_title = str(body.get("groupTitle") or primary["title"])[:255]
                 await repo.set_airdrop_card_target(
                     drop.id,
@@ -821,7 +1006,6 @@ def register_webapp_routes(
                 await session.commit()
             except TelegramAPIError as exc:
                 logger.warning("Could not post giveaway card to %s: %s", target_group_id, exc)
-                # Remove unposted record so failed launches don't linger in active or ended lists
                 await session.delete(drop)
                 await session.commit()
                 return web.json_response(
@@ -829,14 +1013,302 @@ def register_webapp_routes(
                     status=400,
                 )
 
+            # Cross-post to selected extra dual-admin groups/channels
+            for xdest in resolved_cross:
+                try:
+                    xposted = await post_webapp_giveaway_card(
+                        bot,
+                        drop,
+                        chat_id=int(xdest["id"]),
+                        bot_username=me.username,
+                        banner_bytes=banner_bytes,
+                        banner_ext=banner_ext,
+                    )
+                    await repo.upsert_airdrop_post_target(
+                        drop.id,
+                        xposted.chat.id,
+                        xposted.message_id,
+                        title=str(xdest["title"])[:255],
+                    )
+                except TelegramAPIError as exc:
+                    logger.warning("Cross-post failed in %s: %s", xdest["id"], exc)
+            if resolved_cross:
+                await session.commit()
+
             groups_rows = await repo.list_groups_with_settings()
             group_username_map = {int(g.group_id): g.username for g, _ in groups_rows}
             payload = await _serialize_giveaway(bot, repo, drop, user_id, group_username_map)
 
         return web.json_response({"giveaway": payload}, status=201)
 
+    async def api_connect_group(request: web.Request) -> web.Response:
+        """Connects an existing channel or group where both the bot and caller are admins."""
+        tg_user = _extract_verified_user(request, bot_token)
+        if tg_user is None:
+            return web.json_response({"error": "Invalid Telegram initData"}, status=401)
+        user_id = int(tg_user["id"])
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        ref = _normalize_handle_ref(str(body.get("handle") or ""))
+        if not ref:
+            return web.json_response({"error": "Enter a @channel handle or chat ID."}, status=400)
+        try:
+            chat = await bot.get_chat(ref)
+        except TelegramAPIError:
+            return web.json_response(
+                {"error": f"Bot/host is not an admin in {ref}."},
+                status=400,
+            )
+        chat_type = getattr(chat, "type", "")
+        if chat_type not in {"group", "supergroup", "channel"}:
+            return web.json_response({"error": "Enter a group, supergroup, or channel."}, status=400)
+        cid = int(chat.id)
+        me = await bot.get_me()
+        bot_role = await _is_user_admin(bot, cid, me.id)
+        user_role = await _is_user_admin(bot, cid, user_id)
+        if not bot_role or not user_role:
+            return web.json_response({"error": f"Bot/host is not an admin in {ref}."}, status=403)
+        title = str(getattr(chat, "title", None) or ref)[:255]
+        uname = getattr(chat, "username", None)
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            repo = GuardianRepository(session)
+            await repo.get_or_create_group_settings(cid, title, uname, sync_username=True)
+            await session.commit()
+        _ADMIN_GROUPS_CACHE.pop(user_id, None)
+        handle = f"@{uname.lstrip('@')}" if uname else str(cid)
+        return web.json_response(
+            {
+                "group": {
+                    "id": str(cid),
+                    "title": title,
+                    "handle": handle,
+                    "initials": _initials(title),
+                    "role": user_role,
+                    "botIsAdmin": True,
+                    "members": 0,
+                }
+            }
+        )
+
+    async def api_preview_dm(request: web.Request) -> web.Response:
+        """Sends an exact giveaway preview card to the host's bot DM without launching yet."""
+        tg_user = _extract_verified_user(request, bot_token)
+        if tg_user is None:
+            return web.json_response({"error": "Invalid Telegram initData"}, status=401)
+        user_id = int(tg_user["id"])
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        try:
+            target_group_id = int(body.get("groupId"))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "Invalid target group"}, status=400)
+
+        me = await bot.get_me()
+        if not await _is_user_admin(bot, target_group_id, me.id) or not await _is_user_admin(bot, target_group_id, user_id):
+            return web.json_response({"error": "Bot/host is not an admin in that channel."}, status=403)
+
+        def _safe_int(val: Any, default: int) -> int:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return default
+
+        prize = str(body.get("prize") or "").strip()[:64]
+        if not prize:
+            return web.json_response({"error": "Prize title is required."}, status=400)
+        winners = max(1, min(100, _safe_int(body.get("winners"), 1)))
+        duration_sec = max(60, min(604800, _safe_int(body.get("durationSec"), 3600)))
+        note = str(body.get("note") or "").strip()[:128]
+        min_messages = max(0, min(500, _safe_int(body.get("minMessages"), 0)))
+
+        raw_req = body.get("requiredChannels") or []
+        req_refs = [_normalize_handle_ref(x) for x in raw_req if _normalize_handle_ref(x)][:_MAX_REQUIRED_CHANNELS]
+        if not req_refs:
+            req_refs = [str(target_group_id)]
+        resolved_req: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for ref in req_refs:
+            try:
+                chat = await bot.get_chat(ref)
+                cid = int(chat.id)
+                if cid in seen_ids:
+                    continue
+                if not await _is_user_admin(bot, cid, me.id) or not await _is_user_admin(bot, cid, user_id):
+                    return web.json_response({"error": f"Bot/host is not an admin in {ref}."}, status=403)
+                seen_ids.add(cid)
+                uname = getattr(chat, "username", None)
+                url = f"https://t.me/{uname}" if uname else getattr(chat, "invite_link", None)
+                resolved_req.append({"id": cid, "title": str(getattr(chat, "title", None) or ref)[:255], "url": url})
+            except TelegramAPIError:
+                return web.json_response({"error": f"Bot/host is not an admin in {ref}."}, status=400)
+        resolved_req.sort(key=lambda item: 0 if int(item["id"]) == target_group_id else 1)
+
+        raw_bonus = body.get("bonusChannels") or []
+        resolved_bonus: list[dict[str, Any]] = []
+        for entry in raw_bonus[:_MAX_BONUS_CHANNELS]:
+            raw_h = entry.get("handle") if isinstance(entry, dict) else entry
+            ref = _normalize_handle_ref(str(raw_h or ""))
+            if not ref:
+                continue
+            try:
+                chat = await bot.get_chat(ref)
+                cid = int(chat.id)
+                if cid in seen_ids:
+                    continue
+                verify_err = await _can_bot_verify_joins(bot, chat, me.id, ref)
+                if verify_err:
+                    return web.json_response({"error": verify_err}, status=403)
+                seen_ids.add(cid)
+                uname = getattr(chat, "username", None)
+                url = f"https://t.me/{uname}" if uname else getattr(chat, "invite_link", None)
+                resolved_bonus.append({"id": cid, "title": str(getattr(chat, "title", None) or ref)[:255], "url": url})
+            except TelegramAPIError:
+                return web.json_response({"error": f"Could not access {ref}. Add the bot there first."}, status=400)
+
+        raw_cross = body.get("crossPostChatIds") or []
+        resolved_cross: list[dict[str, Any]] = []
+        cross_seen: set[int] = {target_group_id}
+        for raw_cid in raw_cross[:_MAX_CROSS_POST_CHATS]:
+            try:
+                xcid = int(raw_cid)
+            except (TypeError, ValueError):
+                continue
+            if xcid in cross_seen:
+                continue
+            if not await _is_user_admin(bot, xcid, me.id) or not await _is_user_admin(bot, xcid, user_id):
+                return web.json_response({"error": "Bot/host is not an admin in that channel."}, status=403)
+            cross_seen.add(xcid)
+            try:
+                xchat = await bot.get_chat(xcid)
+                resolved_cross.append({"id": xcid, "title": str(getattr(xchat, "title", None) or xcid)[:255]})
+            except TelegramAPIError:
+                return web.json_response({"error": "Bot/host is not an admin in that channel."}, status=400)
+
+        msg_bonus_cfg = body.get("messageBonus") or {}
+        if msg_bonus_cfg.get("enabled"):
+            msg_per = max(1, min(100, _safe_int(msg_bonus_cfg.get("messagesPerEntry"), 5)))
+            msg_max = max(1, min(5, _safe_int(msg_bonus_cfg.get("maxBonusEntries"), 3)))
+        else:
+            msg_per, msg_max = 0, 0
+
+        inv_bonus_cfg = body.get("inviteBonus") or {}
+        ref_max = max(0, min(20, _safe_int(inv_bonus_cfg.get("maxBonusEntries"), 0))) if inv_bonus_cfg.get("enabled") else 0
+
+        banner_bytes: bytes | None = None
+        banner_ext = "png"
+        raw_banner = body.get("bannerDataUrl")
+        if isinstance(raw_banner, str) and raw_banner.startswith("data:image/"):
+            import base64
+
+            header, _, b64_data = raw_banner.partition(",")
+            header_l = header.lower()
+            if "image/jpeg" in header_l or "image/jpg" in header_l:
+                banner_ext = "jpg"
+            elif "image/webp" in header_l:
+                banner_ext = "webp"
+            elif "image/png" in header_l:
+                banner_ext = "png"
+            else:
+                return web.json_response({"error": "Unsupported banner image format."}, status=400)
+            if ";base64" in header_l and b64_data:
+                try:
+                    decoded = base64.b64decode(b64_data, validate=True)
+                except Exception:
+                    return web.json_response({"error": "Invalid banner image data."}, status=400)
+                if len(decoded) > 5 * 1024 * 1024:
+                    return web.json_response({"error": "Banner image must be 5 MB or smaller."}, status=400)
+                banner_bytes = decoded
+
+        _prune_dm_preview_drafts()
+        token = secrets.token_hex(6)
+        primary = resolved_req[0]
+        extras = resolved_req[1:]
+        target_chat_title = str(body.get("groupTitle") or primary["title"])[:255]
+        host_name = str(body.get("hostHandle") or tg_user.get("first_name") or "").strip()[:64] or None
+        _DM_PREVIEW_DRAFTS[token] = {
+            "created_mono": time.monotonic(),
+            "user_id": user_id,
+            "target_group_id": target_group_id,
+            "target_chat_title": target_chat_title,
+            "prize": prize,
+            "winners": winners,
+            "duration_sec": duration_sec,
+            "note": note,
+            "host_name": host_name,
+            "min_messages": min_messages,
+            "msg_per": msg_per,
+            "msg_max": msg_max,
+            "ref_max": ref_max,
+            "primary": primary,
+            "extras": extras,
+            "bonus": resolved_bonus,
+            "cross_post": resolved_cross,
+            "banner_bytes": banner_bytes,
+            "banner_ext": banner_ext,
+        }
+
+        preview_drop = GiftAirdrop(
+            code="preview",
+            creator_id=user_id,
+            creator_username=tg_user.get("username"),
+            host_name=host_name,
+            gift_label=prize,
+            comment=note,
+            total_slots=winners,
+            duration_sec=duration_sec,
+            required_chat_id=int(primary["id"]),
+            required_chat_title=str(primary["title"]),
+            required_chat_url=primary.get("url"),
+            extra_required_chats=json.dumps(extras) if extras else None,
+            bonus_channels=json.dumps(resolved_bonus) if resolved_bonus else None,
+            min_messages=min_messages,
+            msg_bonus_per=msg_per,
+            msg_bonus_max=msg_max,
+            ref_bonus_max=ref_max,
+        )
+        all_dest_titles = [target_chat_title] + [x["title"] for x in resolved_cross]
+        preview_html = (
+            f"<i>Preview for {html.escape(', '.join(all_dest_titles))} — not launched yet</i>\n\n"
+            + _build_airdrop_card_fallback_html(preview_drop, me.username, is_preview=True)
+        )
+        try:
+            from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🎉 Enter the Giveaway", callback_data="ad:preview_entry")],
+                    [InlineKeyboardButton(text="🚀 Launch Giveaway in Group", callback_data=f"wadm:launch:{token}")],
+                    [InlineKeyboardButton(text="🗑 Discard Preview", callback_data=f"wadm:discard:{token}")],
+                ]
+            )
+            if banner_bytes:
+                await bot.send_photo(
+                    chat_id=user_id,
+                    photo=BufferedInputFile(banner_bytes, filename=f"preview.{banner_ext}"),
+                    caption=preview_html,
+                    reply_markup=kb,
+                )
+            else:
+                await bot.send_message(chat_id=user_id, text=preview_html, reply_markup=kb)
+        except TelegramAPIError:
+            _DM_PREVIEW_DRAFTS.pop(token, None)
+            return web.json_response(
+                {"error": "Open the bot DM and press /start first so the bot can message you the preview."},
+                status=400,
+            )
+
+        return web.json_response({"ok": True, "token": token})
+
     app.router.add_get("/api/bootstrap", api_bootstrap)
+    app.router.add_get("/api/chat-avatar/{chat_id}", api_chat_avatar)
     app.router.add_get("/api/eligibility/{code}.png", api_eligibility_png)
+    app.router.add_post("/api/groups/connect", api_connect_group)
+    app.router.add_post("/api/giveaways/preview-dm", api_preview_dm)
     app.router.add_post("/api/giveaways", api_create_giveaway)
     app.router.add_post("/api/giveaways/{code}/participate", api_participate)
 

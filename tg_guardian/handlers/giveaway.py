@@ -5797,3 +5797,153 @@ async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
     await message.reply_photo(
         photo=BufferedInputFile(png_bytes, filename=f"eligibility_{drop.code}.png"),
     )
+
+
+@router.callback_query(F.data.startswith("wadm:"))
+async def cb_webapp_dm_preview_action(callback: CallbackQuery, session: AsyncSession) -> None:
+    """Handles Launch / Discard buttons on giveaway previews sent from the Mini App to DM."""
+    raw = (callback.data or "").split(":", 2)
+    if len(raw) != 3:
+        await callback.answer("Invalid preview action.", show_alert=True)
+        return
+    _, action, token = raw
+    from webapp_api import consume_dm_preview_draft, peek_dm_preview_draft, post_webapp_giveaway_card
+
+    draft = peek_dm_preview_draft(token)
+    if draft is None:
+        await callback.answer("This preview expired. Send a new preview from the Mini App.", show_alert=True)
+        return
+    if int(draft.get("user_id", 0)) != callback.from_user.id:
+        await callback.answer("Only the host who created this preview can use it.", show_alert=True)
+        return
+
+    if action == "discard":
+        consume_dm_preview_draft(token)
+        with suppress(TelegramAPIError):
+            if callback.message:
+                await callback.message.delete()
+        await callback.answer("Preview discarded.")
+        return
+
+    if action != "launch":
+        await callback.answer("Unknown action.", show_alert=True)
+        return
+
+    draft = consume_dm_preview_draft(token)
+    if draft is None:
+        await callback.answer("Already launched or expired.", show_alert=True)
+        return
+
+    repo = GuardianRepository(session)
+    me = await callback.bot.get_me()
+    code = f"wa{secrets.token_hex(4)}"
+    duration_sec = int(draft["duration_sec"])
+    ends_at = datetime.now(timezone.utc) + timedelta(seconds=duration_sec)
+    primary = draft["primary"]
+    extras = draft["extras"]
+    resolved_bonus = draft["bonus"]
+    target_group_id = int(draft["target_group_id"])
+    target_chat_title = str(draft.get("target_chat_title") or primary["title"])[:255]
+
+    drop = await repo.create_gift_airdrop(
+        code=code,
+        creator_id=callback.from_user.id,
+        creator_username=callback.from_user.username,
+        host_name=draft.get("host_name"),
+        gift_id=None,
+        gift_label=draft["prize"],
+        gift_cost=0,
+        comment=draft["note"],
+        total_slots=int(draft["winners"]),
+        subtotal_stars=0,
+        fee_stars=0,
+        total_stars=0,
+        duration_sec=duration_sec,
+        ends_at=ends_at,
+        required_chat_id=int(primary["id"]),
+        required_chat_title=str(primary["title"]),
+        required_chat_url=primary.get("url"),
+        extra_required_chats=json.dumps(extras) if extras else None,
+        bonus_channels=json.dumps(resolved_bonus) if resolved_bonus else None,
+        min_messages=int(draft["min_messages"]),
+        msg_bonus_per=int(draft["msg_per"]),
+        msg_bonus_max=int(draft["msg_max"]),
+        ref_bonus_max=int(draft["ref_max"]),
+        is_custom_prize=True,
+    )
+    await session.commit()
+
+    try:
+        posted = await post_webapp_giveaway_card(
+            callback.bot,
+            drop,
+            chat_id=target_group_id,
+            bot_username=me.username,
+            banner_bytes=draft.get("banner_bytes"),
+            banner_ext=str(draft.get("banner_ext") or "png"),
+        )
+        await repo.set_airdrop_card_target(
+            drop.id,
+            card_chat_id=posted.chat.id,
+            card_message_id=posted.message_id,
+        )
+        await repo.upsert_airdrop_post_target(
+            drop.id,
+            posted.chat.id,
+            posted.message_id,
+            title=target_chat_title,
+        )
+        drop.card_chat_id = posted.chat.id
+        drop.card_message_id = posted.message_id
+        await session.commit()
+    except TelegramAPIError as exc:
+        await session.delete(drop)
+        await session.commit()
+        await callback.answer(
+            f"Could not post in {target_chat_title}. Check bot posting rights.",
+            show_alert=True,
+        )
+        logger.warning("DM draft launch failed in %s: %s", target_group_id, exc)
+        return
+
+    cross_dests = draft.get("cross_post") or []
+    posted_names = [target_chat_title]
+    for xdest in cross_dests:
+        try:
+            xposted = await post_webapp_giveaway_card(
+                callback.bot,
+                drop,
+                chat_id=int(xdest["id"]),
+                bot_username=me.username,
+                banner_bytes=draft.get("banner_bytes"),
+                banner_ext=str(draft.get("banner_ext") or "png"),
+            )
+            await repo.upsert_airdrop_post_target(
+                drop.id,
+                xposted.chat.id,
+                xposted.message_id,
+                title=str(xdest["title"])[:255],
+            )
+            posted_names.append(str(xdest["title"]))
+        except TelegramAPIError as exc:
+            logger.warning("DM draft cross-post failed in %s: %s", xdest.get("id"), exc)
+    if cross_dests:
+        await session.commit()
+
+    with suppress(TelegramAPIError):
+        if callback.message:
+            await callback.message.edit_reply_markup(reply_markup=None)
+    entry_link = (
+        f"\nEntry link: https://t.me/{html.escape(me.username)}?start=drop_{drop.code}"
+        if me.username
+        else ""
+    )
+    await callback.bot.send_message(
+        chat_id=callback.from_user.id,
+        text=(
+            f"🚀 <b>Giveaway Launched!</b>\n"
+            f"Posted to <b>{html.escape(', '.join(posted_names))}</b>.{entry_link}"
+        ),
+    )
+    await callback.answer("Giveaway launched!")
+
