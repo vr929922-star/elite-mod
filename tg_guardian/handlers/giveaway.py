@@ -1030,7 +1030,7 @@ def _giveaway_mode_keyboard(group_id: int) -> InlineKeyboardMarkup:
                     callback_data=f"sd:begin:{group_id}",
                 ),
                 InlineKeyboardButton(
-                    text="🎁 Gift Airdrop",
+                    text="🎁 Timed Giveaway",
                     callback_data="ad:start",
                 ),
             ],
@@ -2612,7 +2612,7 @@ def _airdrop_required_chat_prompt(wiz: dict[str, object]) -> tuple[str, InlineKe
     gift_label = html.escape(str(wiz.get("gift_label", "⭐ 250 Stars")))
     host_name = html.escape(str(wiz.get("host_name") or "Community Host"))
     text = (
-        f"📢 <b>Giveaway — Step 6/6: Hosting Channel / Group</b>\n"
+        f"📌 <b>Giveaway — Step 6/6: Hosting Channel / Group</b>\n"
         f"• <b>Winners:</b> {slots} random · <b>Duration:</b> {dur_label} · <b>Prize:</b> {gift_label}\n"
         f"• <b>Host:</b> {host_name}\n\n"
         f"Choose the channel or group where you're hosting this giveaway (users must join it to enter):\n\n"
@@ -2938,7 +2938,7 @@ async def _resolve_required_chat(
                 None,
                 None,
                 None,
-                f"⚠️ I need to be added in <b>{chat_label}</b> before you can host an airdrop there!",
+                f"⚠️ I need to be added in <b>{chat_label}</b> before you can host a giveaway there!",
             )
         if bot_status not in {"creator", "administrator"}:
             return (
@@ -3380,7 +3380,7 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         )
         note = await callback.bot.send_message(
             chat_id=callback.message.chat.id,
-            text="✅ Airdrop setup cancelled.",
+            text="✅ Giveaway setup cancelled.",
             reply_markup=ReplyKeyboardRemove(),
         )
         _schedule_delete_after(callback.bot, callback.message.chat.id, note.message_id)
@@ -3409,7 +3409,7 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
     if action == "step_slots":
         wiz["step"] = "slots"
         await callback.message.edit_text(
-            f"🎁 <b>Raffle Airdrop — Step 1/6: Number of Winners</b>\n"
+            f"🎁 <b>Giveaway — Step 1/6: Number of Winners</b>\n"
             f"<i>Tap a number below or type any number from 1 to {MAX_SENDGIFT_RECIPIENTS}:</i>",
             reply_markup=_airdrop_slots_keyboard(),
         )
@@ -4461,7 +4461,7 @@ async def _process_airdrop_entry(
     """Enters a user into a timed raffle airdrop with multi-chat Must-Join & referral bonus support."""
     clean_code = code.strip()
     if not clean_code:
-        return "not_found", "⚠️ This airdrop link is invalid.", None
+        return "not_found", "⚠️ This giveaway link is invalid.", None
 
     if referred_by and int(referred_by) > 0 and int(referred_by) != int(user_id):
         _PENDING_REFERRERS[(clean_code, int(user_id))] = int(referred_by)
@@ -4477,19 +4477,19 @@ async def _process_airdrop_entry(
         )
     drop = await repo.get_gift_airdrop_by_code(clean_code)
     if drop is None:
-        return "not_found", "⚠️ This airdrop is invalid or no longer exists.", None
+        return "not_found", "⚠️ This giveaway is invalid or no longer exists.", None
 
     existing = await repo.get_airdrop_claim(drop.id, user_id)
     if not drop.is_active:
         if existing is not None:
             return (
                 "ended",
-                f"🏁 This airdrop for <b>{html.escape(drop.gift_label)}</b> has ended! Check your DM for the winners list.",
+                f"🏁 This giveaway for <b>{html.escape(drop.gift_label)}</b> has ended! Check your DM for the winners list.",
                 None,
             )
         return (
             "ended",
-            f"🏁 This airdrop for <b>{html.escape(drop.gift_label)}</b> has already ended!",
+            f"🏁 This giveaway for <b>{html.escape(drop.gift_label)}</b> has already ended!",
             None,
         )
 
@@ -4497,7 +4497,7 @@ async def _process_airdrop_entry(
     if ends_utc and ends_utc <= datetime.now(timezone.utc):
         return (
             "ended",
-            "⏳ This airdrop just ended! Drawing winners now...",
+            "⏳ This giveaway just ended! Drawing winners now...",
             None,
         )
 
@@ -5444,13 +5444,13 @@ async def cb_airdrop_post_to_channel(callback: CallbackQuery, session: AsyncSess
     repo = GuardianRepository(session)
     drop = await repo.get_gift_airdrop_by_code(code)
     if drop is None:
-        await callback.answer("Airdrop not found.", show_alert=True)
+        await callback.answer("Giveaway not found.", show_alert=True)
         return
     if not drop.is_active:
-        await callback.answer("This airdrop has already ended.", show_alert=True)
+        await callback.answer("This giveaway has already ended.", show_alert=True)
         return
     if callback.from_user.id != drop.creator_id:
-        await callback.answer("Only the creator can post this airdrop.", show_alert=True)
+        await callback.answer("Only the creator can post this giveaway.", show_alert=True)
         return
 
     existing_posts = await repo.list_airdrop_post_targets(drop.id)
@@ -5497,8 +5497,8 @@ async def inline_airdrop_query(inline_query: InlineQuery, session: AsyncSession)
     card_text, markup = _build_airdrop_card(drop, claims, bot_username=bot_username)
     result = InlineQueryResultArticle(
         id=f"drop_{drop.code}",
-        title=f"🎁 Raffle Airdrop: {drop.total_slots}× {drop.gift_label}",
-        description=f"{_format_duration_label(drop.duration_sec)} random gift raffle — tap to post!",
+        title=f"🎁 Giveaway: {drop.total_slots}× {drop.gift_label}",
+        description=f"{_format_duration_label(drop.duration_sec)} random giveaway — tap to post!",
         input_message_content=InputTextMessageContent(
             message_text=card_text,
             parse_mode="HTML",
@@ -5710,12 +5710,12 @@ async def _trigger_airdrop_end_now(
 ) -> tuple[bool, str]:
     """Atomically closes an active airdrop and launches the winner draw immediately."""
     if drop.code in _DRAW_RUNNING_CODES:
-        return False, "⏳ That airdrop is already drawing winners right now!"
+        return False, "⏳ That giveaway is already drawing winners right now!"
     repo = GuardianRepository(session)
     closed = await repo.close_airdrop_for_draw(drop.id)
     await session.commit()
     if not closed:
-        return False, "🏁 That airdrop has already ended."
+        return False, "🏁 That giveaway has already ended."
     _AIRDROP_CLOSED_CODES.add(drop.code)
     _AIRDROP_LAST_CARD_REFRESH.pop(drop.code, None)
     _AIRDROP_LAST_RENDERED.pop(drop.code, None)
@@ -5723,7 +5723,7 @@ async def _trigger_airdrop_end_now(
     _track_bg_task(_run_airdrop_draw_job(bot, drop.id, drop.code), is_draw=True)
     return (
         True,
-        f"🏁 <b>Ending airdrop now!</b>\n\n"
+        f"🏁 <b>Ending giveaway now!</b>\n\n"
         f"• <b>Prize:</b> {drop.total_slots}× {html.escape(drop.gift_label)}\n"
         f"• <b>Entries:</b> {drop.claimed_slots}\n"
         f"• <b>Code:</b> <code>{html.escape(drop.code)}</code>\n\n"
@@ -5748,13 +5748,13 @@ async def cmd_endairdrop(message: Message, session: AsyncSession) -> None:
     if code_arg:
         drop = await repo.get_gift_airdrop_by_code(code_arg)
         if drop is None:
-            await message.reply(f"⚠️ No airdrop found with code <code>{html.escape(code_arg)}</code>.")
+            await message.reply(f"⚠️ No giveaway found with code <code>{html.escape(code_arg)}</code>.")
             return
         if drop.creator_id != user_id and not is_owner:
             await message.reply("🚫 Only the giveaway creator (or bot owner) can end this giveaway.")
             return
         if not drop.is_active:
-            await message.reply("🏁 That airdrop has already ended.")
+            await message.reply("🏁 That giveaway has already ended.")
             return
         _, resp_html = await _trigger_airdrop_end_now(message.bot, session, drop)
         await message.reply(resp_html)

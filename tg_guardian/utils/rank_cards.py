@@ -6,6 +6,7 @@ import logging
 import math
 import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Iterable
 
@@ -812,6 +813,48 @@ def render_daily_race_top10_png(
     )
 
 
+def _clean_leaderboard_name(
+    raw_first_name: str | None, username: str | None, user_id: int
+) -> tuple[str, str | None]:
+    """Sanitizes display names for leaderboard rendering without broken combining glyphs."""
+    uname = (username or "").strip().lstrip("@")
+    cleaned = _clean_text(raw_first_name, "")
+    # Remove isolated combining marks (e.g. ◌̈) that render as dotted circles in DejaVu
+    cleaned = "".join(
+        ch for ch in unicodedata.normalize("NFC", cleaned) if unicodedata.category(ch) != "Mn"
+    ).strip()
+    has_alnum = any(ch.isalnum() for ch in cleaned)
+    if not cleaned or not has_alnum:
+        if uname:
+            return f"@{uname}", None
+        return f"User {user_id}", None
+    return cleaned, (f"@{uname}" if uname else None)
+
+
+def _draw_ringed_avatar(
+    avatar_bytes: bytes | None,
+    display_name: str,
+    diameter: int,
+    ring_color: tuple[int, int, int, int],
+    ring_width: int = 3,
+) -> Image.Image:
+    total = diameter + ring_width * 2 + 4
+    scale = 2
+    st = total * scale
+    out = Image.new("RGBA", (st, st), (0, 0, 0, 0))
+    d = ImageDraw.Draw(out)
+    d.ellipse(
+        (2, 2, st - 3, st - 3),
+        outline=ring_color,
+        width=ring_width * scale,
+    )
+    out = out.resize((total, total), Image.Resampling.LANCZOS)
+    inner = _make_circular_avatar(avatar_bytes, display_name, diameter)
+    offset = (total - diameter) // 2
+    out.alpha_composite(inner, (offset, offset))
+    return out
+
+
 def render_group_leaderboard_png(
     *,
     group_title: str,
@@ -820,20 +863,337 @@ def render_group_leaderboard_png(
     entries: list[dict[str, object]],
     avatars: dict[int, bytes | None] | None = None,
 ) -> bytes:
-    """Renders the Top 10 Group Leaderboard PNG card in the dark burgundy glassmorphic theme."""
-    badge = f"{max(0, int(total_members)):,} ranked"
-    return _render_top10_board_png(
-        title_bold="Group",
-        title_muted="Leaderboard",
-        group_title=group_title,
-        group_username=group_username,
-        banner_title="Top 10 Most Active Chatters",
-        banner_badge=badge,
-        entries=entries,
-        avatars=avatars or {},
-        highlight_top_n=3,
-        empty_message="No group chat activity recorded yet.",
+    """Renders a sleek widescreen Top 10 Group Leaderboard PNG card (podium + 2-col table)."""
+    if Image is None:
+        raise RuntimeError("Pillow is required to render leaderboard cards")
+
+    avatars_map = avatars or {}
+    rows = entries[:10]
+    w = 1280
+    margin_x = 49
+    inner_w = w - margin_x * 2  # 1182
+    ranked_total = max(len(rows), max(0, int(total_members)))
+
+    if not rows:
+        h = 460
+        canvas = _new_burgundy_canvas(w, h)
+        _draw_header(
+            canvas,
+            "Group",
+            "Leaderboard",
+            group_username,
+            group_title,
+            margin_x=margin_x,
+            top_y=36,
+            logo_size=46,
+        )
+        _draw_rounded_card(canvas, (margin_x, 112, w - margin_x, h - 44), radius=28)
+        emblem = _draw_trophy_badge(86)
+        canvas.alpha_composite(emblem, (w // 2 - 43, 162))
+        draw = ImageDraw.Draw(canvas)
+        _draw_centered_text(
+            draw,
+            w / 2,
+            294,
+            "No group chat activity recorded yet.",
+            _font(30, bold=True),
+            TEXT_PRIMARY,
+        )
+        _draw_centered_text(
+            draw,
+            w / 2,
+            340,
+            "Start chatting in the group to climb the Top 10 leaderboard.",
+            _font(20, bold=False),
+            TEXT_MUTED,
+        )
+        out = io.BytesIO()
+        canvas.convert("RGB").save(out, format="PNG", optimize=True)
+        return out.getvalue()
+
+    top_three = rows[:3]
+    rest = rows[3:10]
+    max_msgs = max(1, int(rows[0].get("message_count") or 1))
+
+    # Layout heights
+    sub_y = 98
+    podium_top = 146
+    podium_h = 278
+    rest_top = podium_top + podium_h + 18
+    row_h = 64
+    panel_pad_y = 14
+    num_grid_rows = math.ceil(len(rest) / 2) if rest else 0
+    panel_h = (num_grid_rows * row_h + panel_pad_y * 2) if rest else 0
+    h = (rest_top + panel_h + 36) if rest else (podium_top + podium_h + 40)
+
+    canvas = _new_burgundy_canvas(w, h)
+    _draw_header(
+        canvas,
+        "Group",
+        "Leaderboard",
+        group_username,
+        group_title,
+        margin_x=margin_x,
+        top_y=34,
+        logo_size=46,
     )
+
+    # Clean sub-header line + ranked pill (replaces old clunky banner box)
+    draw = ImageDraw.Draw(canvas)
+    sub_font = _font(21, bold=False)
+    sub_lbl = "Top 10 Most Active Chatters"
+    draw.text((margin_x + 2, sub_y + 4), sub_lbl, font=sub_font, fill=TEXT_MUTED)
+    sw, _ = _text_size(draw, sub_lbl, sub_font)
+
+    pill_font = _font(17, bold=True)
+    ranked_txt = f"{ranked_total:,} ranked"
+    rw, _ = _text_size(draw, ranked_txt, pill_font)
+    pw, ph = rw + 26, 30
+    px = margin_x + sw + 18
+    py = sub_y + 2
+    pill_layer = Image.new("RGBA", (pw * 2, ph * 2), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(pill_layer)
+    pd.rounded_rectangle(
+        (0, 0, pw * 2 - 1, ph * 2 - 1),
+        radius=30,
+        fill=SOFT_PINK_BG,
+        outline=(255, 255, 255, 38),
+        width=2,
+    )
+    canvas.alpha_composite(pill_layer.resize((pw, ph), Image.Resampling.LANCZOS), (px, py))
+    draw = ImageDraw.Draw(canvas)
+    _draw_centered_text(draw, px + pw / 2, py + ph / 2, ranked_txt, pill_font, SOFT_PINK_TEXT)
+
+    # Right-aligned hint
+    hint_font = _font(18, bold=False)
+    hint_txt = "Top active members · Live message count"
+    hw, _ = _text_size(draw, hint_txt, hint_font)
+    draw.text((w - margin_x - hw, sub_y + 6), hint_txt, font=hint_font, fill=(176, 156, 166))
+
+    # --- TOP 3 PODIUM SECTION ---
+    podium_gap = 18
+    if len(top_three) == 1:
+        podium_slots = [(1, top_three[0], margin_x + (inner_w - 440) // 2, podium_top, 440, podium_h)]
+    elif len(top_three) == 2:
+        pw2 = (inner_w - podium_gap) // 2
+        podium_slots = [
+            (1, top_three[0], margin_x, podium_top, pw2, podium_h),
+            (2, top_three[1], margin_x + pw2 + podium_gap, podium_top + 12, pw2, podium_h - 12),
+        ]
+    else:
+        side_w = 362
+        center_w = inner_w - side_w * 2 - podium_gap * 2  # 422
+        podium_slots = [
+            (2, top_three[1], margin_x, podium_top + 18, side_w, podium_h - 18),
+            (1, top_three[0], margin_x + side_w + podium_gap, podium_top, center_w, podium_h),
+            (3, top_three[2], margin_x + side_w + center_w + podium_gap * 2, podium_top + 18, side_w, podium_h - 18),
+        ]
+
+    badge_font = _font(19, bold=True)
+    pod_name_font_1 = _font(26, bold=True)
+    pod_name_font_side = _font(23, bold=True)
+    pod_handle_font = _font(17, bold=False)
+    pod_num_font_1 = _font(36, bold=True)
+    pod_num_font_side = _font(30, bold=True)
+    pod_unit_font = _font(17, bold=False)
+
+    for rank_num, entry, cx, cy, cw, ch in podium_slots:
+        is_first = rank_num == 1
+        card_fill = (255, 255, 255, 24) if is_first else GLASS_FILL
+        card_border = (225, 29, 72, 130) if is_first else GLASS_BORDER
+        _draw_rounded_card(canvas, (cx, cy, cx + cw, cy + ch), radius=26, fill=card_fill, border=card_border)
+
+        uid = int(entry.get("user_id", 0))
+        raw_fn = str(entry.get("first_name") or "")
+        raw_un = str(entry.get("username") or "").strip().lstrip("@") or None
+        msg_count = int(entry.get("message_count") or 0)
+        disp_name, sub_handle = _clean_leaderboard_name(raw_fn, raw_un, uid)
+
+        # Rank pill in top-left + subtle top accent dot
+        if is_first:
+            rb = _make_crimson_gradient((78, 34), radius=17)
+            rd = ImageDraw.Draw(rb)
+            _draw_centered_text(rd, 39, 17, "#1", badge_font, TEXT_WHITE)
+        else:
+            rb = Image.new("RGBA", (68 * 2, 34 * 2), (0, 0, 0, 0))
+            rd = ImageDraw.Draw(rb)
+            rd.rounded_rectangle(
+                (0, 0, 135, 67),
+                radius=34,
+                fill=(255, 255, 255, 26),
+                outline=(255, 255, 255, 42),
+                width=2,
+            )
+            rb = rb.resize((68, 34), Image.Resampling.LANCZOS)
+            rd = ImageDraw.Draw(rb)
+            _draw_centered_text(rd, 34, 17, f"#{rank_num}", badge_font, TEXT_WHITE_SOFT)
+        canvas.alpha_composite(rb, (cx + 18, cy + 16))
+
+        # Ringed Avatar centered horizontally
+        av_dia = 86 if is_first else 74
+        ring_col = (
+            (*EMERALD, 235)
+            if is_first
+            else ((*ROSE_WARN, 200) if rank_num == 2 else (255, 255, 255, 110))
+        )
+        ringed_av = _draw_ringed_avatar(avatars_map.get(uid), disp_name, av_dia, ring_col, ring_width=3)
+        av_x = cx + (cw - ringed_av.width) // 2
+        av_y = cy + (22 if is_first else 20)
+        canvas.alpha_composite(ringed_av, (av_x, av_y))
+
+        draw = ImageDraw.Draw(canvas)
+        center_x = cx + cw / 2
+        n_font = pod_name_font_1 if is_first else pod_name_font_side
+        safe_n = _fit_text(draw, disp_name, n_font, cw - 44)
+        name_y = av_y + ringed_av.height + (22 if is_first else 18)
+        _draw_centered_text(draw, center_x, name_y, safe_n, n_font, TEXT_PRIMARY)
+
+        if sub_handle:
+            safe_h = _fit_text(draw, sub_handle, pod_handle_font, cw - 44)
+            _draw_centered_text(draw, center_x, name_y + 27, safe_h, pod_handle_font, TEXT_MUTED)
+
+        # Bottom message counter + proportional bar
+        cnt_str = f"{msg_count:,}"
+        unit_str = "msg" if msg_count == 1 else "msgs"
+        num_font = pod_num_font_1 if is_first else pod_num_font_side
+        nw, _ = _text_size(draw, cnt_str, num_font)
+        uw, _ = _text_size(draw, unit_str, pod_unit_font)
+        total_stat_w = nw + 8 + uw
+        stat_x = cx + (cw - total_stat_w) // 2
+        stat_y = cy + ch - (58 if is_first else 52)
+        draw.text(
+            (stat_x, stat_y),
+            cnt_str,
+            font=num_font,
+            fill=EMERALD if is_first else (ROSE_WARN if rank_num == 2 else TEXT_PRIMARY),
+        )
+        draw.text(
+            (stat_x + nw + 8, stat_y + (12 if is_first else 9)),
+            unit_str,
+            font=pod_unit_font,
+            fill=TEXT_MUTED,
+        )
+
+        # Sleek bottom progress bar inside podium card
+        bar_pad = 26
+        bar_w = cw - bar_pad * 2
+        bar_y = cy + ch - 18
+        draw.rounded_rectangle((cx + bar_pad, bar_y, cx + bar_pad + bar_w, bar_y + 5), radius=3, fill=(255, 255, 255, 22))
+        fill_w = max(18, int(bar_w * min(1.0, msg_count / max_msgs)))
+        bar_col = (*EMERALD, 235) if is_first else (*CRIMSON_TOP, 220)
+        draw.rounded_rectangle((cx + bar_pad, bar_y, cx + bar_pad + fill_w, bar_y + 5), radius=3, fill=bar_col)
+
+    # --- RANKS #4 TO #10 UNIFIED 2-COLUMN GLASS PANEL ---
+    if rest:
+        px1, py1, px2, py2 = margin_x, rest_top, w - margin_x, rest_top + panel_h
+        _draw_rounded_card(canvas, (px1, py1, px2, py2), radius=26, fill=GLASS_FILL_ALT, border=GLASS_BORDER)
+
+        col_w = inner_w // 2
+        mid_x = px1 + col_w
+        draw = ImageDraw.Draw(canvas)
+        # Hairline vertical center divider
+        draw.line((mid_x, py1 + 18, mid_x, py2 - 18), fill=(255, 255, 255, 20), width=1)
+
+        # Horizontal hairline dividers between grid rows
+        for r_idx in range(1, num_grid_rows):
+            div_y = py1 + panel_pad_y + r_idx * row_h
+            draw.line((px1 + 22, div_y, mid_x - 18, div_y), fill=(255, 255, 255, 16), width=1)
+            draw.line((mid_x + 18, div_y, px2 - 22, div_y), fill=(255, 255, 255, 16), width=1)
+
+        row_rank_font = _font(17, bold=True)
+        row_name_font = _font(20, bold=True)
+        row_handle_font = _font(15, bold=False)
+        row_cnt_font = _font(22, bold=True)
+        row_unit_font = _font(15, bold=False)
+
+        for idx_in_rest, entry in enumerate(rest):
+            rank_num = idx_in_rest + 4
+            col_idx = 0 if idx_in_rest < num_grid_rows else 1
+            row_idx = idx_in_rest if col_idx == 0 else (idx_in_rest - num_grid_rows)
+
+            cell_x = (px1 + 18) if col_idx == 0 else (mid_x + 18)
+            cell_w = col_w - 36
+            cell_y = py1 + panel_pad_y + row_idx * row_h
+
+            # Compact rank pill (#4..#10)
+            rb = Image.new("RGBA", (48 * 2, 32 * 2), (0, 0, 0, 0))
+            rd = ImageDraw.Draw(rb)
+            rd.rounded_rectangle(
+                (0, 0, 95, 63),
+                radius=20,
+                fill=SLATE_PILL_BG,
+                outline=(255, 255, 255, 28),
+                width=2,
+            )
+            rb = rb.resize((48, 32), Image.Resampling.LANCZOS)
+            rd = ImageDraw.Draw(rb)
+            _draw_centered_text(rd, 24, 16, f"#{rank_num}", row_rank_font, SLATE_PILL_TEXT)
+            canvas.alpha_composite(rb, (cell_x, cell_y + 16))
+
+            uid = int(entry.get("user_id", 0))
+            raw_fn = str(entry.get("first_name") or "")
+            raw_un = str(entry.get("username") or "").strip().lstrip("@") or None
+            msg_count = int(entry.get("message_count") or 0)
+            disp_name, sub_handle = _clean_leaderboard_name(raw_fn, raw_un, uid)
+
+            av = _make_circular_avatar(avatars_map.get(uid), disp_name, 42)
+            canvas.alpha_composite(av, (cell_x + 58, cell_y + 11))
+
+            draw = ImageDraw.Draw(canvas)
+            cnt_str = f"{msg_count:,}"
+            unit_str = "msg" if msg_count == 1 else "msgs"
+            uw, _ = _text_size(draw, unit_str, row_unit_font)
+            cw_num, _ = _text_size(draw, cnt_str, row_cnt_font)
+            right_edge = cell_x + cell_w - 6
+            num_x = right_edge - uw - 5 - cw_num
+
+            text_x = cell_x + 112
+            max_name_w = max(120, num_x - text_x - 16)
+            safe_n = _fit_text(draw, disp_name, row_name_font, max_name_w)
+            if sub_handle:
+                draw.text((text_x, cell_y + 10), safe_n, font=row_name_font, fill=TEXT_PRIMARY)
+                safe_h = _fit_text(draw, sub_handle, row_handle_font, max_name_w)
+                draw.text((text_x, cell_y + 35), safe_h, font=row_handle_font, fill=TEXT_MUTED)
+            else:
+                draw.text((text_x, cell_y + 20), safe_n, font=row_name_font, fill=TEXT_PRIMARY)
+
+            draw.text((right_edge - uw, cell_y + 19), unit_str, font=row_unit_font, fill=TEXT_MUTED)
+            draw.text((num_x, cell_y + 14), cnt_str, font=row_cnt_font, fill=TEXT_PRIMARY)
+
+            # Subtle mini bar under the count on the right
+            mini_bar_w = 88
+            mini_bx = right_edge - mini_bar_w
+            mini_by = cell_y + 46
+            draw.rounded_rectangle((mini_bx, mini_by, right_edge, mini_by + 4), radius=2, fill=(255, 255, 255, 18))
+            mini_fill = max(8, int(mini_bar_w * min(1.0, msg_count / max_msgs)))
+            draw.rounded_rectangle((right_edge - mini_fill, mini_by, right_edge, mini_by + 4), radius=2, fill=(*CRIMSON_TOP, 200))
+
+        # If odd count (like 7 remaining rows #4-#10 -> 4 left, 3 right), put clean footer callout in empty bottom-right slot
+        if len(rest) % 2 == 1:
+            empty_x = mid_x + 18
+            empty_w = col_w - 36
+            empty_y = py1 + panel_pad_y + (num_grid_rows - 1) * row_h
+            draw = ImageDraw.Draw(canvas)
+            _draw_centered_text(
+                draw,
+                empty_x + empty_w / 2,
+                empty_y + row_h / 2 - 8,
+                f"{ranked_total:,} total active chatters",
+                _font(17, bold=True),
+                TEXT_WHITE_SOFT,
+            )
+            _draw_centered_text(
+                draw,
+                empty_x + empty_w / 2,
+                empty_y + row_h / 2 + 14,
+                "Use /rank to check your personal standing",
+                _font(14, bold=False),
+                TEXT_MUTED,
+            )
+
+    out = io.BytesIO()
+    canvas.convert("RGB").save(out, format="PNG", optimize=True)
+    return out.getvalue()
 
 
 def _draw_star_badge(size: int = 66) -> Image.Image:
