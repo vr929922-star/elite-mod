@@ -26,7 +26,6 @@ import {
 } from '../../utils/eligibilityCardPng';
 import BotCommandsModal from './BotCommandsModal';
 import ChatAvatar from './ChatAvatar';
-import EligibilityModal from './EligibilityModal';
 import FloatingBubbleNav from './FloatingBubbleNav';
 import GiveawayPreviewModal from './GiveawayPreviewModal';
 import GiveawayWizardSheet from './GiveawayWizardSheet';
@@ -72,6 +71,10 @@ function formatTimeLeft(endsAt: number, now: number): string {
   return `${h}h ${m}m left`;
 }
 
+function isGiveawayActive(gw: WebAppGiveaway, now: number): boolean {
+  return gw.status === 'active' && gw.endsAt > now;
+}
+
 function getEligibilitySummary(gw: WebAppGiveaway) {
   const joinedReq = gw.requiredChannels.filter((ch) =>
     gw.userJoinedChannels.includes(ch.toLowerCase())
@@ -82,8 +85,13 @@ function getEligibilitySummary(gw: WebAppGiveaway) {
   const msgsReq = gw.minMessages;
   const msgsRemaining = Math.max(0, msgsReq - msgsDone);
   const msgsReady = msgsReq === 0 || msgsDone >= msgsReq;
+  const parts: number[] = [];
+  if (reqTotal > 0) parts.push(Math.min(1, joinedReq / reqTotal));
+  if (msgsReq > 0) parts.push(Math.min(1, msgsDone / msgsReq));
   const pct =
-    msgsReq === 0 ? 100 : Math.min(100, Math.round((msgsDone / msgsReq) * 100));
+    parts.length > 0
+      ? Math.round((parts.reduce((a, b) => a + b, 0) / parts.length) * 100)
+      : 100;
 
   const chBonus = gw.bonusChannels.filter((b) =>
     gw.userJoinedBonusChannels.includes(b.handle.toLowerCase())
@@ -165,7 +173,6 @@ export default function MiniApp() {
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [gwFilter, setGwFilter] = useState<'active' | 'ended'>('active');
   const [wizardMode, setWizardMode] = useState<GiveawayMode | null>(null);
-  const [eligibilityTargetId, setEligibilityTargetId] = useState<string | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{
     giveaway: WebAppGiveaway;
     justLaunched: boolean;
@@ -175,10 +182,8 @@ export default function MiniApp() {
   const [copiedRef, setCopiedRef] = useState(false);
   const [pngVersion, setPngVersion] = useState(0);
   const [statsBlobUrl, setStatsBlobUrl] = useState<string>('');
-  const [modalBlobUrl, setModalBlobUrl] = useState<string>('');
   const [logoImg, setLogoImg] = useState<HTMLImageElement | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const [busyCode, setBusyCode] = useState<string | null>(null);
   const [connectHandle, setConnectHandle] = useState<string>('');
   const [connectingChat, setConnectingChat] = useState<boolean>(false);
   const [now, setNow] = useState(Date.now());
@@ -234,18 +239,18 @@ export default function MiniApp() {
   }, []);
 
   const activeGiveaways = useMemo(
-    () => giveaways.filter((g) => g.status === 'active'),
-    [giveaways]
+    () => giveaways.filter((g) => isGiveawayActive(g, now)),
+    [giveaways, now]
   );
 
   const filteredGiveaways = useMemo(
     () =>
-      giveaways.filter(
-        (g) =>
-          g.status === gwFilter &&
-          (!selectedGroupId || g.groupId === selectedGroupId)
-      ),
-    [giveaways, gwFilter, selectedGroupId]
+      giveaways.filter((g) => {
+        const active = isGiveawayActive(g, now);
+        const matchesTab = gwFilter === 'active' ? active : !active;
+        return matchesTab && (!selectedGroupId || g.groupId === selectedGroupId);
+      }),
+    [giveaways, gwFilter, selectedGroupId, now]
   );
 
   const statsGiveaway = useMemo(() => {
@@ -290,31 +295,6 @@ export default function MiniApp() {
     };
   }, [initData, statsGiveaway, pngVersion]);
 
-  useEffect(() => {
-    if (!initData || !eligibilityTargetId) {
-      setModalBlobUrl('');
-      return;
-    }
-    let cancelled = false;
-    let objectUrl = '';
-    fetch(`/api/eligibility/${encodeURIComponent(eligibilityTargetId)}.png?v=${pngVersion}`, {
-      headers: { 'X-Telegram-Init-Data': initData },
-    })
-      .then((res) => (res.ok ? res.blob() : null))
-      .then((blob) => {
-        if (!blob || cancelled) return;
-        objectUrl = URL.createObjectURL(blob);
-        setModalBlobUrl(objectUrl);
-      })
-      .catch(() => {
-        if (!cancelled) setModalBlobUrl('');
-      });
-    return () => {
-      cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [initData, eligibilityTargetId, pngVersion]);
-
   const statsServerPngUrl = statsBlobUrl;
 
   const statsFallbackPngUrl = useMemo(() => {
@@ -345,10 +325,14 @@ export default function MiniApp() {
     });
   }, [statsGiveaway, statsSummary, profile, logoImg]);
 
-  const eligibilityTarget = useMemo(
-    () => giveaways.find((g) => g.id === eligibilityTargetId) || null,
-    [giveaways, eligibilityTargetId]
-  );
+  const openBotGiveaway = (code: string) => {
+    const url = `https://t.me/${botUsername}?start=drop_${encodeURIComponent(code)}`;
+    if (tg?.openTelegramLink) {
+      tg.openTelegramLink(url);
+    } else {
+      window.location.href = url;
+    }
+  };
 
   const openBotCommandHint = (mode: GiveawayMode) => {
     if (mode === 'giveaway') {
@@ -456,44 +440,6 @@ export default function MiniApp() {
       return null;
     } finally {
       setConnectingChat(false);
-    }
-  };
-
-  const handleParticipate = async (gw: WebAppGiveaway) => {
-    if (gw.userEntered) {
-      setEligibilityTargetId(gw.id);
-      return;
-    }
-    if (!initData) return;
-    setBusyCode(gw.id);
-    try {
-      const res = await fetch(`/api/giveaways/${encodeURIComponent(gw.id)}/participate`, {
-        method: 'POST',
-        headers: { 'X-Telegram-Init-Data': initData },
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        showToast(data.error || 'Not eligible yet');
-        setEligibilityTargetId(gw.id);
-        return;
-      }
-      setGiveaways((prev) =>
-        prev.map((g) =>
-          g.id === gw.id
-            ? {
-                ...g,
-                userEntered: true,
-                participants: typeof data.participants === 'number' ? data.participants : g.participants + 1,
-              }
-            : g
-        )
-      );
-      setProfile((prev) => (prev ? { ...prev, joinedCount: prev.joinedCount + 1 } : prev));
-      showToast(`Entered ${gw.prize}`);
-    } catch {
-      showToast('Network error entering giveaway');
-    } finally {
-      setBusyCode(null);
     }
   };
 
@@ -743,7 +689,9 @@ export default function MiniApp() {
                                 <p className="text-[14.5px] font-semibold text-white truncate">
                                   {group.title}
                                 </p>
-                                <p className="text-xs text-white/55">{group.role}</p>
+                                <p className="text-xs text-white/55 truncate font-mono">
+                                  {group.role} · ID {group.id}
+                                </p>
                               </div>
                             </div>
                             <ChevronRight className="w-4 h-4 text-white/50 shrink-0" />
@@ -764,7 +712,7 @@ export default function MiniApp() {
                           handleConnectGroup(connectHandle);
                         }
                       }}
-                      placeholder="Connect channel or group @handle"
+                      placeholder="Connect by Channel/Group ID (-100...) or @handle"
                       className="flex-1 h-11 px-3.5 rounded-2xl bg-black/35 border border-white/14 text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-rose-400"
                     />
                     <button
@@ -820,6 +768,7 @@ export default function MiniApp() {
                     <div className="space-y-3.5">
                       {filteredGiveaways.map((gw) => {
                         const summary = getEligibilitySummary(gw);
+                        const active = isGiveawayActive(gw, now);
                         return (
                           <article key={gw.id} className="glass-card rounded-3xl p-5 space-y-4">
                             <div className="flex items-start justify-between gap-4">
@@ -831,7 +780,7 @@ export default function MiniApp() {
                                 <h3 className="text-lg font-bold text-white truncate">{gw.prize}</h3>
                                 <p className="text-xs text-white/65">Hosted by {gw.hostHandle}</p>
                               </div>
-                              {gw.status === 'active' && (
+                              {active && (
                                 <MiniProgressRing pct={summary.pct} size={50} />
                               )}
                             </div>
@@ -854,7 +803,8 @@ export default function MiniApp() {
                               {gw.minMessages > 0 && (
                                 <p className="flex items-center justify-between gap-2 tabular-nums">
                                   <span>
-                                    • Send {gw.minMessages} messages in {gw.groupHandle || gw.groupTitle}
+                                    • Send {gw.minMessages} messages in{' '}
+                                    {gw.minMessagesChat || gw.groupHandle || gw.groupTitle}
                                   </span>
                                   <span
                                     className={
@@ -891,52 +841,19 @@ export default function MiniApp() {
                             <div className="flex items-center justify-between gap-2 text-xs text-white/60 tabular-nums pt-1 border-t border-white/10">
                               <span>{gw.participants} participants</span>
                               <span>
-                                {gw.status === 'ended' ? 'Completed' : formatTimeLeft(gw.endsAt, now)}
+                                {!active ? 'Completed' : formatTimeLeft(gw.endsAt, now)}
                               </span>
                             </div>
 
-                            {gw.status === 'active' && (
-                              <div className="flex flex-wrap items-center gap-2">
-                                <button
-                                  type="button"
-                                  disabled={busyCode === gw.id}
-                                  onClick={() => handleParticipate(gw)}
-                                  className={`flex-1 min-w-[140px] h-11 rounded-2xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-60 ${
-                                    gw.userEntered
-                                      ? 'bg-emerald-500/20 border border-emerald-400/35 text-emerald-100'
-                                      : summary.eligible
-                                        ? 'btn-crimson text-white'
-                                        : 'bg-white/8 border border-white/14 text-white/75 hover:bg-white/12'
-                                  }`}
-                                >
-                                  {gw.userEntered ? (
-                                    <>
-                                      <Check className="w-4 h-4" />
-                                      Entered (+{summary.totalBonus} bonus)
-                                    </>
-                                  ) : busyCode === gw.id ? (
-                                    'Checking...'
-                                  ) : summary.eligible ? (
-                                    'Participate'
-                                  ) : (
-                                    'Check eligibility'
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setPreviewTarget({ giveaway: gw, justLaunched: false })}
-                                  className="h-11 px-3.5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-xs font-medium text-white cursor-pointer whitespace-nowrap"
-                                >
-                                  Preview
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setEligibilityTargetId(gw.id)}
-                                  className="h-11 px-3.5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-xs font-medium text-white cursor-pointer whitespace-nowrap"
-                                >
-                                  Eligibility
-                                </button>
-                              </div>
+                            {active && (
+                              <button
+                                type="button"
+                                onClick={() => openBotGiveaway(gw.id)}
+                                className="w-full h-11 rounded-2xl btn-crimson text-xs font-semibold text-white flex items-center justify-center gap-2 cursor-pointer transition-all"
+                              >
+                                Join
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </button>
                             )}
                           </article>
                         );
@@ -1160,16 +1077,6 @@ export default function MiniApp() {
           onCreate={handleCreateGiveaway}
           onSendPreviewToDm={handleSendPreviewToDm}
           onConnectGroup={handleConnectGroup}
-        />
-      )}
-
-      {eligibilityTarget && profile && (
-        <EligibilityModal
-          giveaway={eligibilityTarget}
-          profile={profile}
-          serverPngUrl={modalBlobUrl || undefined}
-          onRefresh={fetchBootstrap}
-          onClose={() => setEligibilityTargetId(null)}
         />
       )}
 

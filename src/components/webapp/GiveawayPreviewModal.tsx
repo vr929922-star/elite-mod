@@ -96,7 +96,10 @@ export default function GiveawayPreviewModal({
                   {giveaway.minMessages > 0 && (
                     <p>
                       • Send <span className="font-semibold text-white tabular-nums">{giveaway.minMessages}</span>{' '}
-                      messages in <span className="text-rose-300">{giveaway.groupHandle}</span>
+                      messages in{' '}
+                      <span className="text-rose-300">
+                        {giveaway.minMessagesChat || giveaway.groupHandle}
+                      </span>
                     </p>
                   )}
                   <p>• Tap Participate</p>

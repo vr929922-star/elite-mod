@@ -8,11 +8,13 @@ export interface ManagedGroup {
   handle: string;
   initials: string;
   role: 'Owner' | 'Admin';
+  chatType?: 'group' | 'supergroup' | 'channel';
   botIsAdmin?: boolean;
   members: number;
 }
 
 export interface BonusChannelEntry {
+  id?: string;
   handle: string;
   entries: number;
 }
@@ -45,7 +47,10 @@ export interface WebAppGiveaway {
   bannerDataUrl?: string;
   // Mandatory entry gates
   requiredChannels: string[]; // up to 5
+  requiredChannelIds?: string[]; // permanent numeric chat IDs (-100...)
   minMessages: number; // 0 = disabled
+  minMessagesChat?: string; // group @handle or title where messages must be sent
+  minMessagesChatId?: string;
   crossPostChatIds?: string[]; // up to 4 extra dual-admin chats
   // Bonus entries
   bonusChannels: BonusChannelEntry[]; // up to 2 channels (+1 each)

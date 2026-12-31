@@ -76,7 +76,12 @@ function toLocalDateTimeInput(ms: number): string {
 }
 
 function normalizeHandle(raw: string): string {
-  const clean = raw.trim().replace(/^https?:\/\/t\.me\//i, '').replace(/^t\.me\//i, '').split(/[/?]/)[0].trim();
+  let clean = raw.trim().replace(/^https?:\/\/t\.me\//i, '').replace(/^t\.me\//i, '');
+  if (clean.startsWith('c/')) {
+    const inner = clean.slice(2).split(/[/?]/)[0].trim();
+    if (/^\d+$/.test(inner)) return `-100${inner}`;
+  }
+  clean = clean.split(/[/?]/)[0].trim();
   if (!clean) return '';
   if (/^-?\d+$/.test(clean)) return clean;
   return clean.startsWith('@') ? clean : `@${clean}`;
@@ -133,19 +138,29 @@ export default function GiveawayWizardSheet({
   const [crossPostOpen, setCrossPostOpen] = useState<boolean>(true);
   const [reqInput, setReqInput] = useState<string>('');
   const [requiredChannels, setRequiredChannels] = useState<string[]>(
-    selectedGroup ? [selectedGroup.handle] : []
+    selectedGroup ? [selectedGroup.id] : []
   );
   const [minMessages, setMinMessages] = useState<number>(initialMode === 'giveaway' ? 5 : 0);
+  const connectableMessageGroups = useMemo(
+    () => eligibleGroups.filter((g) => g.chatType !== 'channel'),
+    [eligibleGroups]
+  );
+  const [minMessagesChat, setMinMessagesChat] = useState<string>(() => {
+    if (selectedGroup && selectedGroup.chatType !== 'channel') {
+      return selectedGroup.id;
+    }
+    return eligibleGroups.find((g) => g.chatType !== 'channel')?.id || '';
+  });
 
-  // Bonus Entries (Step 3 for Giveaway)
+  // Bonus Entries (Step 3 for Giveaway — everything starts OFF so host chooses)
   const [bonusChInput, setBonusChInput] = useState<string>('');
   const [bonusChannels, setBonusChannels] = useState<BonusChannelEntry[]>([]);
-  const [msgBonusEnabled, setMsgBonusEnabled] = useState<boolean>(initialMode === 'giveaway');
+  const [msgBonusEnabled, setMsgBonusEnabled] = useState<boolean>(false);
   const [msgPerEntry, setMsgPerEntry] = useState<number>(5);
   const [msgMaxBonus, setMsgMaxBonus] = useState<number>(3);
-  const [invBonusEnabled, setInvBonusEnabled] = useState<boolean>(initialMode === 'giveaway');
+  const [invBonusEnabled, setInvBonusEnabled] = useState<boolean>(false);
   const [invMaxBonus, setInvMaxBonus] = useState<number>(5);
-  const [openBonusSection, setOpenBonusSection] = useState<'channels' | 'messages' | 'invites' | null>('channels');
+  const [openBonusSection, setOpenBonusSection] = useState<'channels' | 'messages' | 'invites' | null>(null);
   const [groupPickerOpen, setGroupPickerOpen] = useState<boolean>(false);
   const [connectInput, setConnectInput] = useState<string>('');
   const [connecting, setConnecting] = useState<boolean>(false);
@@ -158,45 +173,89 @@ export default function GiveawayWizardSheet({
   const totalSteps = mode === 'giveaway' ? 4 : 2;
   const isReviewStep = step === totalSteps;
 
+  const resolveRefToId = (rawRef: string): string => {
+    const norm = normalizeHandle(rawRef);
+    if (!norm) return '';
+    if (/^-?\d+$/.test(norm)) return norm;
+    const matched = groups.find(
+      (g) => g.id === norm || g.handle.toLowerCase() === norm.toLowerCase()
+    );
+    return matched ? matched.id : norm;
+  };
+
+  const formatChatDisplay = (rawRef: string): string => {
+    const matched = groups.find(
+      (g) => g.id === rawRef || g.handle.toLowerCase() === rawRef.toLowerCase()
+    );
+    if (matched) {
+      return matched.handle && matched.handle !== matched.id
+        ? `${matched.title} (${matched.handle})`
+        : `${matched.title} (ID ${matched.id})`;
+    }
+    return /^-?\d+$/.test(rawRef) ? `ID ${rawRef}` : rawRef;
+  };
+
   const handleAddRequiredChannel = () => {
     setErrorMsg('');
     const tokens = reqInput
       .split(/[\s,;]+/)
-      .map(normalizeHandle)
+      .map(resolveRefToId)
       .filter(Boolean);
     if (tokens.length === 0) return;
     const next = [...requiredChannels];
-    const seen = new Set(next.map((c) => c.toLowerCase()));
+    const seen = new Set(next.map((c) => resolveRefToId(c).toLowerCase()));
     for (const tok of tokens) {
       if (next.length >= MAX_REQUIRED_CHANNELS) break;
-      if (seen.has(tok.toLowerCase())) continue;
-      seen.add(tok.toLowerCase());
+      const key = tok.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
       next.push(tok);
     }
     setRequiredChannels(next);
     // Automatically strip any bonus channel that became a required gate
-    setBonusChannels((prev) => prev.filter((b) => !seen.has(b.handle.toLowerCase())));
+    setBonusChannels((prev) =>
+      prev.filter((b) => !seen.has(resolveRefToId(b.id || b.handle).toLowerCase()))
+    );
     setReqInput('');
+  };
+
+  const handleToggleQuickRequired = (gid: string) => {
+    setErrorMsg('');
+    const exists = requiredChannels.some((c) => resolveRefToId(c) === gid);
+    if (exists) {
+      setRequiredChannels((prev) => prev.filter((c) => resolveRefToId(c) !== gid));
+      return;
+    }
+    if (requiredChannels.length >= MAX_REQUIRED_CHANNELS) {
+      setErrorMsg(`Up to ${MAX_REQUIRED_CHANNELS} required channels or groups allowed.`);
+      return;
+    }
+    setRequiredChannels((prev) => [...prev, gid]);
+    setBonusChannels((prev) => prev.filter((b) => resolveRefToId(b.id || b.handle) !== gid));
   };
 
   const handleAddBonusChannel = () => {
     setErrorMsg('');
-    const norm = normalizeHandle(bonusChInput);
-    if (!norm) return;
+    const resolved = resolveRefToId(bonusChInput);
+    if (!resolved) return;
     if (bonusChannels.length >= MAX_BONUS_CHANNELS) {
       setErrorMsg(`Up to ${MAX_BONUS_CHANNELS} bonus channels allowed.`);
       return;
     }
-    const reqSet = new Set(requiredChannels.map((c) => c.toLowerCase()));
-    if (reqSet.has(norm.toLowerCase())) {
-      setErrorMsg(`${norm} is already a required Must-Join channel.`);
+    const reqSet = new Set(requiredChannels.map((c) => resolveRefToId(c).toLowerCase()));
+    if (reqSet.has(resolved.toLowerCase())) {
+      setErrorMsg(`${formatChatDisplay(resolved)} is already a required Must-Join channel.`);
       return;
     }
-    if (bonusChannels.some((b) => b.handle.toLowerCase() === norm.toLowerCase())) {
-      setErrorMsg(`${norm} is already added as a bonus channel.`);
+    if (
+      bonusChannels.some(
+        (b) => resolveRefToId(b.id || b.handle).toLowerCase() === resolved.toLowerCase()
+      )
+    ) {
+      setErrorMsg(`${formatChatDisplay(resolved)} is already added as a bonus channel.`);
       return;
     }
-    setBonusChannels([...bonusChannels, { handle: norm, entries: 1 }]);
+    setBonusChannels([...bonusChannels, { id: resolved, handle: formatChatDisplay(resolved), entries: 1 }]);
     setBonusChInput('');
   };
 
@@ -289,13 +348,13 @@ export default function GiveawayWizardSheet({
       }
     }
     if (mode === 'giveaway' && step === 2) {
-      // Auto-add any pending handle the user typed without pressing "Add"
+      // Auto-add any pending handle/ID the user typed without pressing "Add"
       let effectiveReq = requiredChannels;
       if (reqInput.trim()) {
-        const tokens = reqInput.split(/[\s,;]+/).map(normalizeHandle).filter(Boolean);
+        const tokens = reqInput.split(/[\s,;]+/).map(resolveRefToId).filter(Boolean);
         if (tokens.length > 0) {
           const next = [...requiredChannels];
-          const seen = new Set(next.map((c) => c.toLowerCase()));
+          const seen = new Set(next.map((c) => resolveRefToId(c).toLowerCase()));
           for (const tok of tokens) {
             if (next.length >= MAX_REQUIRED_CHANNELS) break;
             if (seen.has(tok.toLowerCase())) continue;
@@ -304,14 +363,50 @@ export default function GiveawayWizardSheet({
           }
           effectiveReq = next;
           setRequiredChannels(next);
-          setBonusChannels((prev) => prev.filter((b) => !seen.has(b.handle.toLowerCase())));
+          setBonusChannels((prev) =>
+            prev.filter((b) => !seen.has(resolveRefToId(b.id || b.handle).toLowerCase()))
+          );
           setReqInput('');
         }
       }
       if (effectiveReq.length === 0) {
-        setErrorMsg('Add at least one required channel or group.');
+        setErrorMsg('Add at least one required channel or group ID.');
         return;
       }
+      if (minMessages > 0) {
+        const msgChatRef = resolveRefToId(minMessagesChat);
+        if (!msgChatRef) {
+          setErrorMsg('Enter the group ID (-100...) or @group where participants must send messages (or set Required Messages to Off).');
+          return;
+        }
+        const isKnownChannel = groups.some(
+          (g) =>
+            g.chatType === 'channel' &&
+            (g.id === msgChatRef || g.handle.toLowerCase() === msgChatRef.toLowerCase())
+        );
+        if (isKnownChannel) {
+          setErrorMsg('Channels do not allow chatting. Pick a group chat for Required Messages.');
+          return;
+        }
+        setMinMessagesChat(msgChatRef);
+      }
+    }
+    if (mode === 'giveaway' && step === 3 && msgBonusEnabled && minMessages === 0) {
+      const msgChatRef = resolveRefToId(minMessagesChat);
+      if (!msgChatRef) {
+        setErrorMsg('Enter the group ID (-100...) or @group where participants earn Messages bonus.');
+        return;
+      }
+      const isKnownChannel = groups.some(
+        (g) =>
+          g.chatType === 'channel' &&
+          (g.id === msgChatRef || g.handle.toLowerCase() === msgChatRef.toLowerCase())
+      );
+      if (isKnownChannel) {
+        setErrorMsg('Channels do not allow chatting. Pick a group chat for Messages bonus.');
+        return;
+      }
+      setMinMessagesChat(msgChatRef);
     }
     if (step < totalSteps) {
       setStep((prev) => prev + 1);
@@ -343,19 +438,27 @@ export default function GiveawayWizardSheet({
       return null;
     }
     const finalDur = dur.sec;
-    const finalReq =
+    const finalReqRefs =
       mode === 'giveaway'
-        ? requiredChannels
-        : [selectedGroup.handle];
-    const reqSet = new Set(finalReq.map((c) => c.toLowerCase()));
+        ? requiredChannels.map(resolveRefToId)
+        : [selectedGroup.id];
+    const reqSet = new Set(finalReqRefs.map((c) => c.toLowerCase()));
     const cleanBonusCh =
       mode === 'giveaway'
-        ? bonusChannels.filter((b) => !reqSet.has(b.handle.toLowerCase())).slice(0, MAX_BONUS_CHANNELS)
+        ? bonusChannels
+            .filter((b) => !reqSet.has(resolveRefToId(b.id || b.handle).toLowerCase()))
+            .slice(0, MAX_BONUS_CHANNELS)
+            .map((b) => ({ ...b, id: resolveRefToId(b.id || b.handle) }))
         : [];
     const cleanCrossPost =
       mode === 'giveaway'
         ? crossPostIds.filter((id) => id !== selectedGroup.id).slice(0, MAX_CROSS_POST_CHATS)
         : [];
+    const resolvedMsgChatRef =
+      mode === 'giveaway' && (minMessages > 0 || msgBonusEnabled)
+        ? resolveRefToId(minMessagesChat) ||
+          (selectedGroup.chatType !== 'channel' ? selectedGroup.id : '')
+        : undefined;
     return {
       id: `gw-${now.toString(36)}`,
       mode,
@@ -372,8 +475,11 @@ export default function GiveawayWizardSheet({
       createdAt: now,
       status: 'active',
       bannerDataUrl,
-      requiredChannels: finalReq,
+      requiredChannels: finalReqRefs.map(formatChatDisplay),
+      requiredChannelIds: finalReqRefs,
       minMessages: mode === 'giveaway' ? Math.max(0, minMessages) : 0,
+      minMessagesChat: resolvedMsgChatRef ? formatChatDisplay(resolvedMsgChatRef) : undefined,
+      minMessagesChatId: resolvedMsgChatRef,
       bonusChannels: cleanBonusCh,
       messageBonus:
         mode === 'giveaway' && msgBonusEnabled
@@ -421,7 +527,10 @@ export default function GiveawayWizardSheet({
         setGroupId(added.id);
         setCrossPostIds((prev) => prev.filter((id) => id !== added.id));
         if (requiredChannels.length <= 1) {
-          setRequiredChannels([added.handle]);
+          setRequiredChannels([added.id]);
+        }
+        if (added.chatType !== 'channel' && !minMessagesChat.trim()) {
+          setMinMessagesChat(added.id);
         }
         setConnectInput('');
         setGroupPickerOpen(false);
@@ -576,7 +685,12 @@ export default function GiveawayWizardSheet({
                             setGroupId(g.id);
                             setCrossPostIds((prev) => prev.filter((id) => id !== g.id));
                             if (requiredChannels.length <= 1) {
-                              setRequiredChannels([g.handle]);
+                              setRequiredChannels([g.id]);
+                            }
+                            if (g.chatType !== 'channel') {
+                              setMinMessagesChat(g.id);
+                            } else if (resolveRefToId(minMessagesChat) === g.id) {
+                              setMinMessagesChat(connectableMessageGroups[0]?.id || '');
                             }
                             setGroupPickerOpen(false);
                           }}
@@ -596,8 +710,8 @@ export default function GiveawayWizardSheet({
                               <p className="text-sm font-semibold text-white truncate">
                                 {g.title}
                               </p>
-                              <p className="text-[11.5px] text-white/55 truncate">
-                                {g.handle} · {g.role}
+                              <p className="text-[11.5px] text-white/55 truncate font-mono">
+                                {g.role} · ID {g.id}
                               </p>
                             </div>
                           </div>
@@ -621,7 +735,7 @@ export default function GiveawayWizardSheet({
                               handleConnectInline();
                             }
                           }}
-                          placeholder="Add channel/group @handle"
+                          placeholder="Connect ID (-100...) or @handle"
                           className="flex-1 h-9 px-3 rounded-xl bg-black/40 border border-white/14 text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-rose-400"
                         />
                         <button
@@ -953,13 +1067,35 @@ export default function GiveawayWizardSheet({
                   <div>
                     <h3 className="text-sm font-semibold text-white">Must Join Channels</h3>
                     <p className="text-xs text-white/55">
-                      Up to {MAX_REQUIRED_CHANNELS} channels or groups required to enter
+                      Linked by permanent Channel ID so username changes stay safe ({MAX_REQUIRED_CHANNELS} max)
                     </p>
                   </div>
                   <span className="text-xs font-mono text-white/70 tabular-nums">
                     {requiredChannels.length}/{MAX_REQUIRED_CHANNELS}
                   </span>
                 </div>
+
+                {eligibleGroups.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {eligibleGroups.map((g) => {
+                      const active = requiredChannels.some((c) => resolveRefToId(c) === g.id);
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => handleToggleQuickRequired(g.id)}
+                          className={`h-8 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${
+                            active
+                              ? 'btn-crimson text-white border-transparent'
+                              : 'bg-black/30 border-white/14 text-white/75 hover:bg-white/10'
+                          }`}
+                        >
+                          {g.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 <div className="flex gap-2">
                   <input
@@ -972,7 +1108,7 @@ export default function GiveawayWizardSheet({
                         handleAddRequiredChannel();
                       }
                     }}
-                    placeholder="@channel1 @channel2"
+                    placeholder="Channel/Group ID (-100...) or @handle"
                     className="flex-1 h-11 px-4 rounded-xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
                   />
                   <button
@@ -989,14 +1125,23 @@ export default function GiveawayWizardSheet({
                   <div className="divide-y divide-white/10 pt-1">
                     {requiredChannels.map((ch) => (
                       <div key={ch} className="py-2 flex items-center justify-between gap-2">
-                        <span className="text-sm text-white font-medium truncate">{ch}</span>
+                        <div className="min-w-0">
+                          <p className="text-sm text-white font-medium truncate">
+                            {formatChatDisplay(ch)}
+                          </p>
+                          {/^-?\d+$/.test(resolveRefToId(ch)) && (
+                            <p className="text-[11px] font-mono text-white/45">
+                              ID {resolveRefToId(ch)}
+                            </p>
+                          )}
+                        </div>
                         <button
                           type="button"
                           onClick={() =>
                             setRequiredChannels((prev) => prev.filter((item) => item !== ch))
                           }
                           aria-label={`Remove ${ch}`}
-                          className="w-8 h-8 rounded-lg bg-white/8 hover:bg-rose-500/25 flex items-center justify-center text-white/70 hover:text-white cursor-pointer"
+                          className="w-8 h-8 rounded-lg bg-white/8 hover:bg-rose-500/25 flex items-center justify-center text-white/70 hover:text-white cursor-pointer shrink-0"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -1011,7 +1156,7 @@ export default function GiveawayWizardSheet({
                 <div>
                   <h3 className="text-sm font-semibold text-white">Required Messages</h3>
                   <p className="text-xs text-white/55">
-                    Participants must send this many messages in {selectedGroup?.handle || 'the group'} after joining to qualify (0 to turn off).
+                    Participants must complete these messages in the selected group chat before they can enter (0 to turn off).
                   </p>
                 </div>
 
@@ -1043,6 +1188,47 @@ export default function GiveawayWizardSheet({
                     className="w-24 h-10 px-3 rounded-xl bg-black/35 border border-white/14 text-sm text-white text-center font-mono tabular-nums focus:outline-none focus:border-rose-400"
                   />
                 </div>
+
+                {minMessages > 0 && (
+                  <div className="pt-2 border-t border-white/10 space-y-2">
+                    <div>
+                      <label className="block text-xs font-medium text-white/80">
+                        Group chat where messages must be sent
+                      </label>
+                      <p className="text-[11px] text-white/50">
+                        Enter a group ID (-100...) or @group where the bot is present (cannot be a channel).
+                      </p>
+                    </div>
+                    {connectableMessageGroups.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {connectableMessageGroups.map((g) => {
+                          const active = resolveRefToId(minMessagesChat) === g.id;
+                          return (
+                            <button
+                              key={g.id}
+                              type="button"
+                              onClick={() => setMinMessagesChat(g.id)}
+                              className={`h-8 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${
+                                active
+                                  ? 'btn-crimson text-white border-transparent'
+                                  : 'bg-black/30 border-white/14 text-white/75 hover:bg-white/10'
+                              }`}
+                            >
+                              {g.title}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <input
+                      type="text"
+                      value={minMessagesChat}
+                      onChange={(e) => setMinMessagesChat(e.target.value)}
+                      placeholder="Group ID (-100...) or @groupchat"
+                      className="w-full h-11 px-4 rounded-xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
+                    />
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -1087,7 +1273,7 @@ export default function GiveawayWizardSheet({
                             handleAddBonusChannel();
                           }
                         }}
-                        placeholder="@bonuschannel"
+                        placeholder="Channel/Group ID (-100...) or @channel"
                         className="flex-1 h-11 px-4 rounded-xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
                       />
                       <button
@@ -1100,19 +1286,19 @@ export default function GiveawayWizardSheet({
                       </button>
                     </div>
                     {bonusChannels.map((b) => (
-                      <div key={b.handle} className="flex items-center justify-between py-1">
-                        <span className="text-sm text-white">
+                      <div key={b.id || b.handle} className="flex items-center justify-between py-1">
+                        <span className="text-sm text-white truncate">
                           {b.handle} <span className="text-white/55 text-xs">· +1 entry</span>
                         </span>
                         <button
                           type="button"
                           onClick={() =>
                             setBonusChannels((prev) =>
-                              prev.filter((item) => item.handle !== b.handle)
+                              prev.filter((item) => (item.id || item.handle) !== (b.id || b.handle))
                             )
                           }
                           aria-label={`Remove ${b.handle}`}
-                          className="w-8 h-8 rounded-lg bg-white/8 hover:bg-rose-500/25 flex items-center justify-center text-white/70 cursor-pointer"
+                          className="w-8 h-8 rounded-lg bg-white/8 hover:bg-rose-500/25 flex items-center justify-center text-white/70 cursor-pointer shrink-0"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -1157,41 +1343,78 @@ export default function GiveawayWizardSheet({
                   </button>
                 </div>
                 {msgBonusEnabled && (
-                  <div className="px-4 pb-4 border-t border-white/10 pt-3 grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[11px] font-medium text-white/60 mb-1.5">
-                        Messages per entry
-                      </label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={100}
-                        value={msgPerEntry}
-                        onChange={(e) => setMsgPerEntry(Math.max(1, Number(e.target.value) || 1))}
-                        className="w-full h-11 px-3 rounded-xl bg-black/35 border border-white/14 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-rose-400"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-white/60 mb-1.5">
-                        Max bonus entries
-                      </label>
-                      <div className="grid grid-cols-2 gap-2">
-                        {[3, 5].map((cap) => (
-                          <button
-                            key={cap}
-                            type="button"
-                            onClick={() => setMsgMaxBonus(cap)}
-                            className={`h-11 rounded-xl text-xs font-semibold border cursor-pointer tabular-nums ${
-                              msgMaxBonus === cap
-                                ? 'btn-crimson text-white'
-                                : 'bg-black/30 border-white/12 text-white/75'
-                            }`}
-                          >
-                            +{cap}
-                          </button>
-                        ))}
+                  <div className="px-4 pb-4 border-t border-white/10 pt-3 space-y-3">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-white/60 mb-1.5">
+                          Messages per entry
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={msgPerEntry}
+                          onChange={(e) => setMsgPerEntry(Math.max(1, Number(e.target.value) || 1))}
+                          className="w-full h-11 px-3 rounded-xl bg-black/35 border border-white/14 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-rose-400"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-white/60 mb-1.5">
+                          Max bonus entries
+                        </label>
+                        <div className="grid grid-cols-2 gap-2">
+                          {[3, 5].map((cap) => (
+                            <button
+                              key={cap}
+                              type="button"
+                              onClick={() => setMsgMaxBonus(cap)}
+                              className={`h-11 rounded-xl text-xs font-semibold border cursor-pointer tabular-nums ${
+                                msgMaxBonus === cap
+                                  ? 'btn-crimson text-white'
+                                  : 'bg-black/30 border-white/12 text-white/75'
+                              }`}
+                            >
+                              +{cap}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
+                    {minMessages === 0 && (
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-medium text-white/65">
+                          Group chat for message bonus
+                        </label>
+                        {connectableMessageGroups.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {connectableMessageGroups.map((g) => {
+                              const active = resolveRefToId(minMessagesChat) === g.id;
+                              return (
+                                <button
+                                  key={g.id}
+                                  type="button"
+                                  onClick={() => setMinMessagesChat(g.id)}
+                                  className={`h-8 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${
+                                    active
+                                      ? 'btn-crimson text-white border-transparent'
+                                      : 'bg-black/30 border-white/14 text-white/75 hover:bg-white/10'
+                                  }`}
+                                >
+                                  {g.title}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                        <input
+                          type="text"
+                          value={minMessagesChat}
+                          onChange={(e) => setMinMessagesChat(e.target.value)}
+                          placeholder="Group ID (-100...) or @groupchat"
+                          className="w-full h-11 px-3 rounded-xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1283,13 +1506,17 @@ export default function GiveawayWizardSheet({
                       <p className="font-semibold text-white mb-1">To Participate:</p>
                       {requiredChannels.map((ch) => (
                         <p key={ch}>
-                          • Join <span className="text-rose-300">{ch}</span>
+                          • Join <span className="text-rose-300">{formatChatDisplay(ch)}</span>
                         </p>
                       ))}
                       {minMessages > 0 && (
                         <p>
                           • Send <span className="font-semibold text-white tabular-nums">{minMessages}</span> messages in{' '}
-                          <span className="text-rose-300">{selectedGroup?.handle || '@group'}</span>
+                          <span className="text-rose-300">
+                            {minMessagesChat.trim()
+                              ? formatChatDisplay(minMessagesChat)
+                              : selectedGroup?.handle || '@group'}
+                          </span>
                         </p>
                       )}
                       <p>• Tap Participate</p>

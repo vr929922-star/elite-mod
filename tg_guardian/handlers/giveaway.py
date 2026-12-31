@@ -468,6 +468,58 @@ def _parse_bonus_channels(raw: object) -> list[dict[str, object]]:
     return out
 
 
+_CHAT_META_CACHE: dict[int, tuple[float, dict[str, object]]] = {}
+_CHAT_META_TTL_SEC = 300.0
+
+
+def _apply_cached_chat_meta(chat_meta: dict[str, object]) -> dict[str, object]:
+    try:
+        cid = int(chat_meta["id"])
+    except (TypeError, ValueError, KeyError):
+        return chat_meta
+    cached = _CHAT_META_CACHE.get(cid)
+    if cached and (time.monotonic() - cached[0]) < _CHAT_META_TTL_SEC:
+        live = cached[1]
+        return {
+            **chat_meta,
+            "title": live.get("title") or chat_meta.get("title") or str(cid),
+            "url": live.get("url") or chat_meta.get("url"),
+        }
+    return chat_meta
+
+
+async def _refresh_drop_chat_metadata(bot: Bot, drop: GiftAirdrop) -> None:
+    """Refresh title & @username link from Telegram by numeric ID so renames never break links."""
+    cids: list[int] = []
+    if drop.required_chat_id is not None:
+        cids.append(int(drop.required_chat_id))
+    for item in _parse_extra_required_chats(getattr(drop, "extra_required_chats", None)):
+        cids.append(int(item["id"]))
+    for item in _parse_bonus_channels(getattr(drop, "bonus_channels", None)):
+        cids.append(int(item["id"]))
+    msg_cid = getattr(drop, "msg_chat_id", None)
+    if msg_cid is not None:
+        cids.append(int(msg_cid))
+
+    now_mono = time.monotonic()
+    for cid in dict.fromkeys(cids):
+        cached = _CHAT_META_CACHE.get(cid)
+        if cached and (now_mono - cached[0]) < _CHAT_META_TTL_SEC:
+            continue
+        try:
+            chat = await bot.get_chat(cid)
+            title = str(getattr(chat, "title", None) or cid)[:255]
+            uname = getattr(chat, "username", None)
+            url = f"https://t.me/{uname}" if uname else getattr(chat, "invite_link", None)
+            _CHAT_META_CACHE[cid] = (now_mono, {"title": title, "url": url})
+            if len(_CHAT_META_CACHE) > 400:
+                oldest = sorted(_CHAT_META_CACHE.items(), key=lambda kv: kv[1][0])[:100]
+                for k, _ in oldest:
+                    _CHAT_META_CACHE.pop(k, None)
+        except TelegramAPIError:
+            continue
+
+
 def _filter_bonus_channels(
     bonus_channels: list[dict[str, object]],
     required_ids: set[int],
@@ -477,10 +529,11 @@ def _filter_bonus_channels(
 
 def _get_drop_bonus_channels(drop: GiftAirdrop) -> list[dict[str, object]]:
     req_ids = {int(ch["id"]) for ch in _get_all_required_chats(drop)}
-    return _filter_bonus_channels(
+    filtered = _filter_bonus_channels(
         _parse_bonus_channels(getattr(drop, "bonus_channels", None)),
         req_ids,
     )
+    return [_apply_cached_chat_meta(ch) for ch in filtered]
 
 
 def _get_all_required_chats(drop: GiftAirdrop) -> list[dict[str, object]]:
@@ -490,18 +543,20 @@ def _get_all_required_chats(drop: GiftAirdrop) -> list[dict[str, object]]:
         cid = int(drop.required_chat_id)
         seen.add(cid)
         chats.append(
-            {
-                "id": cid,
-                "title": (drop.required_chat_title or str(cid)).strip()[:255],
-                "url": (drop.required_chat_url or "").strip() or None,
-            }
+            _apply_cached_chat_meta(
+                {
+                    "id": cid,
+                    "title": (drop.required_chat_title or str(cid)).strip()[:255],
+                    "url": (drop.required_chat_url or "").strip() or None,
+                }
+            )
         )
     for extra in _parse_extra_required_chats(getattr(drop, "extra_required_chats", None)):
         cid = int(extra["id"])
         if cid in seen:
             continue
         seen.add(cid)
-        chats.append(extra)
+        chats.append(_apply_cached_chat_meta(extra))
     return chats
 
 
@@ -537,9 +592,15 @@ def _extract_chat_refs_from_message(message: Message) -> list[int | str]:
             continue
         parsed: int | str | None = None
         if cand.startswith("https://t.me/") or cand.startswith("http://t.me/") or cand.startswith("t.me/"):
-            slug = cand.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
-            if slug and not slug.startswith("+") and not slug.startswith("joinchat") and "/" not in slug:
-                parsed = f"@{slug}"
+            rest = cand.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
+            if rest.startswith("c/"):
+                inner = rest[2:].split("/", 1)[0].strip()
+                if inner.isdigit():
+                    parsed = int(f"-100{inner}")
+            else:
+                slug = rest
+                if slug and not slug.startswith("+") and not slug.startswith("joinchat") and "/" not in slug:
+                    parsed = f"@{slug}"
         elif cand.startswith("@") and len(cand) > 1:
             parsed = cand
         elif cand.lstrip("-").isdigit():
@@ -4058,6 +4119,41 @@ async def _send_airdrop_card_message(
     )
 
 
+def _get_drop_msg_chat(drop: GiftAirdrop) -> tuple[int | None, str, str | None]:
+    msg_cid = getattr(drop, "msg_chat_id", None)
+    if msg_cid:
+        meta = _apply_cached_chat_meta(
+            {
+                "id": int(msg_cid),
+                "title": str(
+                    getattr(drop, "msg_chat_title", None)
+                    or drop.required_chat_title
+                    or f"Chat {msg_cid}"
+                ),
+                "url": getattr(drop, "msg_chat_url", None),
+            }
+        )
+        return int(msg_cid), str(meta["title"]), meta.get("url")  # type: ignore[return-value]
+    fallback_cid = getattr(drop, "card_chat_id", None) or drop.required_chat_id
+    if not fallback_cid:
+        return None, str(drop.required_chat_title or "the group"), drop.required_chat_url
+    meta = _apply_cached_chat_meta(
+        {
+            "id": int(fallback_cid),
+            "title": str(drop.required_chat_title or "the group"),
+            "url": drop.required_chat_url,
+        }
+    )
+    return int(fallback_cid), str(meta["title"]), meta.get("url")  # type: ignore[return-value]
+
+
+def _format_msg_chat_ref(drop: GiftAirdrop) -> str:
+    msg_cid, title, url = _get_drop_msg_chat(drop)
+    if msg_cid is None:
+        return "the group"
+    return _format_single_chat_ref({"id": msg_cid, "title": title, "url": url})
+
+
 def _build_airdrop_card(
     drop: GiftAirdrop,
     claims: list[GiftAirdropClaim],
@@ -4084,8 +4180,7 @@ def _build_airdrop_card(
 
     min_msgs = max(0, int(getattr(drop, "min_messages", 0) or 0))
     if min_msgs > 0:
-        primary_chats = _get_all_required_chats(drop)
-        target_ref = _format_single_chat_ref(primary_chats[0]) if primary_chats else "the group"
+        target_ref = _format_msg_chat_ref(drop)
         cond_html = f"{cond_html}\n• Send {min_msgs} messages in {target_ref}"
 
     ref_max = max(0, int(getattr(drop, "ref_bonus_max", 0) or 0))
@@ -4406,14 +4501,16 @@ async def _process_airdrop_entry(
             None,
         )
 
+    await _refresh_drop_chat_metadata(bot, drop)
     bot_username = await _get_bot_username(bot)
     time_left = _format_tg_time_relative(drop.ends_at)
     bchans = _get_drop_bonus_channels(drop)
     min_msgs = max(0, int(getattr(drop, "min_messages", 0) or 0))
     msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
     msg_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
+    msg_cid, msg_ctitle, msg_curl = _get_drop_msg_chat(drop)
     user_msgs = (
-        await repo.get_user_airdrop_message_count(drop.required_chat_id, drop.code, user_id)
+        await repo.get_user_airdrop_message_count(msg_cid, drop.code, user_id)
         if (min_msgs > 0 or (msg_max > 0 and msg_per > 0))
         else 0
     )
@@ -4483,13 +4580,21 @@ async def _process_airdrop_entry(
 
     if min_msgs > 0 and user_msgs < min_msgs:
         remaining = min_msgs - user_msgs
-        chat_title = html.escape(str(drop.required_chat_title or "the group"))
+        chat_title = html.escape(msg_ctitle)
+        msg_buttons: list[list[InlineKeyboardButton]] = []
+        if msg_curl and (msg_curl.startswith("https://") or msg_curl.startswith("http://")):
+            msg_buttons.append(
+                [InlineKeyboardButton(text=f"💬 Open {msg_ctitle[:28]}", url=msg_curl)]
+            )
+        msg_buttons.append(
+            [InlineKeyboardButton(text="🔄 Check Messages & Enter", callback_data=f"adclaim:{drop.code}")]
+        )
         return (
             "messages_required",
             f"⚠️ You need <b>{remaining} more message{'s' if remaining != 1 else ''}</b> in <b>{chat_title}</b> "
             f"(<b>{user_msgs}/{min_msgs}</b> completed) before entering.\n"
-            f"<i>Use <code>/eligibility</code> to view your progress card.</i>",
-            None,
+            f"<i>Send the messages in {chat_title}, then tap <b>🔄 Check Messages &amp; Enter</b>.</i>",
+            InlineKeyboardMarkup(inline_keyboard=msg_buttons),
         )
 
     verified_ch_bonus = 0
@@ -4739,6 +4844,7 @@ async def _edit_airdrop_card_target(
     bot_username: str | None,
     extra_targets: list[tuple[int, int]] | None = None,
 ) -> None:
+    await _refresh_drop_chat_metadata(bot, drop)
     text, markup = _build_airdrop_card(drop, [], bot_username=bot_username)
     if _AIRDROP_LAST_RENDERED.get(drop.code) == text:
         return
@@ -4936,7 +5042,13 @@ async def cb_airdrop_claim(callback: CallbackQuery, session: AsyncSession) -> No
         fallback_inline_id=callback.inline_message_id,
     )
     plain = re.sub(r"<[^>]+>", "", html.unescape(msg_html))
-    if status == "join_required" and callback.from_user:
+    is_private = bool(callback.message and callback.message.chat.type == "private")
+    if is_private and callback.message and status in {"ok", "already_entered", "messages_required"}:
+        try:
+            await callback.message.edit_text(msg_html, reply_markup=markup)
+        except TelegramAPIError:
+            pass
+    elif status in {"join_required", "messages_required"} and callback.from_user:
         try:
             await callback.bot.send_message(
                 chat_id=callback.from_user.id,
@@ -5778,6 +5890,7 @@ async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
         )
         return
 
+    await _refresh_drop_chat_metadata(message.bot, drop)
     all_chats = _get_all_required_chats(drop)
     joined_req = 0
     for ch in all_chats:
@@ -5790,7 +5903,7 @@ async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
         if await _check_user_joined_chat(message.bot, int(bch["id"]), user.id):
             ch_bonus += 1
 
-    msg_chat_id = drop.required_chat_id or getattr(drop, "card_chat_id", None)
+    msg_chat_id, msg_ctitle, _ = _get_drop_msg_chat(drop)
     msgs_done = await repo.get_user_airdrop_message_count(msg_chat_id, drop.code, user.id)
     msgs_req = max(0, int(getattr(drop, "min_messages", 0) or 0))
     msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
@@ -5893,6 +6006,9 @@ async def cb_webapp_dm_preview_action(callback: CallbackQuery, session: AsyncSes
         extra_required_chats=json.dumps(extras) if extras else None,
         bonus_channels=json.dumps(resolved_bonus) if resolved_bonus else None,
         min_messages=int(draft["min_messages"]),
+        msg_chat_id=draft.get("msg_chat_id"),
+        msg_chat_title=draft.get("msg_chat_title"),
+        msg_chat_url=draft.get("msg_chat_url"),
         msg_bonus_per=int(draft["msg_per"]),
         msg_bonus_max=int(draft["msg_max"]),
         ref_bonus_max=int(draft["ref_max"]),

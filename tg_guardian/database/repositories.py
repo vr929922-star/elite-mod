@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -428,6 +428,9 @@ class GuardianRepository:
         extra_required_chats: str | None = None,
         bonus_channels: str | None = None,
         min_messages: int = 0,
+        msg_chat_id: int | None = None,
+        msg_chat_title: str | None = None,
+        msg_chat_url: str | None = None,
         msg_bonus_per: int = 0,
         msg_bonus_max: int = 0,
         ref_bonus_max: int = 0,
@@ -461,6 +464,9 @@ class GuardianRepository:
             extra_required_chats=extra_required_chats,
             bonus_channels=bonus_channels,
             min_messages=max(0, int(min_messages)),
+            msg_chat_id=msg_chat_id,
+            msg_chat_title=msg_chat_title[:255] if msg_chat_title else None,
+            msg_chat_url=msg_chat_url[:255] if msg_chat_url else None,
             msg_bonus_per=max(0, int(msg_bonus_per)),
             msg_bonus_max=max(0, min(5, int(msg_bonus_max))),
             ref_bonus_max=max(0, int(ref_bonus_max)),
@@ -1150,18 +1156,38 @@ class GuardianRepository:
     async def list_active_airdrops_for_group_messages(
         self, group_id: int
     ) -> list[GiftAirdrop]:
+        gid = int(group_id)
+        now = datetime.now(timezone.utc)
         stmt = select(GiftAirdrop).where(
             GiftAirdrop.is_active.is_(True),
-            GiftAirdrop.required_chat_id == int(group_id),
+            or_(
+                GiftAirdrop.msg_chat_id == gid,
+                and_(
+                    GiftAirdrop.msg_chat_id.is_(None),
+                    or_(
+                        GiftAirdrop.required_chat_id == gid,
+                        GiftAirdrop.card_chat_id == gid,
+                    ),
+                ),
+            ),
         )
         res = await self.session.execute(stmt)
         drops = list(res.scalars().all())
-        return [
-            d
-            for d in drops
-            if int(getattr(d, "min_messages", 0) or 0) > 0
-            or int(getattr(d, "msg_bonus_max", 0) or 0) > 0
-        ]
+        active: list[GiftAirdrop] = []
+        for d in drops:
+            if (
+                int(getattr(d, "min_messages", 0) or 0) <= 0
+                and int(getattr(d, "msg_bonus_max", 0) or 0) <= 0
+            ):
+                continue
+            ends_at = getattr(d, "ends_at", None)
+            if ends_at is not None:
+                if ends_at.tzinfo is None:
+                    ends_at = ends_at.replace(tzinfo=timezone.utc)
+                if ends_at <= now:
+                    continue
+            active.append(d)
+        return active
 
     async def get_latest_active_airdrop_for_chat(
         self, group_id: int
@@ -1205,6 +1231,8 @@ class GuardianRepository:
                 if ends_at <= now:
                     continue
             if int(drop.required_chat_id or 0) == gid:
+                return drop
+            if int(getattr(drop, "msg_chat_id", 0) or 0) == gid:
                 return drop
             if int(getattr(drop, "card_chat_id", 0) or 0) == gid:
                 return drop

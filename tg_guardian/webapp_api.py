@@ -40,6 +40,8 @@ _DM_PREVIEW_TTL_SEC = 7200.0
 _DM_PREVIEW_DRAFTS: dict[str, dict[str, Any]] = {}
 _CHAT_AVATAR_CACHE: dict[int, tuple[float, bytes | None]] = {}
 _CHAT_AVATAR_TTL_SEC = 600.0
+_LIVE_CHAT_META_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_LIVE_CHAT_META_TTL_SEC = 300.0
 
 
 def _prune_dm_preview_drafts() -> None:
@@ -124,6 +126,10 @@ def _normalize_handle_ref(raw: str) -> str:
         if txt.lower().startswith(prefix):
             txt = txt[len(prefix) :]
             break
+    if txt.startswith("c/"):
+        inner_id = txt[2:].split("?", 1)[0].split("/", 1)[0].strip()
+        if inner_id.isdigit():
+            return f"-100{inner_id}"
     txt = txt.split("?", 1)[0].split("/", 1)[0].strip()
     if not txt:
         return ""
@@ -242,6 +248,99 @@ def _get_bonus_channels(drop: GiftAirdrop) -> list[dict[str, Any]]:
     return out[:_MAX_BONUS_CHANNELS]
 
 
+def _get_msg_chat_info(drop: GiftAirdrop) -> tuple[int | None, str, str]:
+    msg_cid = getattr(drop, "msg_chat_id", None)
+    if msg_cid:
+        title = str(
+            getattr(drop, "msg_chat_title", None)
+            or drop.required_chat_title
+            or f"Chat {msg_cid}"
+        )
+        url = str(getattr(drop, "msg_chat_url", None) or "")
+        handle = _chat_handle_display({"id": int(msg_cid), "title": title, "url": url})
+        return int(msg_cid), title, handle
+    fallback_cid = drop.card_chat_id or drop.required_chat_id
+    if not fallback_cid:
+        return None, "the group", "the group"
+    title = str(drop.required_chat_title or f"Chat {fallback_cid}")
+    url = str(drop.required_chat_url or "")
+    handle = _chat_handle_display({"id": int(fallback_cid), "title": title, "url": url})
+    return int(fallback_cid), title, handle
+
+
+async def _resolve_msg_chat_for_giveaway(
+    bot: Bot,
+    me_id: int,
+    raw_ref: Any,
+    target_group_id: int,
+    *,
+    required: bool,
+) -> tuple[dict[str, Any] | None, str | None]:
+    ref = _normalize_handle_ref(str(raw_ref or ""))
+    if not ref:
+        if not required:
+            return None, None
+        ref = str(target_group_id)
+    try:
+        chat = await bot.get_chat(ref)
+    except TelegramAPIError:
+        if not required and not str(raw_ref or "").strip():
+            return None, None
+        return None, f"Could not access {ref}. Add the bot to that group first."
+
+    chat_type = getattr(chat, "type", None)
+    if chat_type == "channel":
+        if not required and not str(raw_ref or "").strip():
+            return None, None
+        return (
+            None,
+            f"{ref} is a channel where members cannot send messages. Pick a group chat for Required Messages.",
+        )
+    if chat_type not in {"group", "supergroup"}:
+        return None, f"{ref} must be a Telegram group chat for Required Messages."
+
+    cid = int(chat.id)
+    try:
+        member = await bot.get_chat_member(cid, me_id)
+        status = getattr(member, "status", None)
+        if status in {"left", "kicked"}:
+            return None, f"Add the bot to {ref} first so it can count messages."
+    except TelegramAPIError:
+        return None, f"Add the bot to {ref} first so it can count messages."
+
+    uname = getattr(chat, "username", None)
+    url = f"https://t.me/{uname}" if uname else getattr(chat, "invite_link", None)
+    title = str(getattr(chat, "title", None) or ref)[:255]
+    return {"id": cid, "title": title, "url": url}, None
+
+
+async def _hydrate_chat_meta_by_id(bot: Bot, item: dict[str, Any]) -> dict[str, Any]:
+    """Always resolve live title & @username from Telegram by permanent numeric chat ID."""
+    try:
+        cid = int(item["id"])
+    except (TypeError, ValueError, KeyError):
+        return item
+    now_mono = time.monotonic()
+    cached = _LIVE_CHAT_META_CACHE.get(cid)
+    if cached and (now_mono - cached[0]) < _LIVE_CHAT_META_TTL_SEC:
+        meta = cached[1]
+        return {**item, "title": meta["title"], "url": meta["url"] or item.get("url")}
+    try:
+        chat = await bot.get_chat(cid)
+        title = str(getattr(chat, "title", None) or item.get("title") or cid)[:255]
+        uname = getattr(chat, "username", None)
+        url = f"https://t.me/{uname}" if uname else (getattr(chat, "invite_link", None) or item.get("url"))
+        meta = {"title": title, "url": url}
+        _LIVE_CHAT_META_CACHE[cid] = (now_mono, meta)
+        if len(_LIVE_CHAT_META_CACHE) > 400:
+            oldest = sorted(_LIVE_CHAT_META_CACHE.items(), key=lambda kv: kv[1][0])[:100]
+            for k, _ in oldest:
+                _LIVE_CHAT_META_CACHE.pop(k, None)
+        return {**item, "title": title, "url": url}
+    except TelegramAPIError:
+        return item
+
+
 def _chat_handle_display(item: dict[str, Any]) -> str:
     url = str(item.get("url") or "")
     if "t.me/" in url and "/+" not in url and "joinchat" not in url:
@@ -249,6 +348,14 @@ def _chat_handle_display(item: dict[str, Any]) -> str:
         if slug:
             return f"@{slug}"
     return str(item.get("title") or item.get("id") or "Channel")
+
+
+def _normalize_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 async def _serialize_giveaway(
@@ -260,8 +367,10 @@ async def _serialize_giveaway(
     *,
     member_cache: dict[int, bool] | None = None,
 ) -> dict[str, Any]:
-    req_chats = _get_all_required_chats(drop)
-    bonus_chats = _get_bonus_channels(drop)
+    raw_req_chats = _get_all_required_chats(drop)
+    raw_bonus_chats = _get_bonus_channels(drop)
+    req_chats = [await _hydrate_chat_meta_by_id(bot, ch) for ch in raw_req_chats]
+    bonus_chats = [await _hydrate_chat_meta_by_id(bot, bch) for bch in raw_bonus_chats]
 
     async def _check_member(cid: int) -> bool:
         if member_cache is not None and cid in member_cache:
@@ -271,21 +380,36 @@ async def _serialize_giveaway(
             member_cache[cid] = ok
         return ok
 
+    now_utc = datetime.now(timezone.utc)
+    ends_utc = _normalize_utc(drop.ends_at)
+    created_utc = _normalize_utc(drop.created_at)
+    is_actually_active = bool(drop.is_active) and (ends_utc is None or ends_utc > now_utc)
+
     joined_handles: list[str] = []
-    if drop.is_active:
+    if is_actually_active:
         for ch in req_chats:
             if await _check_member(int(ch["id"])):
                 joined_handles.append(_chat_handle_display(ch).lower())
 
     joined_bonus_handles: list[str] = []
-    if drop.is_active:
+    if is_actually_active:
         for bch in bonus_chats:
             if await _check_member(int(bch["id"])):
                 joined_bonus_handles.append(_chat_handle_display(bch).lower())
 
     msgs_done = 0
-    msg_chat_id = int(drop.card_chat_id or drop.required_chat_id or 0)
+    msg_chat_id, msg_chat_title, msg_chat_handle = _get_msg_chat_info(drop)
     if msg_chat_id:
+        live_msg_meta = await _hydrate_chat_meta_by_id(
+            bot,
+            {
+                "id": msg_chat_id,
+                "title": msg_chat_title,
+                "url": getattr(drop, "msg_chat_url", None) or drop.required_chat_url,
+            },
+        )
+        msg_chat_title = str(live_msg_meta.get("title") or msg_chat_title)
+        msg_chat_handle = _chat_handle_display(live_msg_meta)
         msgs_done = await repo.get_user_airdrop_message_count(
             msg_chat_id, drop.code, user_id
         )
@@ -298,12 +422,17 @@ async def _serialize_giveaway(
     ref_max = max(0, int(getattr(drop, "ref_bonus_max", 0) or 0))
 
     gid = int(drop.required_chat_id or 0)
+    primary_req = req_chats[0] if req_chats else None
     guname = group_username_map.get(gid)
-    group_handle = f"@{guname.lstrip('@')}" if guname else (req_handles[0] if req_handles else "")
-    ends_at_ms = int(drop.ends_at.timestamp() * 1000) if drop.ends_at else int(time.time() * 1000)
-    created_at_ms = (
-        int(drop.created_at.timestamp() * 1000) if drop.created_at else int(time.time() * 1000)
-    )
+    if primary_req:
+        primary_disp = _chat_handle_display(primary_req)
+        group_handle = primary_disp if primary_disp.startswith("@") else (f"@{guname.lstrip('@')}" if guname else primary_disp)
+        group_title = str(primary_req.get("title") or drop.required_chat_title or "Giveaway")
+    else:
+        group_handle = f"@{guname.lstrip('@')}" if guname else ""
+        group_title = str(drop.required_chat_title or "Giveaway")
+    ends_at_ms = int(ends_utc.timestamp() * 1000) if ends_utc else int(time.time() * 1000)
+    created_at_ms = int(created_utc.timestamp() * 1000) if created_utc else int(time.time() * 1000)
     host_display = (
         f"@{drop.creator_username.lstrip('@')}"
         if drop.creator_username
@@ -315,7 +444,7 @@ async def _serialize_giveaway(
         "code": drop.code,
         "mode": "giveaway",
         "groupId": str(gid),
-        "groupTitle": str(drop.required_chat_title or "Giveaway"),
+        "groupTitle": group_title,
         "groupHandle": group_handle,
         "prize": str(drop.gift_label or "Giveaway"),
         "winners": int(drop.total_slots or 1),
@@ -324,10 +453,20 @@ async def _serialize_giveaway(
         "durationSec": int(drop.duration_sec or 3600),
         "endsAt": ends_at_ms,
         "createdAt": created_at_ms,
-        "status": "active" if drop.is_active else "ended",
+        "status": "active" if is_actually_active else "ended",
         "requiredChannels": req_handles,
+        "requiredChannelIds": [str(ch["id"]) for ch in req_chats if ch.get("id") is not None],
         "minMessages": max(0, int(getattr(drop, "min_messages", 0) or 0)),
-        "bonusChannels": [{"handle": _chat_handle_display(b), "entries": 1} for b in bonus_chats],
+        "minMessagesChat": msg_chat_handle,
+        "minMessagesChatId": str(msg_chat_id) if msg_chat_id else "",
+        "bonusChannels": [
+            {
+                "id": str(b["id"]) if b.get("id") is not None else "",
+                "handle": _chat_handle_display(b),
+                "entries": 1,
+            }
+            for b in bonus_chats
+        ],
         "messageBonus": {
             "enabled": msg_max > 0 and msg_per > 0,
             "messagesPerEntry": msg_per or 5,
@@ -379,7 +518,9 @@ def _build_airdrop_card_fallback_html(
         lines.append(f"• Join {html.escape(_chat_handle_display(ch))}")
     min_msgs = max(0, int(getattr(drop, "min_messages", 0) or 0))
     if min_msgs > 0:
-        lines.append(f"• Send <b>{min_msgs}</b> messages in {group_html}")
+        _, msg_ctitle, msg_chandle = _get_msg_chat_info(drop)
+        msg_target_label = msg_chandle if msg_chandle.startswith("@") else msg_ctitle
+        lines.append(f"• Send <b>{min_msgs}</b> messages in {html.escape(msg_target_label)}")
 
     msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
     msg_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
@@ -402,7 +543,8 @@ def _build_airdrop_card_fallback_html(
         dur_label = f"{mins} min" if mins < 60 else (f"{round(dur_sec / 3600)}h" if dur_sec < 86400 else f"{round(dur_sec / 86400)}d")
         lines.append(f"\n<b>Entries:</b> 0\n<b>Giveaway ends in:</b> {dur_label}")
     elif drop.ends_at:
-        unix_ts = int(drop.ends_at.timestamp())
+        ends_utc = _normalize_utc(drop.ends_at)
+        unix_ts = int(ends_utc.timestamp()) if ends_utc else int(time.time())
         lines.append(f'\n<b>Entries:</b> {int(drop.claimed_slots or 0)}\n<b>Giveaway ends in:</b> <tg-time unix="{unix_ts}" format="r">soon</tg-time>')
     lines.append("\nClick the button below to enter the giveaway 👇")
     if bot_username:
@@ -490,7 +632,26 @@ def register_webapp_routes(
                     if not user_role:
                         continue
                     title = str(grp.title or f"Chat {gid}")
-                    handle = f"@{grp.username.lstrip('@')}" if grp.username else str(gid)
+                    uname = grp.username
+                    chat_type = "group"
+                    try:
+                        cinfo = await bot.get_chat(gid)
+                        live_title = str(getattr(cinfo, "title", None) or title)[:255]
+                        live_uname = getattr(cinfo, "username", None)
+                        ctype = getattr(cinfo, "type", None)
+                        if ctype in {"group", "supergroup", "channel"}:
+                            chat_type = ctype
+                        if live_title != grp.title or live_uname != grp.username:
+                            await repo.get_or_create_group_settings(
+                                gid, live_title, live_uname, sync_username=True
+                            )
+                            await session.commit()
+                        title = live_title
+                        uname = live_uname
+                        group_username_map[gid] = live_uname
+                    except TelegramAPIError:
+                        pass
+                    handle = f"@{uname.lstrip('@')}" if uname else str(gid)
                     admin_groups.append(
                         {
                             "id": str(gid),
@@ -498,6 +659,7 @@ def register_webapp_routes(
                             "handle": handle,
                             "initials": _initials(title),
                             "role": user_role,
+                            "chatType": chat_type,
                             "botIsAdmin": True,
                             "members": 0,
                         }
@@ -528,6 +690,8 @@ def register_webapp_routes(
                         chat_obj = await bot.get_chat(cid)
                         title = str(getattr(chat_obj, "title", None) or f"Channel {cid}")
                         uname = getattr(chat_obj, "username", None)
+                        ctype = getattr(chat_obj, "type", None)
+                        chat_type = ctype if ctype in {"group", "supergroup", "channel"} else "group"
                         await repo.get_or_create_group_settings(cid, title, uname, sync_username=True)
                         await session.commit()
                         handle = f"@{uname.lstrip('@')}" if uname else str(cid)
@@ -539,6 +703,7 @@ def register_webapp_routes(
                                     "handle": handle,
                                     "initials": _initials(title),
                                     "role": user_role,
+                                    "chatType": chat_type,
                                     "botIsAdmin": True,
                                     "members": 0,
                                 }
@@ -633,7 +798,7 @@ def register_webapp_routes(
                 if await _is_user_member(bot, int(bch["id"]), user_id):
                     ch_bonus += 1
             msgs_done = 0
-            msg_chat_id = int(drop.card_chat_id or drop.required_chat_id or 0)
+            msg_chat_id, _, _ = _get_msg_chat_info(drop)
             if msg_chat_id:
                 msgs_done = await repo.get_user_airdrop_message_count(
                     msg_chat_id, drop.code, user_id
@@ -645,7 +810,14 @@ def register_webapp_routes(
             claim = await repo.get_airdrop_claim(drop.id, user_id)
             inv_bonus = int(getattr(claim, "bonus_entries", 0) or 0) if claim else 0
 
-        req_url = str(getattr(drop, "required_chat_url", None) or "")
+        primary_req_hydrated = (
+            await _hydrate_chat_meta_by_id(bot, req_chats[0]) if req_chats else None
+        )
+        req_url = str(
+            (primary_req_hydrated or {}).get("url")
+            or getattr(drop, "required_chat_url", None)
+            or ""
+        )
         grp_uname: str | None = None
         if req_url.startswith("https://t.me/") and not req_url.startswith("https://t.me/+"):
             grp_uname = req_url.split("https://t.me/", 1)[1].split("/", 1)[0].split("?", 1)[0] or None
@@ -655,7 +827,7 @@ def register_webapp_routes(
             user_id=user_id,
             first_name=str(tg_user.get("first_name") or f"User {user_id}"),
             username=tg_user.get("username"),
-            group_title=str(drop.required_chat_title or "Giveaway"),
+            group_title=str((primary_req_hydrated or {}).get("title") or drop.required_chat_title or "Giveaway"),
             group_username=grp_uname,
             prize_label=str(drop.gift_label or "Giveaway"),
             messages_completed=msgs_done,
@@ -684,7 +856,8 @@ def register_webapp_routes(
         async with session_factory() as session:
             repo = GuardianRepository(session)
             drop = await repo.get_gift_airdrop_by_code(code)
-            if drop is None or not drop.is_active:
+            ends_utc = _normalize_utc(drop.ends_at) if drop is not None else None
+            if drop is None or not drop.is_active or (ends_utc is not None and ends_utc <= datetime.now(timezone.utc)):
                 return web.json_response({"error": "Giveaway is no longer active."}, status=404)
 
             req_chats = _get_all_required_chats(drop)
@@ -700,7 +873,7 @@ def register_webapp_routes(
 
             msgs_req = max(0, int(getattr(drop, "min_messages", 0) or 0))
             msgs_done = 0
-            msg_chat_id = int(drop.card_chat_id or drop.required_chat_id or 0)
+            msg_chat_id, msg_ctitle, _ = _get_msg_chat_info(drop)
             if msg_chat_id:
                 msgs_done = await repo.get_user_airdrop_message_count(
                     msg_chat_id, drop.code, user_id
@@ -708,7 +881,7 @@ def register_webapp_routes(
             if msgs_done < msgs_req:
                 rem = msgs_req - msgs_done
                 return web.json_response(
-                    {"error": f"Send {rem} more message{'s' if rem != 1 else ''} in the group to qualify."},
+                    {"error": f"Send {rem} more message{'s' if rem != 1 else ''} in {msg_ctitle} to qualify."},
                     status=400,
                 )
 
@@ -831,7 +1004,7 @@ def register_webapp_routes(
         note = str(body.get("note") or "").strip()[:128]
         min_messages = max(0, min(500, _safe_int(body.get("minMessages"), 0)))
 
-        raw_req = body.get("requiredChannels") or []
+        raw_req = body.get("requiredChannelIds") or body.get("requiredChannels") or []
         req_refs = [_normalize_handle_ref(x) for x in raw_req if _normalize_handle_ref(x)]
         req_refs = req_refs[:_MAX_REQUIRED_CHANNELS]
 
@@ -871,7 +1044,7 @@ def register_webapp_routes(
         raw_bonus = body.get("bonusChannels") or []
         resolved_bonus: list[dict[str, Any]] = []
         for entry in raw_bonus[:_MAX_BONUS_CHANNELS]:
-            raw_h = entry.get("handle") if isinstance(entry, dict) else entry
+            raw_h = (entry.get("id") or entry.get("handle")) if isinstance(entry, dict) else entry
             ref = _normalize_handle_ref(str(raw_h or ""))
             if not ref:
                 continue
@@ -936,6 +1109,17 @@ def register_webapp_routes(
             else 0
         )
 
+        msg_chat_needed = min_messages > 0 or (msg_max > 0 and msg_per > 0)
+        resolved_msg_chat, msg_chat_err = await _resolve_msg_chat_for_giveaway(
+            bot,
+            me.id,
+            body.get("minMessagesChatId") or body.get("minMessagesChat"),
+            target_group_id,
+            required=msg_chat_needed,
+        )
+        if msg_chat_err:
+            return web.json_response({"error": msg_chat_err}, status=400)
+
         # Decode optional banner data URL safely (PNG/JPEG/WEBP, max 5 MB)
         banner_bytes: bytes | None = None
         banner_ext = "png"
@@ -994,6 +1178,9 @@ def register_webapp_routes(
                 extra_required_chats=json.dumps(extras) if extras else None,
                 bonus_channels=json.dumps(resolved_bonus) if resolved_bonus else None,
                 min_messages=min_messages,
+                msg_chat_id=int(resolved_msg_chat["id"]) if resolved_msg_chat else None,
+                msg_chat_title=str(resolved_msg_chat["title"]) if resolved_msg_chat else None,
+                msg_chat_url=resolved_msg_chat.get("url") if resolved_msg_chat else None,
                 msg_bonus_per=msg_per,
                 msg_bonus_max=msg_max,
                 ref_bonus_max=ref_max,
@@ -1119,6 +1306,7 @@ def register_webapp_routes(
                     "handle": handle,
                     "initials": _initials(title),
                     "role": user_role,
+                    "chatType": chat_type,
                     "botIsAdmin": True,
                     "members": 0,
                 }
@@ -1158,7 +1346,7 @@ def register_webapp_routes(
         note = str(body.get("note") or "").strip()[:128]
         min_messages = max(0, min(500, _safe_int(body.get("minMessages"), 0)))
 
-        raw_req = body.get("requiredChannels") or []
+        raw_req = body.get("requiredChannelIds") or body.get("requiredChannels") or []
         req_refs = [_normalize_handle_ref(x) for x in raw_req if _normalize_handle_ref(x)][:_MAX_REQUIRED_CHANNELS]
         if not req_refs:
             req_refs = [str(target_group_id)]
@@ -1183,7 +1371,7 @@ def register_webapp_routes(
         raw_bonus = body.get("bonusChannels") or []
         resolved_bonus: list[dict[str, Any]] = []
         for entry in raw_bonus[:_MAX_BONUS_CHANNELS]:
-            raw_h = entry.get("handle") if isinstance(entry, dict) else entry
+            raw_h = (entry.get("id") or entry.get("handle")) if isinstance(entry, dict) else entry
             ref = _normalize_handle_ref(str(raw_h or ""))
             if not ref:
                 continue
@@ -1231,6 +1419,17 @@ def register_webapp_routes(
         inv_bonus_cfg = body.get("inviteBonus") or {}
         ref_max = max(0, min(20, _safe_int(inv_bonus_cfg.get("maxBonusEntries"), 0))) if inv_bonus_cfg.get("enabled") else 0
 
+        msg_chat_needed = min_messages > 0 or (msg_max > 0 and msg_per > 0)
+        resolved_msg_chat, msg_chat_err = await _resolve_msg_chat_for_giveaway(
+            bot,
+            me.id,
+            body.get("minMessagesChatId") or body.get("minMessagesChat"),
+            target_group_id,
+            required=msg_chat_needed,
+        )
+        if msg_chat_err:
+            return web.json_response({"error": msg_chat_err}, status=400)
+
         banner_bytes: bytes | None = None
         banner_ext = "png"
         raw_banner = body.get("bannerDataUrl")
@@ -1276,6 +1475,9 @@ def register_webapp_routes(
             "note": note,
             "host_name": host_name,
             "min_messages": min_messages,
+            "msg_chat_id": int(resolved_msg_chat["id"]) if resolved_msg_chat else None,
+            "msg_chat_title": str(resolved_msg_chat["title"]) if resolved_msg_chat else None,
+            "msg_chat_url": resolved_msg_chat.get("url") if resolved_msg_chat else None,
             "msg_per": msg_per,
             "msg_max": msg_max,
             "ref_max": ref_max,
@@ -1302,6 +1504,9 @@ def register_webapp_routes(
             extra_required_chats=json.dumps(extras) if extras else None,
             bonus_channels=json.dumps(resolved_bonus) if resolved_bonus else None,
             min_messages=min_messages,
+            msg_chat_id=int(resolved_msg_chat["id"]) if resolved_msg_chat else None,
+            msg_chat_title=str(resolved_msg_chat["title"]) if resolved_msg_chat else None,
+            msg_chat_url=resolved_msg_chat.get("url") if resolved_msg_chat else None,
             msg_bonus_per=msg_per,
             msg_bonus_max=msg_max,
             ref_bonus_max=ref_max,
