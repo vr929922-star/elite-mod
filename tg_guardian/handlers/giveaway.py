@@ -5922,6 +5922,8 @@ async def cb_webapp_dm_preview_action(callback: CallbackQuery, session: AsyncSes
         )
         drop.card_chat_id = posted.chat.id
         drop.card_message_id = posted.message_id
+        if getattr(posted, "photo", None):
+            drop.banner_file_id = posted.photo[-1].file_id
         await session.commit()
     except TelegramAPIError as exc:
         await session.delete(drop)
@@ -5956,6 +5958,8 @@ async def cb_webapp_dm_preview_action(callback: CallbackQuery, session: AsyncSes
             logger.warning("DM draft cross-post failed in %s: %s", xdest.get("id"), exc)
     if cross_dests:
         await session.commit()
+
+    _spawn_airdrop_broadcast(callback.bot, drop.id)
 
     with suppress(TelegramAPIError):
         if callback.message:

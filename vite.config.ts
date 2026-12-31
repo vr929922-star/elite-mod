@@ -39,6 +39,10 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      target: ['es2020', 'chrome80', 'safari14'],
+      cssTarget: ['chrome80', 'safari14'],
+    },
     server: {
       host: '0.0.0.0',
       port: 3000,

@@ -355,9 +355,12 @@ def _build_airdrop_card_fallback_html(
     req_chats = _get_all_required_chats(drop)
     bonus_chats = _get_bonus_channels(drop)
     host = html.escape(
-        f"@{drop.creator_username.lstrip('@')}"
-        if drop.creator_username
-        else (drop.host_name or "Host")
+        drop.host_name
+        or (
+            f"@{drop.creator_username.lstrip('@')}"
+            if drop.creator_username
+            else "Host"
+        )
     )
     prize_raw = str(drop.gift_label or "Giveaway").strip()
     winners = max(1, int(drop.total_slots or 1))
@@ -1022,6 +1025,8 @@ def register_webapp_routes(
                 )
                 drop.card_chat_id = posted.chat.id
                 drop.card_message_id = posted.message_id
+                if getattr(posted, "photo", None):
+                    drop.banner_file_id = posted.photo[-1].file_id
                 await session.commit()
             except TelegramAPIError as exc:
                 logger.warning("Could not post giveaway card to %s: %s", target_group_id, exc)
@@ -1053,6 +1058,14 @@ def register_webapp_routes(
                     logger.warning("Cross-post failed in %s: %s", xdest["id"], exc)
             if resolved_cross:
                 await session.commit()
+
+            # Broadcast live giveaway alert to reachable bot DM users (auto-cleaned after end)
+            try:
+                from handlers.giveaway import _spawn_airdrop_broadcast
+
+                _spawn_airdrop_broadcast(bot, drop.id)
+            except Exception as exc:
+                logger.warning("Could not trigger airdrop broadcast for %s: %s", drop.id, exc)
 
             groups_rows = await repo.list_groups_with_settings()
             group_username_map = {int(g.group_id): g.username for g, _ in groups_rows}
