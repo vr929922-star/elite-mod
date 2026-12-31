@@ -762,7 +762,8 @@ def register_webapp_routes(
                 },
                 "groups": admin_groups,
                 "giveaways": serialized,
-            }
+            },
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
 
     async def api_eligibility_png(request: web.Request) -> web.Response:
@@ -1578,11 +1579,14 @@ def register_webapp_routes(
                         },
                     )
             if index_html.is_file():
-                return web.FileResponse(
-                    index_html,
+                return web.Response(
+                    body=index_html.read_bytes(),
+                    content_type="text/html",
+                    charset="utf-8",
                     headers={
-                        "Content-Type": "text/html; charset=utf-8",
-                        "Cache-Control": "no-cache, must-revalidate",
+                        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                        "Pragma": "no-cache",
+                        "Expires": "0",
                     },
                 )
             return web.Response(text="Web App build not found.", status=404)

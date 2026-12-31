@@ -507,16 +507,23 @@ async def main() -> None:
 
     webapp_url = (cfg.webapp_url or os.environ.get("WEBAPP_URL", "")).strip()
     if webapp_url.startswith("https://"):
+        root_idx = Path(__file__).resolve().parent.parent / "dist" / "index.html"
+        local_idx = Path(__file__).resolve().parent / "dist" / "index.html"
+        idx_file = root_idx if root_idx.is_file() else (local_idx if local_idx.is_file() else None)
+        versioned_url = webapp_url
+        if idx_file is not None:
+            sep = "&" if "?" in webapp_url else "?"
+            versioned_url = f"{webapp_url}{sep}v={int(idx_file.stat().st_mtime)}"
         try:
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
                     text="Open App",
-                    web_app=WebAppInfo(url=webapp_url),
+                    web_app=WebAppInfo(url=versioned_url),
                 )
             )
-            logger.info("Registered Telegram Menu Button -> %s", webapp_url)
+            logger.info("Registered Telegram Menu Button -> %s", versioned_url)
         except Exception as exc:
-            logger.warning("Could not register Telegram Menu Button (%s): %s", webapp_url, exc)
+            logger.warning("Could not register Telegram Menu Button (%s): %s", versioned_url, exc)
     else:
         logger.warning("WEBAPP_URL not set to an https:// URL — Telegram Menu Button skipped.")
 

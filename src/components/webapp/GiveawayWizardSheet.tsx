@@ -142,14 +142,14 @@ export default function GiveawayWizardSheet({
   );
   const [minMessages, setMinMessages] = useState<number>(initialMode === 'giveaway' ? 5 : 0);
   const connectableMessageGroups = useMemo(
-    () => eligibleGroups.filter((g) => g.chatType !== 'channel'),
-    [eligibleGroups]
+    () => groups.filter((g) => g.chatType !== 'channel'),
+    [groups]
   );
   const [minMessagesChat, setMinMessagesChat] = useState<string>(() => {
     if (selectedGroup && selectedGroup.chatType !== 'channel') {
       return selectedGroup.id;
     }
-    return eligibleGroups.find((g) => g.chatType !== 'channel')?.id || '';
+    return groups.find((g) => g.chatType !== 'channel')?.id || '';
   });
 
   // Bonus Entries (Step 3 for Giveaway — everything starts OFF so host chooses)
