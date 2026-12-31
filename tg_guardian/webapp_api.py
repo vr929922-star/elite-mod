@@ -546,9 +546,8 @@ def _build_airdrop_card_fallback_html(
         ends_utc = _normalize_utc(drop.ends_at)
         unix_ts = int(ends_utc.timestamp()) if ends_utc else int(time.time())
         lines.append(f'\n<b>Entries:</b> {int(drop.claimed_slots or 0)}\n<b>Giveaway ends in:</b> <tg-time unix="{unix_ts}" format="r">soon</tg-time>')
+    del bot_username
     lines.append("\nClick the button below to enter the giveaway 👇")
-    if bot_username:
-        lines.append("Check progress: /eligibility")
     return "\n".join(lines)
 
 
