@@ -276,6 +276,7 @@ interface BroadcastWizardState {
 }
 
 const MAX_JOIN_GATES = 5;
+const MAX_BONUS_CHANNELS = 2;
 const MAX_POST_TARGETS = 5;
 
 function extractChatHandles(raw: string): string[] {
@@ -318,10 +319,12 @@ function buildAirdropCardText(drop: AirdropDraft, nowMs: number): string {
   const prizeDisplay =
     drop.totalGifts > 1 ? `${drop.totalGifts}× ${drop.giftLabel}` : drop.giftLabel;
 
+  const reqKeys = new Set(allChats.map((c) => c.toLowerCase()));
   const bonusLines: string[] = [];
   if (drop.bonusChannels && drop.bonusChannels.length > 0) {
-    for (const bCh of drop.bonusChannels.slice(0, 2)) {
-      bonusLines.push(`• +1 entry: Join ${bCh.startsWith('@') ? bCh : '@' + bCh}`);
+    for (const bCh of drop.bonusChannels.filter((b) => !reqKeys.has(b.toLowerCase())).slice(0, MAX_BONUS_CHANNELS)) {
+      const label = bCh.startsWith('@') || /^-?\d+$/.test(bCh) ? bCh : `@${bCh}`;
+      bonusLines.push(`• +1 entry: Join ${label}`);
     }
   }
   const bonusBlock = bonusLines.length > 0 ? `\n\n**Bonus Entries:**\n${bonusLines.join('\n')}` : '';
@@ -1282,12 +1285,12 @@ export default function TelegramBotPreview() {
         const bChans = wiz.bonusChannels ?? [];
         const bChanLine =
           bChans.length > 0
-            ? bChans.map((b) => `+1 entry: ${b}`).join(' · ') + ` (${bChans.length}/2)`
+            ? bChans.map((b) => `+1 entry: ${b}`).join(' · ') + ` (${bChans.length}/${MAX_BONUS_CHANNELS})`
             : 'None (optional — join for +1 entry)';
         const bChanRow: InlineBtn[] = [];
-        if (bChans.length < 2) {
+        if (bChans.length < MAX_BONUS_CHANNELS) {
           bChanRow.push({
-            label: `✨ Add Bonus Channel (${bChans.length}/2)`,
+            label: `✨ Add Bonus Channel (${bChans.length}/${MAX_BONUS_CHANNELS})`,
             callbackData: 'drop:add_bchan',
           });
         }
@@ -1533,13 +1536,13 @@ export default function TelegramBotPreview() {
         const cur = airdropWizard;
         if (!cur) return;
         const bChans = cur.bonusChannels ?? [];
-        if (bChans.length >= 2) {
-          botReply(BOT_DM_ID, '⚠️ Maximum of **2** bonus channels reached.');
+        if (bChans.length >= MAX_BONUS_CHANNELS) {
+          botReply(BOT_DM_ID, `⚠️ Maximum of **${MAX_BONUS_CHANNELS}** bonus channels reached.`);
           return;
         }
         setAirdropWizard({ ...cur, step: 'bonus_channel' });
         editAdMsg(
-          `✨ **Add Bonus Channel (${bChans.length + 1}/2)**\n\nSend 1 or 2 \`@channel\` handles or \`t.me/\` links for channels that grant **+1 bonus entry** to entrants:`,
+          `✨ **Add Bonus Channel (${bChans.length + 1}/${MAX_BONUS_CHANNELS})**\n\nSend 1 or ${MAX_BONUS_CHANNELS} \`@channel\` handles or \`t.me/\` links for channels that grant **+1 bonus entry** to entrants:`,
           [
             [
               { label: '« Back to Review', callbackData: 'drop:step_ready' },
@@ -2857,22 +2860,27 @@ export default function TelegramBotPreview() {
             }
           }
         }
+        const allChats = [...(nextPrimary ? [nextPrimary] : []), ...nextExtras];
+        const reqKeys = new Set(allChats.map((c) => c.toLowerCase()));
+        const filteredBChans = (airdropWizard.bonusChannels ?? []).filter(
+          (b) => !reqKeys.has(b.toLowerCase())
+        );
         const next: AirdropWizardState = {
           ...airdropWizard,
           mustJoinChat: nextPrimary,
           extraMustJoinChats: nextExtras,
+          bonusChannels: filteredBChans,
           step: 'ready',
         };
         setAirdropWizard(next);
-        const allChats = [...(nextPrimary ? [nextPrimary] : []), ...nextExtras];
         const condLine =
           allChats.length > 0
             ? `${allChats.join(' · ')} (${allChats.length}/${MAX_JOIN_GATES})`
             : 'Open to everyone';
-        const bChans = next.bonusChannels ?? [];
+        const bChans = filteredBChans;
         const bChanLine =
           bChans.length > 0
-            ? bChans.map((b) => `+1 entry: ${b}`).join(' · ') + ` (${bChans.length}/2)`
+            ? bChans.map((b) => `+1 entry: ${b}`).join(' · ') + ` (${bChans.length}/${MAX_BONUS_CHANNELS})`
             : 'None (optional — join for +1 entry)';
         const gateRow: InlineBtn[] = [];
         if (nextPrimary && allChats.length < MAX_JOIN_GATES) {
@@ -2885,9 +2893,9 @@ export default function TelegramBotPreview() {
           gateRow.push({ label: '🗑 Clear Extra Gates', callbackData: 'drop:clr_gates' });
         }
         const bChanRow: InlineBtn[] = [];
-        if (bChans.length < 2) {
+        if (bChans.length < MAX_BONUS_CHANNELS) {
           bChanRow.push({
-            label: `✨ Add Bonus Channel (${bChans.length}/2)`,
+            label: `✨ Add Bonus Channel (${bChans.length}/${MAX_BONUS_CHANNELS})`,
             callbackData: 'drop:add_bchan',
           });
         }
@@ -2929,12 +2937,41 @@ export default function TelegramBotPreview() {
           return;
         }
         const existingBChans = airdropWizard.bonusChannels ?? [];
+        const reqKeys = new Set(
+          [
+            ...(airdropWizard.mustJoinChat ? [airdropWizard.mustJoinChat] : []),
+            ...airdropWizard.extraMustJoinChats,
+          ].map((c) => c.toLowerCase())
+        );
+        const seenBChans = new Set(existingBChans.map((b) => b.toLowerCase()));
         const nextBChans = [...existingBChans];
+        const skippedNotes: string[] = [];
+        let addedAny = false;
         for (const h of parsed) {
-          if (nextBChans.length >= 2) break;
-          if (!nextBChans.includes(h)) {
-            nextBChans.push(h);
+          if (nextBChans.length >= MAX_BONUS_CHANNELS) {
+            skippedNotes.push(`ℹ️ Limit of ${MAX_BONUS_CHANNELS} bonus channels reached.`);
+            break;
           }
+          const key = h.toLowerCase();
+          if (reqKeys.has(key)) {
+            skippedNotes.push(`ℹ️ ${h} is already a required Must-Join gate.`);
+            continue;
+          }
+          if (seenBChans.has(key)) {
+            skippedNotes.push(`ℹ️ ${h} is already added as a bonus channel.`);
+            continue;
+          }
+          seenBChans.add(key);
+          nextBChans.push(h);
+          addedAny = true;
+        }
+        if (!addedAny) {
+          botReply(
+            BOT_DM_ID,
+            skippedNotes.join('\n') || '⚠️ Could not add those bonus channels.',
+            msgId
+          );
+          return;
         }
         const next: AirdropWizardState = {
           ...airdropWizard,
@@ -2952,7 +2989,7 @@ export default function TelegramBotPreview() {
             : 'Open to everyone';
         const bChanLine =
           nextBChans.length > 0
-            ? nextBChans.map((b) => `+1 entry: ${b}`).join(' · ') + ` (${nextBChans.length}/2)`
+            ? nextBChans.map((b) => `+1 entry: ${b}`).join(' · ') + ` (${nextBChans.length}/${MAX_BONUS_CHANNELS})`
             : 'None (optional — join for +1 entry)';
 
         const gateRow: InlineBtn[] = [];
@@ -2966,9 +3003,9 @@ export default function TelegramBotPreview() {
           gateRow.push({ label: '🗑 Clear Extra Gates', callbackData: 'drop:clr_gates' });
         }
         const bChanRow: InlineBtn[] = [];
-        if (nextBChans.length < 2) {
+        if (nextBChans.length < MAX_BONUS_CHANNELS) {
           bChanRow.push({
-            label: `✨ Add Bonus Channel (${nextBChans.length}/2)`,
+            label: `✨ Add Bonus Channel (${nextBChans.length}/${MAX_BONUS_CHANNELS})`,
             callbackData: 'drop:add_bchan',
           });
         }
@@ -2979,9 +3016,10 @@ export default function TelegramBotPreview() {
           });
         }
 
+        const skipPrefix = skippedNotes.length > 0 ? `${skippedNotes.join('\n')}\n\n` : '';
         botReply(
           BOT_DM_ID,
-          `🎉 **Free Giveaway — Review & Launch**\n\n` +
+          `${skipPrefix}🎉 **Free Giveaway — Review & Launch**\n\n` +
             `• **Host:** ${next.hostName}\n` +
             `• **Prize:** ${next.totalSlots}× ${next.giftLabel}\n` +
             `• **Duration:** ${formatAirdropDuration(next.durationSec)}\n` +

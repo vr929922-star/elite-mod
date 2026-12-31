@@ -262,6 +262,10 @@ async def main() -> None:
                 "required_chat_title": "VARCHAR(255)",
                 "required_chat_url": "VARCHAR(255)",
                 "extra_required_chats": "TEXT",
+                "bonus_channels": "TEXT",
+                "min_messages": "INTEGER NOT NULL DEFAULT 0",
+                "msg_bonus_per": "INTEGER NOT NULL DEFAULT 0",
+                "msg_bonus_max": "INTEGER NOT NULL DEFAULT 0",
                 "ref_bonus_max": "INTEGER NOT NULL DEFAULT 0",
                 "is_custom_prize": "BOOLEAN NOT NULL DEFAULT 0",
                 "banner_file_id": "VARCHAR(255)",
@@ -283,6 +287,8 @@ async def main() -> None:
                 "is_winner": "BOOLEAN NOT NULL DEFAULT 0",
                 "referred_by": "BIGINT",
                 "bonus_entries": "INTEGER NOT NULL DEFAULT 0",
+                "channel_bonus": "INTEGER NOT NULL DEFAULT 0",
+                "msg_bonus": "INTEGER NOT NULL DEFAULT 0",
             }.items():
                 if existing_adc_cols and col_name not in existing_adc_cols:
                     sync_conn.exec_driver_sql(
@@ -370,6 +376,10 @@ async def main() -> None:
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_title" VARCHAR(255)',
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "required_chat_url" VARCHAR(255)',
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "extra_required_chats" TEXT',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "bonus_channels" TEXT',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "min_messages" INTEGER NOT NULL DEFAULT 0',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "msg_bonus_per" INTEGER NOT NULL DEFAULT 0',
+                'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "msg_bonus_max" INTEGER NOT NULL DEFAULT 0',
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "ref_bonus_max" INTEGER NOT NULL DEFAULT 0',
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "is_custom_prize" BOOLEAN NOT NULL DEFAULT FALSE',
                 'ALTER TABLE gift_airdrops ADD COLUMN IF NOT EXISTS "banner_file_id" VARCHAR(255)',
@@ -378,6 +388,8 @@ async def main() -> None:
                 'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "is_winner" BOOLEAN NOT NULL DEFAULT FALSE',
                 'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "referred_by" BIGINT',
                 'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "bonus_entries" INTEGER NOT NULL DEFAULT 0',
+                'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "channel_bonus" INTEGER NOT NULL DEFAULT 0',
+                'ALTER TABLE gift_airdrop_claims ADD COLUMN IF NOT EXISTS "msg_bonus" INTEGER NOT NULL DEFAULT 0',
             ]
             for stmt in pg_migrations:
                 sync_conn.exec_driver_sql(stmt)

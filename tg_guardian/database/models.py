@@ -157,6 +157,10 @@ class GiftAirdrop(Base):
     required_chat_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     required_chat_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
     extra_required_chats: Mapped[str | None] = mapped_column(Text, nullable=True)
+    bonus_channels: Mapped[str | None] = mapped_column(Text, nullable=True)
+    min_messages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    msg_bonus_per: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    msg_bonus_max: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     ref_bonus_max: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_custom_prize: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     banner_file_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -187,6 +191,8 @@ class GiftAirdropClaim(Base):
     is_winner: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     referred_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     bonus_entries: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    channel_bonus: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    msg_bonus: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     claimed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

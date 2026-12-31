@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -425,6 +426,10 @@ class GuardianRepository:
         required_chat_title: str | None = None,
         required_chat_url: str | None = None,
         extra_required_chats: str | None = None,
+        bonus_channels: str | None = None,
+        min_messages: int = 0,
+        msg_bonus_per: int = 0,
+        msg_bonus_max: int = 0,
         ref_bonus_max: int = 0,
         is_custom_prize: bool = False,
         banner_file_id: str | None = None,
@@ -454,6 +459,10 @@ class GuardianRepository:
             required_chat_title=required_chat_title[:255] if required_chat_title else None,
             required_chat_url=required_chat_url[:255] if required_chat_url else None,
             extra_required_chats=extra_required_chats,
+            bonus_channels=bonus_channels,
+            min_messages=max(0, int(min_messages)),
+            msg_bonus_per=max(0, int(msg_bonus_per)),
+            msg_bonus_max=max(0, min(5, int(msg_bonus_max))),
             ref_bonus_max=max(0, int(ref_bonus_max)),
             is_custom_prize=bool(is_custom_prize),
             banner_file_id=clean_banner,
@@ -1023,6 +1032,8 @@ class GuardianRepository:
         username: str | None = None,
         first_name: str | None = None,
         referred_by: int | None = None,
+        channel_bonus: int = 0,
+        msg_bonus: int = 0,
     ) -> tuple[str, int]:
         """Records 1 raffle entry per user atomically. Returns (status, total_entries)."""
         drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
@@ -1039,6 +1050,8 @@ class GuardianRepository:
             if referred_by and int(referred_by) > 0 and int(referred_by) != int(user_id)
             else None
         )
+        ch_bonus = max(0, min(2, int(channel_bonus)))
+        m_bonus = max(0, min(5, int(msg_bonus)))
         try:
             async with self.session.begin_nested():
                 self.session.add(
@@ -1050,6 +1063,8 @@ class GuardianRepository:
                         is_winner=False,
                         referred_by=clean_ref,
                         bonus_entries=0,
+                        channel_bonus=ch_bonus,
+                        msg_bonus=m_bonus,
                     )
                 )
                 await self.session.flush()
@@ -1065,6 +1080,122 @@ class GuardianRepository:
         await self.session.flush()
         drop = await self.session.get(GiftAirdrop, airdrop_id, populate_existing=True)
         return "ok", int(drop.claimed_slots) if drop else 0
+
+    async def update_airdrop_claim_channel_bonus(
+        self,
+        airdrop_id: int,
+        user_id: int,
+        channel_bonus: int,
+    ) -> int:
+        """Sets the verified channel bonus entry count (0..2) for an existing entrant."""
+        claim = await self.get_airdrop_claim(airdrop_id, user_id)
+        if claim is None:
+            return 0
+        target = max(0, min(2, int(channel_bonus)))
+        if target != int(claim.channel_bonus or 0):
+            await self.session.execute(
+                update(GiftAirdropClaim)
+                .where(
+                    GiftAirdropClaim.airdrop_id == airdrop_id,
+                    GiftAirdropClaim.user_id == user_id,
+                )
+                .values(channel_bonus=target)
+            )
+            await self.session.flush()
+        return target
+
+    async def update_airdrop_claim_msg_bonus(
+        self,
+        airdrop_id: int,
+        user_id: int,
+        msg_bonus: int,
+        max_cap: int = 5,
+    ) -> int:
+        """Sets the message-activity bonus entry count (0..max_cap) for an existing entrant."""
+        claim = await self.get_airdrop_claim(airdrop_id, user_id)
+        if claim is None:
+            return 0
+        cap = max(0, min(5, int(max_cap)))
+        target = max(0, min(cap, int(msg_bonus)))
+        if target != int(getattr(claim, "msg_bonus", 0) or 0):
+            await self.session.execute(
+                update(GiftAirdropClaim)
+                .where(
+                    GiftAirdropClaim.airdrop_id == airdrop_id,
+                    GiftAirdropClaim.user_id == user_id,
+                )
+                .values(msg_bonus=target)
+            )
+            await self.session.flush()
+        return target
+
+    async def get_user_airdrop_message_count(
+        self,
+        group_id: int | None,
+        airdrop_code: str,
+        user_id: int,
+    ) -> int:
+        if group_id is None:
+            return 0
+        day_key = f"ad:{airdrop_code.strip()}"
+        stmt = select(DailyChatCount.message_count).where(
+            DailyChatCount.group_id == int(group_id),
+            DailyChatCount.day_key == day_key,
+            DailyChatCount.user_id == int(user_id),
+        )
+        res = await self.session.execute(stmt)
+        val = res.scalar_one_or_none()
+        return int(val or 0)
+
+    async def list_active_airdrops_for_group_messages(
+        self, group_id: int
+    ) -> list[GiftAirdrop]:
+        stmt = select(GiftAirdrop).where(
+            GiftAirdrop.is_active.is_(True),
+            GiftAirdrop.required_chat_id == int(group_id),
+        )
+        res = await self.session.execute(stmt)
+        drops = list(res.scalars().all())
+        return [
+            d
+            for d in drops
+            if int(getattr(d, "min_messages", 0) or 0) > 0
+            or int(getattr(d, "msg_bonus_max", 0) or 0) > 0
+        ]
+
+    async def get_latest_active_airdrop_for_chat(
+        self, group_id: int
+    ) -> GiftAirdrop | None:
+        gid = int(group_id)
+        stmt = (
+            select(GiftAirdrop)
+            .where(GiftAirdrop.is_active.is_(True))
+            .order_by(GiftAirdrop.created_at.desc())
+        )
+        res = await self.session.execute(stmt)
+        drops = list(res.scalars().all())
+        for drop in drops:
+            if int(drop.required_chat_id or 0) == gid:
+                return drop
+            if int(getattr(drop, "card_chat_id", 0) or 0) == gid:
+                return drop
+            for attr in ("extra_post_chats_json", "extra_required_chats_json"):
+                raw = getattr(drop, attr, None)
+                if not raw:
+                    continue
+                try:
+                    items = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(items, list):
+                    for item in items:
+                        try:
+                            cid = int(item.get("id") if isinstance(item, dict) else item)
+                        except Exception:
+                            continue
+                        if cid == gid:
+                            return drop
+        return None
 
     async def credit_airdrop_referral_bonus(
         self,

@@ -73,26 +73,21 @@ def test_hold_still_lead_swap_and_winner() -> None:
     asyncio.run(_run())
 
 
-def test_giveaway_bonus_channels_and_weighting():
-    from tg_guardian.handlers.giveaway import (
-        MAX_BONUS_CHANNELS,
-        _parse_bonus_channels,
-        _weighted_shuffle_entrants,
-        _build_airdrop_card,
-    )
-    from tg_guardian.database.models import GiftAirdropClaim
-    from types import SimpleNamespace
+def test_giveaway_bonus_channels_and_weighting() -> None:
     import json
 
-    assert MAX_BONUS_CHANNELS == 2
+    from handlers import giveaway as gw_mod
 
-    # Verify capping at 2
+    assert gw_mod.MAX_BONUS_CHANNELS == 2
+
+    # Verify capping at 2 and deduplication by chat ID
     raw = [
         {"id": -100111, "title": "Bonus1", "url": "https://t.me/Bonus1"},
+        {"id": -100111, "title": "Bonus1Dup", "url": "https://t.me/Bonus1"},
         {"id": -100222, "title": "Bonus2", "url": "https://t.me/Bonus2"},
         {"id": -100333, "title": "Bonus3", "url": "https://t.me/Bonus3"},
     ]
-    parsed = _parse_bonus_channels(json.dumps(raw))
+    parsed = gw_mod._parse_bonus_channels(json.dumps(raw))
     assert len(parsed) == 2
     assert parsed[0]["id"] == -100111
     assert parsed[1]["id"] == -100222
@@ -100,11 +95,11 @@ def test_giveaway_bonus_channels_and_weighting():
     # Verify weighted shuffle accounts for channel_bonus even when ref_bonus_max == 0
     e1 = SimpleNamespace(user_id=1, bonus_entries=0, channel_bonus=0)
     e2 = SimpleNamespace(user_id=2, bonus_entries=0, channel_bonus=2)
-    pool = _weighted_shuffle_entrants([e1, e2], ref_bonus_max=0, bonus_channel_count=2)
+    pool = gw_mod._weighted_shuffle_entrants([e1, e2], ref_bonus_max=0, bonus_channel_count=2)
     assert len(pool) == 2
     assert {e.user_id for e in pool} == {1, 2}
 
-    # Verify card formatting under Bonus Entries
+    # Verify card formatting under Bonus Entries (both channels + referral bonus)
     drop = SimpleNamespace(
         code="TEST",
         total_slots=1,
@@ -125,11 +120,33 @@ def test_giveaway_bonus_channels_and_weighting():
         ref_bonus_max=3,
         banner_file_id=None,
     )
-    text, markup = _build_airdrop_card(drop, [])
+    text, _ = gw_mod._build_airdrop_card(drop, [])
     assert "<b>Bonus Entries:</b>" in text
     assert "• +1 entry: Join @Bonus1" in text
     assert "• +1 entry: Join @Bonus2" in text
     assert "• +1 per friend invited (max 3)" in text
+
+    # Verify invite line is omitted when ref_bonus_max == 0 and overlapping required chat is excluded
+    drop_ch_only = SimpleNamespace(
+        **{
+            **drop.__dict__,
+            "ref_bonus_max": 0,
+            "bonus_channels": json.dumps([
+                {"id": -100999, "title": "MainGroup", "url": "https://t.me/MainGroup"},
+                {"id": -100111, "title": "Bonus1", "url": "https://t.me/Bonus1"},
+            ]),
+        }
+    )
+    text_ch_only, _ = gw_mod._build_airdrop_card(drop_ch_only, [])
+    assert "<b>Bonus Entries:</b>" in text_ch_only
+    assert "• +1 entry: Join @Bonus1" in text_ch_only
+    assert "MainGroup" not in text_ch_only.split("<b>Bonus Entries:</b>", 1)[1]
+    assert "friend invited" not in text_ch_only
+
+    # Verify entire Bonus Entries section is omitted when neither bonus is enabled
+    drop_no_bonus = SimpleNamespace(**{**drop.__dict__, "ref_bonus_max": 0, "bonus_channels": None})
+    text_no_bonus, _ = gw_mod._build_airdrop_card(drop_no_bonus, [])
+    assert "<b>Bonus Entries:</b>" not in text_no_bonus
 
 
 def test_chat_race_counts_and_winner() -> None:

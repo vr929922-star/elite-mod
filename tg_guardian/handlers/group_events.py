@@ -118,6 +118,15 @@ async def on_group_message(
                 message.from_user.username,
                 message.from_user.first_name,
             )
+        tracked_drops = await repo.list_active_airdrops_for_group_messages(message.chat.id)
+        for tdrop in tracked_drops:
+            await repo.increment_daily_chat(
+                message.chat.id,
+                f"ad:{tdrop.code}",
+                message.from_user.id,
+                message.from_user.username,
+                message.from_user.first_name,
+            )
         await giveaway_service.handle_message_event(
             message.bot,
             message.chat.id,

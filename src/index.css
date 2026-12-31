@@ -9,13 +9,21 @@
 @layer base {
   :root {
     color-scheme: dark;
+    --wine-bg: #120509;
+    --wine-surface: rgba(255, 255, 255, 0.065);
+    --wine-surface-hover: rgba(255, 255, 255, 0.11);
+    --wine-border: rgba(255, 255, 255, 0.14);
+    --crimson-a: #c21d4b;
+    --crimson-b: #780d2c;
+    --crimson-glow: rgba(194, 29, 75, 0.42);
   }
 
   html,
   body {
-    background-color: #09090b;
-    color: #f4f4f5;
+    background-color: #120509;
+    color: #f8f5f6;
     font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
   }
 
   h1,
@@ -36,21 +44,98 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Minimal high-contrast dark scrollbar */
+/* Ambient burgundy/crimson glass backdrop matching the reference Mini App video */
+.crimson-canvas {
+  background-color: #120509;
+  background-image:
+    radial-gradient(68% 42% at 85% 6%, rgba(190, 18, 60, 0.44) 0%, rgba(120, 13, 44, 0.18) 45%, transparent 78%),
+    radial-gradient(60% 45% at 12% 38%, rgba(159, 18, 57, 0.34) 0%, rgba(88, 12, 34, 0.12) 52%, transparent 80%),
+    radial-gradient(70% 48% at 78% 72%, rgba(205, 26, 72, 0.32) 0%, rgba(110, 14, 42, 0.14) 50%, transparent 80%),
+    linear-gradient(180deg, #16060b 0%, #1d0810 48%, #14050a 100%);
+}
+
+.glass-card {
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.045) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.glass-row {
+  background: linear-gradient(100deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.04) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.glass-row:hover {
+  background: linear-gradient(100deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.07) 100%);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.glass-nav {
+  background: linear-gradient(180deg, rgba(64, 18, 34, 0.82) 0%, rgba(34, 10, 19, 0.9) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(28px);
+  -webkit-backdrop-filter: blur(28px);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.nav-bubble-active {
+  background: linear-gradient(145deg, #d82b5c 0%, #8e1136 100%);
+  border: 1px solid rgba(255, 255, 255, 0.38);
+  box-shadow: 0 10px 26px rgba(216, 43, 92, 0.52), 0 0 0 5px rgba(24, 7, 13, 0.55),
+    inset 0 2px 6px rgba(255, 255, 255, 0.28);
+}
+
+.btn-crimson {
+  background: linear-gradient(135deg, #c81e4f 0%, #7d0d2d 100%);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 10px 24px rgba(185, 24, 70, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-crimson:hover {
+  filter: brightness(1.08);
+}
+
+.btn-crimson:active {
+  transform: scale(0.985);
+}
+
+/* Smooth spring transition for the floating bubble nav indicator */
+.bubble-spring {
+  transition: transform 340ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bubble-spring,
+  .glass-row,
+  .btn-crimson {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Minimal dark crimson scrollbar */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #09090b;
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #27272a;
-  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3f3f46;
+  background: rgba(255, 255, 255, 0.28);
 }

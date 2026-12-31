@@ -14,6 +14,7 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     ChosenInlineResult,
     InlineKeyboardButton,
@@ -94,12 +95,16 @@ AIRDROP_POST_WIZARD: dict[int, str] = {}
 # {(airdrop_code, user_id): referrer_id} — preserves referrer across Must-Join retry
 _PENDING_REFERRERS: dict[tuple[str, int], int] = {}
 MAX_EXTRA_JOIN_CHATS = 4
+MAX_BONUS_CHANNELS = 2
 MAX_AIRDROP_POST_TARGETS = 5
 _REF_BONUS_OPTIONS: tuple[int, ...] = (0, 3, 5, 10, 20)
 # {user_id: [message_id, ...]} — tracks active wizard messages for /cancel cleanup
 USER_FLOW_MESSAGES: dict[int, list[int]] = {}
 # Airdrop flood-safety & concurrency state
 _BOT_USERNAME_CACHE: str | None = None
+_AIRDROP_MAX_CONCURRENT_SENDS = 15
+_AIRDROP_SEND_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+_AIRDROP_GIFT_ID_CACHE: dict[str, str] = {}
 _AIRDROP_LOCKS: dict[str, asyncio.Lock] = {}
 _AIRDROP_CLOSED_CODES: set[str] = set()
 _AIRDROP_FINALIZED_CODES: set[str] = set()
@@ -423,6 +428,59 @@ def _parse_extra_required_chats(raw: object) -> list[dict[str, object]]:
         if len(out) >= MAX_EXTRA_JOIN_CHATS:
             break
     return out
+
+
+def _parse_bonus_channels(raw: object) -> list[dict[str, object]]:
+    if not raw:
+        return []
+    items = raw
+    if isinstance(raw, str):
+        try:
+            items = json.loads(raw)
+        except Exception:
+            return []
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, object]] = []
+    seen: set[int] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("id")
+        if cid is None:
+            continue
+        try:
+            cid_int = int(cid)
+        except (TypeError, ValueError):
+            continue
+        if cid_int in seen:
+            continue
+        seen.add(cid_int)
+        out.append(
+            {
+                "id": cid_int,
+                "title": str(item.get("title") or cid_int)[:255],
+                "url": str(item.get("url")).strip()[:255] if item.get("url") else None,
+            }
+        )
+        if len(out) >= MAX_BONUS_CHANNELS:
+            break
+    return out
+
+
+def _filter_bonus_channels(
+    bonus_channels: list[dict[str, object]],
+    required_ids: set[int],
+) -> list[dict[str, object]]:
+    return [ch for ch in bonus_channels if int(ch["id"]) not in required_ids][:MAX_BONUS_CHANNELS]
+
+
+def _get_drop_bonus_channels(drop: GiftAirdrop) -> list[dict[str, object]]:
+    req_ids = {int(ch["id"]) for ch in _get_all_required_chats(drop)}
+    return _filter_bonus_channels(
+        _parse_bonus_channels(getattr(drop, "bonus_channels", None)),
+        req_ids,
+    )
 
 
 def _get_all_required_chats(drop: GiftAirdrop) -> list[dict[str, object]]:
@@ -1816,7 +1874,7 @@ async def handle_private_wizard_forwarded(message: Message, session: AsyncSessio
         await handle_private_wizard_text(message, session)
         return
     wiz_ad_fwd = AIRDROP_WIZARD.get(message.from_user.id)
-    if wiz_ad_fwd and wiz_ad_fwd.get("step") in {"required_chat", "extra_required_chat"}:
+    if wiz_ad_fwd and wiz_ad_fwd.get("step") in {"required_chat", "extra_required_chat", "bonus_channel"}:
         await handle_private_wizard_text(message, session)
         return
 
@@ -2019,6 +2077,11 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 continue
             extras.append({"id": ex_id, "title": ex_title, "url": ex_url})
         wiz_ad_pre["extra_required_chats"] = extras
+        req_ids = {int(req_id)} | {int(x["id"]) for x in extras}
+        wiz_ad_pre["bonus_channels"] = _filter_bonus_channels(
+            _parse_bonus_channels(wiz_ad_pre.get("bonus_channels")),
+            req_ids,
+        )
         wiz_ad_pre["step"] = "ready"
         text, markup = _airdrop_payment_prompt(wiz_ad_pre, user_id=user_id)
         prefix = ("\n".join(extra_errs) + "\n\n") if extra_errs else ""
@@ -2063,6 +2126,60 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
             return
 
         wiz_ad_pre["extra_required_chats"] = extras
+        req_ids = ({primary_id} if primary_id is not None else set()) | {int(x["id"]) for x in extras}
+        wiz_ad_pre["bonus_channels"] = _filter_bonus_channels(
+            _parse_bonus_channels(wiz_ad_pre.get("bonus_channels")),
+            req_ids,
+        )
+        wiz_ad_pre["step"] = "ready"
+        text, markup = _airdrop_payment_prompt(wiz_ad_pre, user_id=user_id)
+        prefix = ("\n".join(notes) + "\n\n") if notes else ""
+        await _reply_tracked(message, f"{prefix}{text}", reply_markup=markup)
+        return
+
+    # 0d. /airdrop bonus_channel step (up to 2 optional channels granting +1 bonus entry each)
+    if wiz_ad_pre and str(wiz_ad_pre.get("step")) == "bonus_channel":
+        req_refs = _extract_chat_refs_from_message(message)
+        if not req_refs:
+            await _reply_tracked(
+                message,
+                "Please send 1 or 2 channel/group <code>@username</code>s, public <code>t.me/</code> links, "
+                "chat IDs (<code>-100...</code>), or <b>forward</b> a message from the bonus channel.",
+            )
+            return
+
+        bchans = _parse_bonus_channels(wiz_ad_pre.get("bonus_channels"))
+        primary_id = int(wiz_ad_pre["required_chat_id"]) if wiz_ad_pre.get("required_chat_id") is not None else None
+        extras = _parse_extra_required_chats(wiz_ad_pre.get("extra_required_chats"))
+        req_ids = ({primary_id} if primary_id is not None else set()) | {int(x["id"]) for x in extras}
+        if len(bchans) >= MAX_BONUS_CHANNELS:
+            await _reply_tracked(message, f"⚠️ Maximum of {MAX_BONUS_CHANNELS} bonus channels reached.")
+            return
+
+        added_any = False
+        notes = []
+        for req_ref in req_refs:
+            if len(bchans) >= MAX_BONUS_CHANNELS:
+                notes.append(f"ℹ️ Limit of {MAX_BONUS_CHANNELS} bonus channels reached.")
+                break
+            ch_id, ch_title, ch_url, err_html = await _resolve_extra_join_chat(message.bot, req_ref)
+            if err_html or ch_id is None:
+                notes.append(err_html or f"⚠️ Could not access {html.escape(str(req_ref))}.")
+                continue
+            if ch_id in req_ids:
+                notes.append(f"ℹ️ {html.escape(ch_title or str(req_ref))} is already a required Must-Join gate.")
+                continue
+            if any(int(x["id"]) == ch_id for x in bchans):
+                notes.append(f"ℹ️ {html.escape(ch_title or str(req_ref))} is already added as a bonus channel.")
+                continue
+            bchans.append({"id": ch_id, "title": ch_title, "url": ch_url})
+            added_any = True
+
+        if not added_any:
+            await _reply_tracked(message, "\n".join(notes) or "⚠️ Could not add those bonus channels.")
+            return
+
+        wiz_ad_pre["bonus_channels"] = bchans
         wiz_ad_pre["step"] = "ready"
         text, markup = _airdrop_payment_prompt(wiz_ad_pre, user_id=user_id)
         prefix = ("\n".join(notes) + "\n\n") if notes else ""
@@ -2298,6 +2415,10 @@ def _airdrop_default_state(host_name: str | None = None) -> dict[str, object]:
         "required_chat_title": None,
         "required_chat_url": None,
         "extra_required_chats": [],
+        "bonus_channels": [],
+        "min_messages": 0,
+        "msg_bonus_per": 0,
+        "msg_bonus_max": 0,
         "ref_bonus_max": 0,
     }
 
@@ -2473,6 +2594,18 @@ def _airdrop_payment_prompt(
         req_line = " · ".join(f"<b>{lbl}</b>" for lbl in all_labels) + f" <i>({total_gates}/{1 + MAX_EXTRA_JOIN_CHATS})</i>"
     else:
         req_line = "<i>⚠️ Required — tap Edit Gate to select your channel/group</i>"
+    req_ids = (
+        {int(wiz["required_chat_id"])} if wiz.get("required_chat_id") is not None else set()
+    ) | {int(x["id"]) for x in extras}
+    bchans = _filter_bonus_channels(_parse_bonus_channels(wiz.get("bonus_channels")), req_ids)
+    if bchans:
+        bchan_labels = [html.escape(str(x.get("title") or x["id"])) for x in bchans]
+        bchan_line = (
+            " · ".join(f"<b>+1: {lbl}</b>" for lbl in bchan_labels)
+            + f" <i>({len(bchans)}/{MAX_BONUS_CHANNELS})</i>"
+        )
+    else:
+        bchan_line = "<i>None (optional — join for +1 entry)</i>"
     ref_max = max(0, int(wiz.get("ref_bonus_max", 0) or 0))
     ref_line = (
         f"🎁 <b>+1 entry per friend invited</b> <i>(max {ref_max})</i>"
@@ -2505,6 +2638,7 @@ def _airdrop_payment_prompt(
         f"• <b>Banner:</b> {banner_line}\n"
         f"• <b>Comment:</b> {comment_line}\n"
         f"• <b>Must Join:</b> {req_line}\n"
+        f"• <b>Bonus Chans:</b> {bchan_line}\n"
         f"• <b>Ref Bonus:</b> {ref_line}\n"
         f"{cost_block}"
         f"{footer_note}"
@@ -2524,6 +2658,20 @@ def _airdrop_payment_prompt(
         )
     if gate_row:
         addon_rows.append(gate_row)
+    bchan_row: list[InlineKeyboardButton] = []
+    if len(bchans) < MAX_BONUS_CHANNELS:
+        bchan_row.append(
+            InlineKeyboardButton(
+                text=f"✨ Add Bonus Channel ({len(bchans)}/{MAX_BONUS_CHANNELS})",
+                callback_data="ad:add_bchan",
+            )
+        )
+    if bchans:
+        bchan_row.append(
+            InlineKeyboardButton(text="🗑 Clear Bonus Channels", callback_data="ad:clr_bchans")
+        )
+    if bchan_row:
+        addon_rows.append(bchan_row)
     banner_row: list[InlineKeyboardButton] = [
         InlineKeyboardButton(
             text="🔄 Change Banner" if has_banner else "✨ Add Banner",
@@ -2572,6 +2720,11 @@ def _build_airdrop_preview_drop(wiz: dict[str, object], user) -> SimpleNamespace
     )
     extras = _parse_extra_required_chats(wiz.get("extra_required_chats"))
     extra_json = json.dumps(extras, ensure_ascii=False) if extras else None
+    req_ids = (
+        {int(wiz["required_chat_id"])} if wiz.get("required_chat_id") is not None else set()
+    ) | {int(x["id"]) for x in extras}
+    bchans = _filter_bonus_channels(_parse_bonus_channels(wiz.get("bonus_channels")), req_ids)
+    bchans_json = json.dumps(bchans, ensure_ascii=False) if bchans else None
     host_name = str(wiz.get("host_name") or _default_user_host_name(user)).strip()[:64] or None
     banner_id = str(wiz.get("banner_file_id") or "").strip() or None
     return SimpleNamespace(
@@ -2588,6 +2741,10 @@ def _build_airdrop_preview_drop(wiz: dict[str, object], user) -> SimpleNamespace
         required_chat_title=wiz.get("required_chat_title"),
         required_chat_url=wiz.get("required_chat_url"),
         extra_required_chats=extra_json,
+        bonus_channels=bchans_json,
+        min_messages=max(0, int(wiz.get("min_messages", 0) or 0)),
+        msg_bonus_per=max(0, int(wiz.get("msg_bonus_per", 0) or 0)),
+        msg_bonus_max=max(0, min(5, int(wiz.get("msg_bonus_max", 0) or 0))),
         ref_bonus_max=max(0, min(50, int(wiz.get("ref_bonus_max", 0) or 0))),
         banner_file_id=banner_id,
         is_active=True,
@@ -2722,7 +2879,7 @@ async def _resolve_required_chat(
                 None,
                 f"⚠️ I need to be added in <b>{chat_label}</b> before you can host an airdrop there!",
             )
-        if chat_type == "channel" and bot_status not in {"creator", "administrator"}:
+        if bot_status not in {"creator", "administrator"}:
             return (
                 None,
                 None,
@@ -3445,6 +3602,49 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
         await callback.answer("Extra join gates cleared.")
         return
 
+    if action == "add_bchan":
+        req_ids = (
+            {int(wiz["required_chat_id"])} if wiz.get("required_chat_id") is not None else set()
+        ) | {int(x["id"]) for x in _parse_extra_required_chats(wiz.get("extra_required_chats"))}
+        bchans = _filter_bonus_channels(_parse_bonus_channels(wiz.get("bonus_channels")), req_ids)
+        wiz["bonus_channels"] = bchans
+        if len(bchans) >= MAX_BONUS_CHANNELS:
+            await callback.answer(
+                f"Maximum of {MAX_BONUS_CHANNELS} bonus channels reached.",
+                show_alert=True,
+            )
+            return
+        wiz["step"] = "bonus_channel"
+        wiz.pop("in_preview", None)
+        await _edit_or_replace_wizard_msg(
+            callback,
+            user_id,
+            f"✨ <b>Add Bonus Channel ({len(bchans) + 1}/{MAX_BONUS_CHANNELS})</b>\n\n"
+            f"Send 1 or 2 channel/group <code>@username</code>s, public <code>t.me/</code> links, "
+            f"chat IDs (<code>-100...</code>), or <b>forward</b> a post from it.\n\n"
+            f"<i>Entrants who join earn <b>+1 bonus entry</b> per channel (optional, up to {MAX_BONUS_CHANNELS}). "
+            f"I must be added there (as admin for channels) so I can verify joins.</i>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="« Back to Review", callback_data="ad:step_ready"),
+                        InlineKeyboardButton(text="Cancel", callback_data="ad:cancel"),
+                    ]
+                ]
+            ),
+        )
+        await callback.answer()
+        return
+
+    if action == "clr_bchans":
+        wiz["bonus_channels"] = []
+        wiz["step"] = "ready"
+        wiz.pop("in_preview", None)
+        text, markup = _airdrop_payment_prompt(wiz, user_id=user_id)
+        await _edit_or_replace_wizard_msg(callback, user_id, text, markup)
+        await callback.answer("Bonus channels cleared.")
+        return
+
     if action == "ref_toggle":
         cur = int(wiz.get("ref_bonus_max", 0) or 0)
         try:
@@ -3539,6 +3739,9 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
 
         extra_chats_list = _parse_extra_required_chats(wiz.get("extra_required_chats"))
         extra_chats_json = json.dumps(extra_chats_list, ensure_ascii=False) if extra_chats_list else None
+        req_ids = {int(req_id)} | {int(x["id"]) for x in extra_chats_list}
+        bonus_chats_list = _filter_bonus_channels(_parse_bonus_channels(wiz.get("bonus_channels")), req_ids)
+        bonus_chats_json = json.dumps(bonus_chats_list, ensure_ascii=False) if bonus_chats_list else None
         ref_bonus_max = max(0, min(50, int(wiz.get("ref_bonus_max", 0) or 0)))
         ends_at = datetime.now(timezone.utc) + timedelta(seconds=duration_sec)
         code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
@@ -3587,6 +3790,10 @@ async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
                 required_chat_title=req_title,
                 required_chat_url=req_url,
                 extra_required_chats=extra_chats_json,
+                bonus_channels=bonus_chats_json,
+                min_messages=max(0, int(wiz.get("min_messages", 0) or 0)),
+                msg_bonus_per=max(0, int(wiz.get("msg_bonus_per", 0) or 0)),
+                msg_bonus_max=max(0, min(5, int(wiz.get("msg_bonus_max", 0) or 0))),
                 ref_bonus_max=ref_bonus_max,
                 is_custom_prize=True,
                 banner_file_id=banner_file_id,
@@ -3875,10 +4082,26 @@ def _build_airdrop_card(
         else html.escape(_format_duration_label(drop.duration_sec))
     )
 
+    min_msgs = max(0, int(getattr(drop, "min_messages", 0) or 0))
+    if min_msgs > 0:
+        primary_chats = _get_all_required_chats(drop)
+        target_ref = _format_single_chat_ref(primary_chats[0]) if primary_chats else "the group"
+        cond_html = f"{cond_html}\n• Send {min_msgs} messages in {target_ref}"
+
     ref_max = max(0, int(getattr(drop, "ref_bonus_max", 0) or 0))
+    msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
+    msg_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
+    bchans = _get_drop_bonus_channels(drop)
+    bonus_lines: list[str] = []
+    for bch in bchans:
+        bonus_lines.append(f"• +1 entry: Join {_format_single_chat_ref(bch)}")
+    if msg_max > 0 and msg_per > 0:
+        bonus_lines.append(f"• +1 per {msg_per} messages (max +{msg_max})")
+    if ref_max > 0:
+        bonus_lines.append(f"• +1 per friend invited (max {ref_max})")
     bonus_block = (
-        f"\n\n<b>Bonus Entries:</b>\n+1 per friend invited · max {ref_max}"
-        if ref_max > 0
+        "\n\n<b>Bonus Entries:</b>\n" + "\n".join(bonus_lines)
+        if bonus_lines
         else ""
     )
 
@@ -4185,13 +4408,58 @@ async def _process_airdrop_entry(
 
     bot_username = await _get_bot_username(bot)
     time_left = _format_tg_time_relative(drop.ends_at)
+    bchans = _get_drop_bonus_channels(drop)
+    min_msgs = max(0, int(getattr(drop, "min_messages", 0) or 0))
+    msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
+    msg_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
+    user_msgs = (
+        await repo.get_user_airdrop_message_count(drop.required_chat_id, drop.code, user_id)
+        if (min_msgs > 0 or (msg_max > 0 and msg_per > 0))
+        else 0
+    )
+    computed_msg_bonus = (
+        min(msg_max, user_msgs // msg_per)
+        if (msg_max > 0 and msg_per > 0)
+        else 0
+    )
+
     if existing is not None:
         cur_bonus = int(getattr(existing, "bonus_entries", 0) or 0)
+        ch_bonus = int(getattr(existing, "channel_bonus", 0) or 0)
+        cur_msg_bonus = int(getattr(existing, "msg_bonus", 0) or 0)
+        dirty = False
+        if bchans:
+            verified_ch_bonus = 0
+            for bch in bchans:
+                if await _check_user_joined_chat(bot, int(bch["id"]), user_id):
+                    verified_ch_bonus += 1
+            if verified_ch_bonus != ch_bonus:
+                ch_bonus = await repo.update_airdrop_claim_channel_bonus(
+                    drop.id, user_id, verified_ch_bonus
+                )
+                dirty = True
+        if msg_max > 0 and msg_per > 0 and computed_msg_bonus != cur_msg_bonus:
+            cur_msg_bonus = await repo.update_airdrop_claim_msg_bonus(
+                drop.id, user_id, computed_msg_bonus, max_cap=msg_max
+            )
+            dirty = True
+        if dirty:
+            await session.commit()
+        ch_bonus_note = (
+            f"\n• <b>Bonus Channel Entries:</b> <b>+{ch_bonus}/{len(bchans)}</b>"
+            if bchans
+            else ""
+        )
+        msg_bonus_note = (
+            f"\n• <b>Message Bonus Entries:</b> <b>+{cur_msg_bonus}/{msg_max}</b>"
+            if (msg_max > 0 and msg_per > 0)
+            else ""
+        )
         ref_note = _format_ref_share_note(bot_username, drop, user_id, cur_bonus)
         return (
             "already_entered",
             f"✅ You already entered this giveaway! Good luck! ✨\n"
-            f"<i>Time left: {time_left} · Winners will be DMed when the timer ends.</i>{ref_note}",
+            f"<i>Time left: {time_left} · Winners will be DMed when the timer ends.</i>{ch_bonus_note}{msg_bonus_note}{ref_note}",
             None,
         )
 
@@ -4213,6 +4481,22 @@ async def _process_airdrop_entry(
                 _build_join_gate_markup(drop, missing_chats),
             )
 
+    if min_msgs > 0 and user_msgs < min_msgs:
+        remaining = min_msgs - user_msgs
+        chat_title = html.escape(str(drop.required_chat_title or "the group"))
+        return (
+            "messages_required",
+            f"⚠️ You need <b>{remaining} more message{'s' if remaining != 1 else ''}</b> in <b>{chat_title}</b> "
+            f"(<b>{user_msgs}/{min_msgs}</b> completed) before entering.\n"
+            f"<i>Use <code>/eligibility</code> to view your progress card.</i>",
+            None,
+        )
+
+    verified_ch_bonus = 0
+    for bch in bchans:
+        if await _check_user_joined_chat(bot, int(bch["id"]), user_id):
+            verified_ch_bonus += 1
+
     lock = _get_airdrop_lock(clean_code)
     credited_info: tuple[int, int] | None = None
     ref_max = max(0, int(getattr(drop, "ref_bonus_max", 0) or 0))
@@ -4223,6 +4507,8 @@ async def _process_airdrop_entry(
             username=username,
             first_name=first_name,
             referred_by=effective_ref,
+            channel_bonus=verified_ch_bonus,
+            msg_bonus=computed_msg_bonus,
         )
         if status == "ok" and effective_ref and ref_max > 0 and effective_ref != user_id:
             credited_info = await repo.credit_airdrop_referral_bonus(
@@ -4235,11 +4521,16 @@ async def _process_airdrop_entry(
 
     if status == "already_entered":
         cur_bonus = int(getattr(existing, "bonus_entries", 0) or 0) if existing is not None else 0
+        ch_bonus_note = (
+            f"\n• <b>Bonus Channel Entries:</b> <b>+{verified_ch_bonus}/{len(bchans)}</b>"
+            if bchans
+            else ""
+        )
         ref_note = _format_ref_share_note(bot_username, drop, user_id, cur_bonus)
         return (
             "already_entered",
             f"✅ You already entered this giveaway! Good luck! ✨\n"
-            f"<i>Time left: {time_left} · Winners will be DMed when the timer ends.</i>{ref_note}",
+            f"<i>Time left: {time_left} · Winners will be DMed when the timer ends.</i>{ch_bonus_note}{ref_note}",
             None,
         )
     if status != "ok":
@@ -4262,30 +4553,42 @@ async def _process_airdrop_entry(
             )
 
     win_word = "winner" if drop.total_slots == 1 else "winners"
+    ch_bonus_note = (
+        f"\n• <b>Bonus Channel Entries:</b> <b>+{verified_ch_bonus}/{len(bchans)}</b>"
+        if bchans
+        else ""
+    )
     ref_note = _format_ref_share_note(bot_username, drop, user_id, 0)
     return (
         "ok",
         f"✅ <b>You entered the giveaway! Good luck! ✨</b>\n\n"
         f"• <b>Prize:</b> {drop.total_slots}× {html.escape(drop.gift_label)} ({drop.total_slots} random {win_word})\n"
         f"• <b>Total Entries:</b> {total_entries}\n"
-        f"• <b>Time Left:</b> {time_left}\n\n"
+        f"• <b>Time Left:</b> {time_left}{ch_bonus_note}\n\n"
         f"<i>Stay in all required channel(s)/group(s) until the draw finishes — I'll DM you the winners list as soon as the timer ends!</i>{ref_note}",
         None,
     )
 
 
 def _weighted_shuffle_entrants(
-    entrants: list[GiftAirdropClaim], ref_bonus_max: int
+    entrants: list[GiftAirdropClaim],
+    ref_bonus_max: int,
+    bonus_channel_count: int = 0,
+    msg_bonus_max: int = 0,
 ) -> list[GiftAirdropClaim]:
     """Efraimidis-Spirakis weighted random ordering without duplicate winners."""
     if not entrants:
         return []
     cap = max(0, int(ref_bonus_max))
+    ch_cap = max(0, min(MAX_BONUS_CHANNELS, int(bonus_channel_count)))
+    m_cap = max(0, min(5, int(msg_bonus_max)))
     rng = secrets.SystemRandom()
     scored: list[tuple[float, GiftAirdropClaim]] = []
     for e in entrants:
         bonus = min(max(0, int(getattr(e, "bonus_entries", 0) or 0)), cap) if cap > 0 else 0
-        weight = 1 + bonus
+        ch_bonus = min(max(0, int(getattr(e, "channel_bonus", 0) or 0)), ch_cap) if ch_cap > 0 else 0
+        m_bonus = min(max(0, int(getattr(e, "msg_bonus", 0) or 0)), m_cap) if m_cap > 0 else 0
+        weight = 1 + bonus + ch_bonus + m_bonus
         u = max(rng.random(), 1e-12)
         key = u ** (1.0 / weight)
         scored.append((key, e))
@@ -4299,7 +4602,11 @@ async def _execute_airdrop_raffle_draw(
     repo = GuardianRepository(session)
     entrants = await repo.list_airdrop_claims(drop.id)
     ref_max = max(0, int(getattr(drop, "ref_bonus_max", 0) or 0))
-    pool = _weighted_shuffle_entrants(list(entrants), ref_max)
+    m_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
+    bchans = _get_drop_bonus_channels(drop)
+    pool = _weighted_shuffle_entrants(
+        list(entrants), ref_max, bonus_channel_count=len(bchans), msg_bonus_max=m_max
+    )
     all_chats = _get_all_required_chats(drop)
 
     winners: list[GiftAirdropClaim] = []
@@ -4663,10 +4970,17 @@ async def cb_airdrop_reroll(callback: CallbackQuery, session: AsyncSession) -> N
         return
 
     ref_max = max(0, int(getattr(drop, "ref_bonus_max", 0) or 0))
+    m_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
+    bchans = _get_drop_bonus_channels(drop)
     prev_winner_ids = {e.user_id for e in entrants if getattr(e, "is_winner", False)}
     fresh_pool = [e for e in entrants if e.user_id not in prev_winner_ids]
-    ordered_pool = _weighted_shuffle_entrants(fresh_pool, ref_max) + _weighted_shuffle_entrants(
-        [e for e in entrants if e.user_id in prev_winner_ids], ref_max
+    ordered_pool = _weighted_shuffle_entrants(
+        fresh_pool, ref_max, bonus_channel_count=len(bchans), msg_bonus_max=m_max
+    ) + _weighted_shuffle_entrants(
+        [e for e in entrants if e.user_id in prev_winner_ids],
+        ref_max,
+        bonus_channel_count=len(bchans),
+        msg_bonus_max=m_max,
     )
     all_chats = _get_all_required_chats(drop)
     target_winners = max(1, int(drop.total_slots))
@@ -4802,8 +5116,12 @@ async def cb_airdrop_reroll_one(callback: CallbackQuery, session: AsyncSession) 
         return
 
     all_chats = _get_all_required_chats(drop)
+    bchans = _get_drop_bonus_channels(drop)
+    m_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
     replacement: GiftAirdropClaim | None = None
-    for candidate in _weighted_shuffle_entrants(fresh_pool, ref_max):
+    for candidate in _weighted_shuffle_entrants(
+        fresh_pool, ref_max, bonus_channel_count=len(bchans), msg_bonus_max=m_max
+    ):
         left_any = False
         for ch in all_chats:
             if not await _check_user_joined_chat(callback.bot, int(ch["id"]), candidate.user_id):
@@ -5412,3 +5730,70 @@ async def cb_endairdrop_action(callback: CallbackQuery, session: AsyncSession) -
         with suppress(TelegramAPIError):
             await callback.message.edit_text(resp_html, reply_markup=None)
     await callback.answer("Drawing winners now!" if ok else "Already drawing.")
+
+
+@router.message(Command("eligibility"))
+async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
+    """Returns a minimal PNG eligibility card ONLY, showing message progress and a percentage ring."""
+    if not message.from_user:
+        return
+    from utils.rank_cards import fetch_user_avatar_bytes, render_eligibility_card_png
+
+    user = message.from_user
+    repo = GuardianRepository(session)
+    parts = (message.text or "").split(maxsplit=1)
+    arg_code = parts[1].strip() if len(parts) > 1 else ""
+
+    drop: GiftAirdrop | None = None
+    if arg_code:
+        drop = await repo.get_gift_airdrop_by_code(arg_code)
+    elif message.chat.type in {"group", "supergroup"}:
+        drop = await repo.get_latest_active_airdrop_for_chat(message.chat.id)
+    if drop is None:
+        return
+
+    all_chats = _get_all_required_chats(drop)
+    joined_req = 0
+    for ch in all_chats:
+        if await _check_user_joined_chat(message.bot, int(ch["id"]), user.id):
+            joined_req += 1
+
+    bchans = _get_drop_bonus_channels(drop)
+    ch_bonus = 0
+    for bch in bchans:
+        if await _check_user_joined_chat(message.bot, int(bch["id"]), user.id):
+            ch_bonus += 1
+
+    msgs_done = await repo.get_user_airdrop_message_count(drop.required_chat_id, drop.code, user.id)
+    msgs_req = max(0, int(getattr(drop, "min_messages", 0) or 0))
+    msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
+    msg_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
+    msg_bonus = min(msg_max, msgs_done // msg_per) if (msg_max > 0 and msg_per > 0) else 0
+
+    existing_claim = await repo.get_airdrop_claim(drop.id, user.id)
+    inv_bonus = int(getattr(existing_claim, "bonus_entries", 0) or 0) if existing_claim else 0
+
+    avatar_bytes = await fetch_user_avatar_bytes(message.bot, user.id)
+    png_bytes = render_eligibility_card_png(
+        user_id=user.id,
+        first_name=user.first_name or f"User {user.id}",
+        username=user.username,
+        group_title=str(drop.required_chat_title or message.chat.title or "Giveaway"),
+        group_username=(
+            getattr(message.chat, "username", None)
+            if message.chat.id == drop.required_chat_id
+            else None
+        ),
+        prize_label=drop.gift_label or "Giveaway",
+        messages_completed=msgs_done,
+        messages_required=msgs_req,
+        joined_required=joined_req,
+        total_required=len(all_chats),
+        channel_bonus=ch_bonus,
+        msg_bonus=msg_bonus,
+        invite_bonus=inv_bonus,
+        avatar_bytes=avatar_bytes,
+    )
+    await message.reply_photo(
+        photo=BufferedInputFile(png_bytes, filename=f"eligibility_{drop.code}.png"),
+    )

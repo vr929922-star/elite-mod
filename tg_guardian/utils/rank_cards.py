@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import re
 import time
 from pathlib import Path
@@ -19,25 +20,35 @@ except ImportError:  # pragma: no cover - runtime dependency in requirements.txt
 
 logger = logging.getLogger("elitemoderationbot.rank_cards")
 
-# Design tokens matching Graphite & Ivory Member Rank Card UI
-BG_CANVAS = (22, 22, 25)
-BG_CANVAS_TOP = (27, 27, 30)
-BG_CANVAS_BOTTOM = (18, 18, 20)
-HEADER_LIGHT = (247, 244, 237)
-HEADER_MUTED = (142, 142, 149)
-CARD_WHITE = (247, 244, 237)
-CARD_BORDER = (232, 226, 214)
-CARD_SHADOW = (8, 8, 10)
-CRIMSON_TOP = (182, 22, 32)
-CRIMSON_BOTTOM = (126, 9, 17)
-SOFT_PINK_BG = (245, 228, 225)
-SOFT_PINK_TEXT = (158, 20, 27)
-SLATE_PILL_BG = (234, 229, 218)
-SLATE_PILL_TEXT = (74, 71, 64)
-TEXT_DARK = (17, 17, 20)
-TEXT_MUTED = (126, 123, 116)
+# Unified dark burgundy-obsidian glassmorphic design tokens matching /eligibility
+BG_CANVAS = (29, 9, 17)
+BG_CANVAS_TOP = (42, 14, 25)
+BG_CANVAS_MID = (29, 9, 17)
+BG_CANVAS_BOTTOM = (34, 10, 20)
+GLOW_CRIMSON = (208, 32, 82)
+
+HEADER_LIGHT = (255, 255, 255)
+HEADER_MUTED = (202, 184, 192)
+
+GLASS_FILL = (255, 255, 255, 18)
+GLASS_FILL_ALT = (255, 255, 255, 13)
+GLASS_BORDER = (255, 255, 255, 36)
+CARD_SHADOW = (10, 3, 6)
+
+CRIMSON_TOP = (225, 29, 72)
+CRIMSON_BOTTOM = (136, 19, 55)
+EMERALD = (52, 224, 161)
+ROSE_WARN = (251, 113, 133)
+
+SOFT_PINK_BG = (112, 24, 52, 220)
+SOFT_PINK_TEXT = (255, 210, 222)
+SLATE_PILL_BG = (255, 255, 255, 22)
+SLATE_PILL_TEXT = (228, 214, 220)
+
+TEXT_PRIMARY = (255, 255, 255)
+TEXT_MUTED = (196, 178, 186)
 TEXT_WHITE = (255, 255, 255)
-TEXT_WHITE_SOFT = (248, 218, 220)
+TEXT_WHITE_SOFT = (255, 220, 228)
 
 _AVATAR_CACHE: dict[int, tuple[float, bytes | None]] = {}
 _AVATAR_TTL_SEC = 300.0
@@ -85,7 +96,6 @@ def _font(size: int, *, bold: bool = False):
 
 def _clean_text(raw: str | None, fallback: str = "") -> str:
     txt = (raw or "").strip()
-    # Replace high astral emojis that DejaVuSans renders as blank boxes
     cleaned = re.sub(r"[\U00010000-\U0010FFFF\u2600-\u27BF\uFE0F]", "", txt).strip()
     return cleaned or fallback
 
@@ -125,7 +135,6 @@ def _make_crimson_gradient(size: tuple[int, int], radius: int) -> Image.Image:
     r1, g1, b1 = CRIMSON_TOP
     r2, g2, b2 = CRIMSON_BOTTOM
     denom = max(1, (sw - 1) + (sh - 1))
-    # Build per-row / diagonal gradient cleanly
     for y in range(sh):
         for x in range(sw):
             t = (x + y) / denom
@@ -147,9 +156,10 @@ def _draw_rounded_card(
     box: tuple[int, int, int, int],
     *,
     radius: int = 28,
-    fill: tuple[int, int, int] = CARD_WHITE,
-    border: tuple[int, int, int] = CARD_BORDER,
+    fill: tuple[int, int, int, int] = GLASS_FILL,
+    border: tuple[int, int, int, int] = GLASS_BORDER,
 ) -> None:
+    """Alpha-composites a frosted dark-burgundy glass card onto the canvas."""
     x1, y1, x2, y2 = box
     w = x2 - x1
     h = y2 - y1
@@ -159,54 +169,80 @@ def _draw_rounded_card(
     d.rounded_rectangle(
         (0, 3 * scale, w * scale - 1, (h + 3) * scale - 1),
         radius=radius * scale,
-        fill=(*CARD_SHADOW, 180),
+        fill=(*CARD_SHADOW, 110),
     )
     d.rounded_rectangle(
         (0, 0, w * scale - 1, h * scale - 1),
         radius=radius * scale,
-        fill=(*fill, 255),
-        outline=(*border, 255),
+        fill=fill,
+        outline=border,
         width=scale,
     )
     out = layer.resize((w, h + 6), Image.Resampling.LANCZOS)
-    canvas.paste(out, (x1, y1), out)
+    canvas.alpha_composite(out, (x1, y1))
+
+
+def _new_burgundy_canvas(w: int, h: int) -> Image.Image:
+    """Creates the deep burgundy-obsidian glassmorphic backdrop with soft crimson glow."""
+    img = Image.new("RGBA", (w, h), (*BG_CANVAS, 255))
+    px = img.load()
+    assert px is not None
+    r1, g1, b1 = BG_CANVAS_TOP
+    r2, g2, b2 = BG_CANVAS_MID
+    r3, g3, b3 = BG_CANVAS_BOTTOM
+    gx, gy = w * 0.20, h * 0.14
+    gr_sq = float(max(w, h) * 0.56) ** 2
+    gr, gg, gb = GLOW_CRIMSON
+    denom_y = max(1, h - 1)
+    for y in range(h):
+        ty = y / denom_y
+        if ty < 0.55:
+            lt = ty / 0.55
+            br = r1 + (r2 - r1) * lt
+            bg = g1 + (g2 - g1) * lt
+            bb = b1 + (b2 - b1) * lt
+        else:
+            lt = (ty - 0.55) / 0.45
+            br = r2 + (r3 - r2) * lt
+            bg = g2 + (g3 - g2) * lt
+            bb = b2 + (b3 - b2) * lt
+        dy_sq = (y - gy) ** 2
+        for x in range(w):
+            dist_sq = (x - gx) ** 2 + dy_sq
+            if dist_sq < gr_sq:
+                strength = (1.0 - math.sqrt(dist_sq / gr_sq)) ** 1.6 * 0.28
+                cr = int(min(255, br + (gr - br) * strength))
+                cg = int(min(255, bg + (gg - bg) * strength))
+                cb = int(min(255, bb + (gb - bb) * strength))
+            else:
+                cr, cg, cb = int(br), int(bg), int(bb)
+            px[x, y] = (cr, cg, cb, 255)
+    # Subtle outer frame border
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((1, 1, w - 2, h - 2), radius=30, outline=(255, 255, 255, 28), width=2)
+    return img
 
 
 def _new_graphite_canvas(w: int, h: int) -> Image.Image:
-    """Creates a subtle vertical charcoal graphite backdrop (#1B1B1E -> #121214)."""
-    img = Image.new("RGBA", (w, h), (*BG_CANVAS, 255))
-    d = ImageDraw.Draw(img)
-    r1, g1, b1 = BG_CANVAS_TOP
-    r2, g2, b2 = BG_CANVAS_BOTTOM
-    denom = max(1, h - 1)
-    for y in range(h):
-        t = y / denom
-        col = (
-            int(r1 + (r2 - r1) * t),
-            int(g1 + (g2 - g1) * t),
-            int(b1 + (b2 - b1) * t),
-            255,
-        )
-        d.line((0, y, w - 1, y), fill=col)
-    return img
+    """Backward-compatible alias delegating to the unified dark burgundy canvas."""
+    return _new_burgundy_canvas(w, h)
 
 
 def _draw_group_pill(canvas: Image.Image, group_tag: str, right_x: int, top_y: int) -> None:
     draw = ImageDraw.Draw(canvas)
     pill_font = _font(21, bold=True)
     safe_tag = _fit_text(draw, _clean_text(group_tag, "Group"), pill_font, 420)
-    tw, th = _text_size(draw, safe_tag, pill_font)
+    tw, _ = _text_size(draw, safe_tag, pill_font)
     pw = max(120, tw + 48)
     ph = 44
     pill = _make_crimson_gradient((pw, ph), radius=22)
     px = right_x - pw
-    canvas.paste(pill, (px, top_y), pill)
+    canvas.alpha_composite(pill, (px, top_y))
     pd = ImageDraw.Draw(canvas)
     _draw_centered_text(pd, px + pw / 2, top_y + ph / 2, safe_tag, pill_font, TEXT_WHITE)
 
 
 def _build_bot_logo_icon(size: int = 54) -> Image.Image:
-    """Loads the bundled bot logo (cropped to its ivory squircle) with procedural Graphite & Ivory fallback."""
     cached = _BOT_LOGO_CACHE.get(size)
     if cached is not None:
         return cached.copy()
@@ -221,7 +257,6 @@ def _build_bot_logo_icon(size: int = 54) -> Image.Image:
         try:
             src = Image.open(BOT_LOGO_PATH).convert("RGBA")
             w0, h0 = src.size
-            # Crop tightly around the centered ivory squircle (15.8%..84.2%)
             x1 = int(w0 * 0.1582)
             y1 = int(h0 * 0.1582)
             x2 = int(w0 * 0.8418)
@@ -242,27 +277,24 @@ def _build_bot_logo_icon(size: int = 54) -> Image.Image:
         d.rounded_rectangle(
             (0, 0, ss - 1, ss - 1),
             radius=radius,
-            fill=(*CARD_WHITE, 255),
-            outline=(*CARD_BORDER, 255),
+            fill=(247, 244, 237, 255),
+            outline=(232, 226, 214, 255),
             width=scale,
         )
-        # Charcoal cat/mask silhouette matching the brand emblem
         pad = int(ss * 0.20)
         d.rounded_rectangle(
             (pad, int(ss * 0.26), ss - pad, int(ss * 0.78)),
             radius=int(ss * 0.10),
-            fill=(*BG_CANVAS, 255),
+            fill=(24, 10, 16, 255),
         )
-        # Left & right ears
         d.polygon(
             [(pad, int(ss * 0.36)), (pad, int(ss * 0.20)), (int(ss * 0.38), int(ss * 0.30))],
-            fill=(*BG_CANVAS, 255),
+            fill=(24, 10, 16, 255),
         )
         d.polygon(
             [(ss - pad, int(ss * 0.36)), (ss - pad, int(ss * 0.20)), (int(ss * 0.62), int(ss * 0.30))],
-            fill=(*BG_CANVAS, 255),
+            fill=(24, 10, 16, 255),
         )
-        # White curved happy eyes
         for ex in (int(ss * 0.35), int(ss * 0.65)):
             d.pieslice(
                 (ex - int(ss * 0.08), int(ss * 0.56), ex + int(ss * 0.08), int(ss * 0.68)),
@@ -270,26 +302,21 @@ def _build_bot_logo_icon(size: int = 54) -> Image.Image:
                 end=360,
                 fill=(255, 255, 255, 255),
             )
-        # Crimson bow with ivory outline
         cx, cy = ss // 2, int(ss * 0.36)
         bw, bh = int(ss * 0.18), int(ss * 0.10)
         d.polygon(
             [(cx, cy), (cx - bw, cy - bh), (cx - bw, cy + bh)],
             fill=(*CRIMSON_TOP, 255),
-            outline=(*CARD_WHITE, 255),
         )
         d.polygon(
             [(cx, cy), (cx + bw, cy - bh), (cx + bw, cy + bh)],
             fill=(*CRIMSON_TOP, 255),
-            outline=(*CARD_WHITE, 255),
         )
         kr = int(ss * 0.055)
         d.rounded_rectangle(
             (cx - kr, cy - kr, cx + kr, cy + kr),
             radius=max(3, kr // 2),
             fill=(*CRIMSON_BOTTOM, 255),
-            outline=(*CARD_WHITE, 255),
-            width=scale,
         )
 
     final_img = out.resize((size, size), Image.Resampling.LANCZOS)
@@ -315,7 +342,7 @@ def _draw_header(
         resolved_logo_size = logo_size if logo_size is not None else (44 if show_title else 48)
         logo_y = top_y if show_title else max(12, top_y - 2)
         logo_img = _build_bot_logo_icon(resolved_logo_size)
-        canvas.paste(logo_img, (x, logo_y), logo_img)
+        canvas.alpha_composite(logo_img, (x, logo_y))
         x += resolved_logo_size + 14
 
     if show_title and (title_bold or title_muted):
@@ -389,7 +416,7 @@ def _draw_chat_bubble_icon(size: int = 74) -> Image.Image:
     ]
     d.polygon(tail, fill=(255, 255, 255, 255))
     icon = over.resize((size, size), Image.Resampling.LANCZOS)
-    badge.paste(icon, (0, 0), icon)
+    badge.alpha_composite(icon, (0, 0))
     return badge
 
 
@@ -407,13 +434,11 @@ def _draw_trophy_badge(size: int = 74) -> Image.Image:
     over = Image.new("RGBA", (size * s, size * s), (0, 0, 0, 0))
     d = ImageDraw.Draw(over)
     cx, cy = (size * s) // 2, (size * s) // 2
-    # Cup bowl
     d.rounded_rectangle(
         (cx - 15 * s, cy - 18 * s, cx + 15 * s, cy + 4 * s),
         radius=8 * s,
         fill=(255, 255, 255, 255),
     )
-    # Handles
     d.arc(
         (cx - 23 * s, cy - 14 * s, cx - 10 * s, cy - 1 * s),
         start=90,
@@ -428,7 +453,6 @@ def _draw_trophy_badge(size: int = 74) -> Image.Image:
         fill=(255, 255, 255, 255),
         width=3 * s,
     )
-    # Stem & base
     d.rectangle((cx - 3 * s, cy + 3 * s, cx + 3 * s, cy + 13 * s), fill=(255, 255, 255, 255))
     d.rounded_rectangle(
         (cx - 12 * s, cy + 12 * s, cx + 12 * s, cy + 18 * s),
@@ -436,7 +460,7 @@ def _draw_trophy_badge(size: int = 74) -> Image.Image:
         fill=(255, 255, 255, 255),
     )
     icon = over.resize((size, size), Image.Resampling.LANCZOS)
-    badge.paste(icon, (0, 0), icon)
+    badge.alpha_composite(icon, (0, 0))
     return badge
 
 
@@ -455,7 +479,6 @@ async def fetch_user_avatar_bytes(bot: Bot | None, user_id: int) -> bytes | None
         )
         photo_rows = getattr(photos, "photos", None) or []
         if photo_rows and photo_rows[0]:
-            # Pick ~160px thumbnail or middle size for crisp speed
             sizes = photo_rows[0]
             chosen = sizes[min(1, len(sizes) - 1)]
             file_info = await asyncio.wait_for(
@@ -505,30 +528,29 @@ def render_member_rank_card_png(
     total_members: int,
     avatar_bytes: bytes | None = None,
 ) -> bytes:
-    """Renders the minimalist Member Rank Card PNG in the Graphite & Ivory UI with the bot logo icon."""
+    """Renders the Member Rank Card PNG in the unified dark burgundy glassmorphic theme."""
     if Image is None:
         raise RuntimeError("Pillow is required to render rank cards")
 
     w, h = 1280, 568
-    canvas = _new_graphite_canvas(w, h)
+    canvas = _new_burgundy_canvas(w, h)
     _draw_header(
         canvas,
-        "",
-        "",
+        "Member",
+        "Rank",
         group_username,
         group_title,
         show_logo=True,
-        show_title=False,
+        show_title=True,
         margin_x=49,
-        top_y=41,
-        logo_size=48,
+        top_y=39,
+        logo_size=46,
     )
 
-    # Main Profile Hero Card (exact 1280x568 proportions matching reference UI)
     _draw_rounded_card(canvas, (49, 113, 1231, 355), radius=30)
     display_name = _clean_text(first_name, f"User {user_id}")
     avatar = _make_circular_avatar(avatar_bytes, display_name, 172)
-    canvas.paste(avatar, (87, 148), avatar)
+    canvas.alpha_composite(avatar, (87, 148))
 
     draw = ImageDraw.Draw(canvas)
     name_font = _font(54, bold=True)
@@ -540,10 +562,9 @@ def render_member_rank_card_png(
         else f"User ID {user_id}"
     )
     safe_handle = _fit_text(draw, handle_text, handle_font, 660)
-    draw.text((296, 176), safe_name, font=name_font, fill=TEXT_DARK)
+    draw.text((296, 176), safe_name, font=name_font, fill=TEXT_PRIMARY)
     draw.text((296, 248), safe_handle, font=handle_font, fill=TEXT_MUTED)
 
-    # Right Crimson Rank Square
     rank_box = _make_crimson_gradient((180, 180), radius=32)
     rb_draw = ImageDraw.Draw(rank_box)
     rank_label_font = _font(22, bold=True)
@@ -551,34 +572,31 @@ def render_member_rank_card_png(
     rank_str = f"#{rank}" if rank is not None else "#—"
     _draw_centered_text(rb_draw, 90, 50, "Rank", rank_label_font, TEXT_WHITE_SOFT)
     _draw_centered_text(rb_draw, 90, 114, rank_str, rank_val_font, TEXT_WHITE)
-    canvas.paste(rank_box, (1012, 144), rank_box)
+    canvas.alpha_composite(rank_box, (1012, 144))
 
-    # Bottom 2-Column Stat Cards
     _draw_rounded_card(canvas, (49, 376, 629, 531), radius=28)
     _draw_rounded_card(canvas, (651, 376, 1231, 531), radius=28)
 
     msg_badge = _draw_chat_bubble_icon(78)
-    canvas.paste(msg_badge, (83, 414), msg_badge)
+    canvas.alpha_composite(msg_badge, (83, 414))
     standing_badge = _draw_glyph_badge("#", 78)
-    canvas.paste(standing_badge, (685, 414), standing_badge)
+    canvas.alpha_composite(standing_badge, (685, 414))
 
     draw = ImageDraw.Draw(canvas)
     stat_lbl_font = _font(22, bold=False)
     stat_num_font = _font(42, bold=True)
     stat_sub_font = _font(25, bold=False)
 
-    # Left: Messages Sent
     draw.text((186, 412), "Messages Sent", font=stat_lbl_font, fill=TEXT_MUTED)
     msgs_str = f"{max(0, int(messages_sent)):,}"
-    draw.text((186, 447), msgs_str, font=stat_num_font, fill=TEXT_DARK)
+    draw.text((186, 447), msgs_str, font=stat_num_font, fill=TEXT_PRIMARY)
     mw, _ = _text_size(draw, msgs_str, stat_num_font)
     msg_unit = "message" if messages_sent == 1 else "messages"
     draw.text((186 + mw + 10, 461), msg_unit, font=stat_sub_font, fill=TEXT_MUTED)
 
-    # Right: Standing
     draw.text((788, 412), "Standing", font=stat_lbl_font, fill=TEXT_MUTED)
     standing_main = f"#{rank}" if rank is not None else "Unranked"
-    draw.text((788, 447), standing_main, font=stat_num_font, fill=TEXT_DARK)
+    draw.text((788, 447), standing_main, font=stat_num_font, fill=TEXT_PRIMARY)
     sw, _ = _text_size(draw, standing_main, stat_num_font)
     total_str = f"of {max(1, int(total_members)):,}" if total_members > 0 else "of 0"
     draw.text((788 + sw + 10, 461), total_str, font=stat_sub_font, fill=TEXT_MUTED)
@@ -593,23 +611,23 @@ def render_no_active_daily_race_png(
     group_title: str,
     group_username: str | None,
 ) -> bytes:
-    """Renders clean card PNG when no 24h daily race is currently running."""
+    """Renders dark burgundy glass card PNG when no 24h daily race is currently running."""
     if Image is None:
         raise RuntimeError("Pillow is required to render daily race cards")
 
     w, h = 1200, 520
-    canvas = _new_graphite_canvas(w, h)
+    canvas = _new_burgundy_canvas(w, h)
     _draw_header(canvas, "Daily Race", "Status", group_username, group_title)
     _draw_rounded_card(canvas, (52, 108, 1148, 466), radius=28)
 
     emblem = _draw_trophy_badge(104)
-    canvas.paste(emblem, (w // 2 - 52, 152), emblem)
+    canvas.alpha_composite(emblem, (w // 2 - 52, 152))
 
     draw = ImageDraw.Draw(canvas)
     title_font = _font(38, bold=True)
     sub_font = _font(22, bold=False)
     _draw_centered_text(
-        draw, w / 2, 304, "There's no active daily race", title_font, TEXT_DARK
+        draw, w / 2, 304, "There's no active daily race", title_font, TEXT_PRIMARY
     )
     _draw_centered_text(
         draw,
@@ -651,18 +669,18 @@ def _render_top10_board_png(
     w = 1200
     h = list_top + body_h + 44
 
-    canvas = _new_graphite_canvas(w, h)
+    canvas = _new_burgundy_canvas(w, h)
     _draw_header(canvas, title_bold, title_muted, group_username, group_title)
 
-    # Summary / Prize Strip Card
+    # Frosted summary / prize strip card
     _draw_rounded_card(canvas, (52, header_h, 1148, header_h + banner_h), radius=24)
     icon_badge = _draw_trophy_badge(56) if "Race" in title_bold else _draw_glyph_badge("#", 56)
-    canvas.paste(icon_badge, (76, header_h + 21), icon_badge)
+    canvas.alpha_composite(icon_badge, (76, header_h + 21))
 
     draw = ImageDraw.Draw(canvas)
     b_font = _font(24, bold=True)
     safe_b_title = _fit_text(draw, _clean_text(banner_title, title_bold), b_font, 680)
-    draw.text((150, header_h + 35), safe_b_title, font=b_font, fill=TEXT_DARK)
+    draw.text((150, header_h + 35), safe_b_title, font=b_font, fill=TEXT_PRIMARY)
 
     if banner_badge:
         tag_font = _font(19, bold=True)
@@ -677,10 +695,12 @@ def _render_top10_board_png(
         pd.rounded_rectangle(
             (0, 0, pw * 2 - 1, ph * 2 - 1),
             radius=38,
-            fill=(*SOFT_PINK_BG, 255),
+            fill=SOFT_PINK_BG,
+            outline=(255, 255, 255, 42),
+            width=2,
         )
         pill_img = pill.resize((pw, ph), Image.Resampling.LANCZOS)
-        canvas.paste(pill_img, (px, py), pill_img)
+        canvas.alpha_composite(pill_img, (px, py))
         draw = ImageDraw.Draw(canvas)
         _draw_centered_text(draw, px + pw / 2, py + ph / 2, safe_tag, tag_font, SOFT_PINK_TEXT)
 
@@ -702,9 +722,13 @@ def _render_top10_board_png(
 
     for idx, entry in enumerate(rows, start=1):
         ry = list_top + (idx - 1) * (row_h + row_gap)
-        _draw_rounded_card(canvas, (52, ry, 1148, ry + row_h), radius=20)
+        _draw_rounded_card(
+            canvas,
+            (52, ry, 1148, ry + row_h),
+            radius=20,
+            fill=GLASS_FILL if idx <= highlight_top_n else GLASS_FILL_ALT,
+        )
 
-        # Rank Pill (#1..#N)
         is_featured = idx <= highlight_top_n
         if is_featured:
             r_badge = _make_crimson_gradient((58, 44), radius=14)
@@ -713,11 +737,17 @@ def _render_top10_board_png(
         else:
             r_badge = Image.new("RGBA", (58 * 2, 44 * 2), (0, 0, 0, 0))
             rd = ImageDraw.Draw(r_badge)
-            rd.rounded_rectangle((0, 0, 115, 87), radius=28, fill=(*SLATE_PILL_BG, 255))
+            rd.rounded_rectangle(
+                (0, 0, 115, 87),
+                radius=28,
+                fill=SLATE_PILL_BG,
+                outline=(255, 255, 255, 28),
+                width=2,
+            )
             r_badge = r_badge.resize((58, 44), Image.Resampling.LANCZOS)
             rd = ImageDraw.Draw(r_badge)
             _draw_centered_text(rd, 29, 22, f"#{idx}", rank_font, SLATE_PILL_TEXT)
-        canvas.paste(r_badge, (76, ry + 14), r_badge)
+        canvas.alpha_composite(r_badge, (76, ry + 14))
 
         uid = int(entry.get("user_id", 0))
         fname = _clean_text(str(entry.get("first_name") or ""), f"User {uid}")
@@ -725,18 +755,17 @@ def _render_top10_board_png(
         msg_count = int(entry.get("message_count") or 0)
 
         avatar = _make_circular_avatar(avatars.get(uid), fname, 46)
-        canvas.paste(avatar, (152, ry + 13), avatar)
+        canvas.alpha_composite(avatar, (152, ry + 13))
 
         draw = ImageDraw.Draw(canvas)
         safe_name = _fit_text(draw, fname, name_font, 430)
         if uname:
-            draw.text((214, ry + 12), safe_name, font=name_font, fill=TEXT_DARK)
+            draw.text((214, ry + 12), safe_name, font=name_font, fill=TEXT_PRIMARY)
             safe_u = _fit_text(draw, f"@{uname}", handle_font, 430)
             draw.text((214, ry + 41), safe_u, font=handle_font, fill=TEXT_MUTED)
         else:
-            draw.text((214, ry + 23), safe_name, font=name_font, fill=TEXT_DARK)
+            draw.text((214, ry + 23), safe_name, font=name_font, fill=TEXT_PRIMARY)
 
-        # Right message count
         cnt_str = f"{msg_count:,}"
         unit_str = "msg" if msg_count == 1 else "msgs"
         uw, _ = _text_size(draw, unit_str, unit_font)
@@ -747,7 +776,7 @@ def _render_top10_board_png(
             (right_edge - uw - 8 - cw, ry + 21),
             cnt_str,
             font=count_font,
-            fill=CRIMSON_TOP if is_featured else TEXT_DARK,
+            fill=EMERALD if idx == 1 else (ROSE_WARN if is_featured else TEXT_PRIMARY),
         )
 
     out = io.BytesIO()
@@ -765,7 +794,7 @@ def render_daily_race_top10_png(
     entries: list[dict[str, object]],
     avatars: dict[int, bytes | None] | None = None,
 ) -> bytes:
-    """Renders the Top 10 Daily Race PNG card in the white/crimson Rank Card style."""
+    """Renders the Top 10 Daily Race PNG card in the dark burgundy glassmorphic theme."""
     clean_gift = _clean_text(gift_label, f"Top {top_n} Gift Race")
     win_plural = "Winner" if top_n == 1 else "Winners"
     banner_title = f"Prize: {clean_gift}  ·  Top {top_n} {win_plural}"
@@ -791,7 +820,7 @@ def render_group_leaderboard_png(
     entries: list[dict[str, object]],
     avatars: dict[int, bytes | None] | None = None,
 ) -> bytes:
-    """Renders the normal Top 10 Group Leaderboard PNG card."""
+    """Renders the Top 10 Group Leaderboard PNG card in the dark burgundy glassmorphic theme."""
     badge = f"{max(0, int(total_members)):,} ranked"
     return _render_top10_board_png(
         title_bold="Group",
@@ -812,8 +841,6 @@ def _draw_star_badge(size: int = 66) -> Image.Image:
     over = Image.new("RGBA", (size * s, size * s), (0, 0, 0, 0))
     d = ImageDraw.Draw(over)
     cx = cy = (size * s) / 2
-    import math
-
     pts = []
     outer_r = size * s * 0.44
     inner_r = size * s * 0.20
@@ -831,25 +858,21 @@ def _draw_gift_badge_icon(size: int = 66) -> Image.Image:
     d = ImageDraw.Draw(over)
     pad = int(12 * s)
     w = size * s
-    # Gift box base
     d.rounded_rectangle(
         (pad, int(w * 0.40), w - pad, w - pad),
         radius=8 * s,
         fill=(*CRIMSON_TOP, 255),
     )
-    # Lid
     d.rounded_rectangle(
         (pad - 4 * s, int(w * 0.27), w - pad + 4 * s, int(w * 0.44)),
         radius=6 * s,
         fill=(*CRIMSON_BOTTOM, 255),
     )
-    # Vertical & horizontal ribbons
     mid = w // 2
     rw = 5 * s
     d.rectangle((mid - rw, int(w * 0.27), mid + rw, w - pad), fill=(255, 255, 255, 235))
-    # Bow loops
-    d.ellipse((mid - 16 * s, int(w * 0.14), mid + 1 * s, int(w * 0.30)), outline=(*CRIMSON_TOP, 255), width=4 * s)
-    d.ellipse((mid - 1 * s, int(w * 0.14), mid + 16 * s, int(w * 0.30)), outline=(*CRIMSON_TOP, 255), width=4 * s)
+    d.ellipse((mid - 16 * s, int(w * 0.14), mid + 1 * s, int(w * 0.30)), outline=(*ROSE_WARN, 255), width=4 * s)
+    d.ellipse((mid - 1 * s, int(w * 0.14), mid + 16 * s, int(w * 0.30)), outline=(*ROSE_WARN, 255), width=4 * s)
     return over.resize((size, size), Image.Resampling.LANCZOS)
 
 
@@ -865,12 +888,12 @@ def render_user_stats_card_png(
     avatar_bytes: bytes | None = None,
     **_legacy_kwargs: object,
 ) -> bytes:
-    """Renders the minimalist Host Stats Card PNG in the Graphite & Ivory + Crimson theme."""
+    """Renders the Host Stats Card PNG in the unified dark burgundy glassmorphic theme."""
     if Image is None:
         raise RuntimeError("Pillow is required to render stats cards")
 
     w, h = 1280, 568
-    canvas = _new_graphite_canvas(w, h)
+    canvas = _new_burgundy_canvas(w, h)
     _draw_header(
         canvas,
         "Host",
@@ -884,11 +907,10 @@ def render_user_stats_card_png(
         logo_size=48,
     )
 
-    # Main Profile Hero Card (matches Rank Card proportions)
     _draw_rounded_card(canvas, (49, 113, 1231, 355), radius=30)
     display_name = _clean_text(first_name, f"User {user_id}")
     avatar = _make_circular_avatar(avatar_bytes, display_name, 168)
-    canvas.paste(avatar, (87, 150), avatar)
+    canvas.alpha_composite(avatar, (87, 150))
 
     draw = ImageDraw.Draw(canvas)
     name_font = _font(54, bold=True)
@@ -900,10 +922,9 @@ def render_user_stats_card_png(
         else f"User ID {user_id}"
     )
     safe_handle = _fit_text(draw, handle_text, handle_font, 560)
-    draw.text((294, 174), safe_name, font=name_font, fill=TEXT_DARK)
+    draw.text((294, 174), safe_name, font=name_font, fill=TEXT_PRIMARY)
     draw.text((294, 246), safe_handle, font=handle_font, fill=TEXT_MUTED)
 
-    # Right Crimson Hero Tile: Giveaways Hosted
     hosted_val = max(0, int(airdrops_hosted))
     hosted_str = f"{hosted_val:,}"
     tile_w = 304
@@ -914,9 +935,8 @@ def render_user_stats_card_png(
     val_font = _font(val_size, bold=True)
     _draw_centered_text(hb_draw, tile_w / 2, 50, "Giveaways", lbl_font, TEXT_WHITE_SOFT)
     _draw_centered_text(hb_draw, tile_w / 2, 114, hosted_str, val_font, TEXT_WHITE)
-    canvas.paste(hero_box, (1231 - 39 - tile_w, 144), hero_box)
+    canvas.alpha_composite(hero_box, (1231 - 39 - tile_w, 144))
 
-    # Bottom 3-Column Clean Ivory Stat Cards
     gap = 20
     left = 49
     total_w = 1231 - left
@@ -952,12 +972,12 @@ def render_user_stats_card_png(
         cx1 = left + idx * (card_w + gap)
         cx2 = cx1 + card_w
         _draw_rounded_card(canvas, (cx1, y1, cx2, y2), radius=26)
-        canvas.paste(icon_img, (cx1 + 26, y1 + 45), icon_img)
+        canvas.alpha_composite(icon_img, (cx1 + 26, y1 + 45))
         draw = ImageDraw.Draw(canvas)
         tx = cx1 + 106
         max_tw = (cx2 - 22) - tx
         draw.text((tx, y1 + 30), label, font=stat_lbl_font, fill=TEXT_MUTED)
-        draw.text((tx, y1 + 58), _fit_text(draw, big_val, stat_num_font, max_tw), font=stat_num_font, fill=TEXT_DARK)
+        draw.text((tx, y1 + 58), _fit_text(draw, big_val, stat_num_font, max_tw), font=stat_num_font, fill=TEXT_PRIMARY)
         draw.text((tx, y1 + 108), _fit_text(draw, sub_txt, stat_sub_font, max_tw), font=stat_sub_font, fill=TEXT_MUTED)
 
     out = io.BytesIO()
@@ -965,4 +985,130 @@ def render_user_stats_card_png(
     return out.getvalue()
 
 
+def _draw_progress_ring(
+    diameter: int,
+    percent: int,
+    *,
+    is_eligible: bool = False,
+    remaining: int = 0,
+) -> Image.Image:
+    """Draws an anti-aliased circular percentage ring in the dark burgundy glass theme."""
+    scale = 3
+    sd = diameter * scale
+    layer = Image.new("RGBA", (sd, sd), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    stroke = max(14, int(diameter * 0.095)) * scale
+    pad = stroke // 2 + 4 * scale
+    bbox = (pad, pad, sd - pad, sd - pad)
 
+    d.arc(bbox, start=0, end=360, fill=(255, 255, 255, 28), width=stroke)
+
+    pct = max(0, min(100, int(percent)))
+    draw_pct = pct if is_eligible else min(pct, 99)
+    if draw_pct > 0:
+        end_angle = -90 + (360.0 * draw_pct / 100.0)
+        color = (*EMERALD, 255) if is_eligible else (*CRIMSON_TOP, 255)
+        d.arc(bbox, start=-90, end=end_angle, fill=color, width=stroke)
+
+    ring = layer.resize((diameter, diameter), Image.Resampling.LANCZOS)
+    rd = ImageDraw.Draw(ring)
+    pct_font = _font(max(34, int(diameter * 0.25)), bold=True)
+    sub_font = _font(max(16, int(diameter * 0.085)), bold=False)
+    _draw_centered_text(rd, diameter / 2, diameter / 2 - int(diameter * 0.04), f"{pct}%", pct_font, TEXT_PRIMARY)
+    sub_label = "Eligible" if is_eligible else (f"{remaining} left" if remaining > 0 else "Progress")
+    _draw_centered_text(
+        rd,
+        diameter / 2,
+        diameter / 2 + int(diameter * 0.16),
+        sub_label,
+        sub_font,
+        TEXT_MUTED,
+    )
+    return ring
+
+
+def render_eligibility_card_png(
+    *,
+    user_id: int,
+    first_name: str,
+    username: str | None,
+    group_title: str,
+    group_username: str | None,
+    prize_label: str,
+    messages_completed: int,
+    messages_required: int,
+    joined_required: int = 0,
+    total_required: int = 0,
+    channel_bonus: int = 0,
+    msg_bonus: int = 0,
+    invite_bonus: int = 0,
+    avatar_bytes: bytes | None = None,
+) -> bytes:
+    """Renders the minimal dark burgundy /eligibility PNG card with circular percentage ring."""
+    if Image is None:
+        raise RuntimeError("Pillow is required to render eligibility cards")
+
+    req = max(0, int(messages_required))
+    done = max(0, int(messages_completed))
+    remaining = max(0, req - done)
+    pct = 100 if req == 0 else min(100, int(round((done / req) * 100)))
+    channels_ok = total_required == 0 or joined_required >= total_required
+    missing_ch = max(0, total_required - joined_required)
+    is_eligible = channels_ok and remaining == 0
+
+    ch_b = max(0, int(channel_bonus))
+    msg_b = max(0, int(msg_bonus))
+    inv_b = max(0, int(invite_bonus))
+    total_b = ch_b + msg_b + inv_b
+
+    w, h = 1280, 640
+    canvas = _new_burgundy_canvas(w, h)
+    draw = ImageDraw.Draw(canvas)
+
+    title_font = _font(44, bold=True)
+    sub_font = _font(27, bold=False)
+    lbl_font = _font(25, bold=False)
+    big_font = _font(104, bold=True)
+    status_font = _font(30, bold=True)
+    foot_font = _font(24, bold=False)
+
+    heading = _clean_text(group_title, _clean_text(prize_label, "Giveaway"))
+    if not heading.lower().endswith("giveaway"):
+        heading = f"{heading} Giveaway"
+    draw.text((68, 86), _fit_text(draw, heading, title_font, 720), font=title_font, fill=TEXT_PRIMARY)
+
+    handle_part = f"@{username.strip().lstrip('@')}" if username and username.strip() else _clean_text(first_name, f"User {user_id}")
+    subtitle = f"{handle_part}  ·  @elitemoderationbot"
+    draw.text((68, 146), _fit_text(draw, subtitle, sub_font, 720), font=sub_font, fill=TEXT_MUTED)
+
+    draw.text((68, 256), "Messages completed", font=lbl_font, fill=TEXT_MUTED)
+    big_count = f"{done:,}/{req:,}" if (req > 0 and not is_eligible) else f"{done:,}"
+    draw.text((68, 294), big_count, font=big_font, fill=TEXT_PRIMARY)
+
+    if is_eligible:
+        status_txt = "Eligible to enter this giveaway"
+        status_col = EMERALD
+    elif not channels_ok and remaining > 0:
+        ch_word = "channel" if missing_ch == 1 else "channels"
+        m_word = "msg" if remaining == 1 else "msgs"
+        status_txt = f"Join {missing_ch} {ch_word} & send {remaining:,} more {m_word}"
+        status_col = ROSE_WARN
+    elif not channels_ok:
+        ch_word = "channel" if missing_ch == 1 else "channels"
+        status_txt = f"Join {missing_ch} required {ch_word} to qualify"
+        status_col = ROSE_WARN
+    else:
+        m_word = "message" if remaining == 1 else "messages"
+        status_txt = f"{remaining:,} more {m_word} needed to qualify"
+        status_col = ROSE_WARN
+    draw.text((68, 434), _fit_text(draw, status_txt, status_font, 720), font=status_font, fill=status_col)
+
+    bonus_line = f"Bonus entries: +{total_b}  (Messages +{msg_b} · Channels +{ch_b} · Invites +{inv_b})"
+    draw.text((68, 534), _fit_text(draw, bonus_line, foot_font, 760), font=foot_font, fill=TEXT_MUTED)
+
+    ring = _draw_progress_ring(344, pct, is_eligible=is_eligible, remaining=remaining)
+    canvas.alpha_composite(ring, (848, 148))
+
+    out = io.BytesIO()
+    canvas.convert("RGB").save(out, format="PNG", optimize=True)
+    return out.getvalue()
