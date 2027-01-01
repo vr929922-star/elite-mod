@@ -61,9 +61,11 @@ export interface WebAppGiveaway {
   userEntered: boolean;
   userMessagesCompleted: number;
   userJoinedChannels: string[]; // lowercase handles
+  userJoinedChannelIds?: string[]; // permanent numeric chat IDs (-100...)
   userJoinedBonusChannels: string[]; // lowercase handles
   userInvitesCompleted: number;
   winnersList?: string[];
+  userWon?: boolean;
 }
 
 export interface UserProfileState {

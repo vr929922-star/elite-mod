@@ -391,10 +391,13 @@ async def _serialize_giveaway(
     is_actually_active = bool(drop.is_active) and (ends_utc is None or ends_utc > now_utc)
 
     joined_handles: list[str] = []
+    joined_channel_ids: list[str] = []
     if is_actually_active:
         for ch in req_chats:
             if await _check_member(int(ch["id"])):
                 joined_handles.append(_chat_handle_display(ch).lower())
+                if ch.get("id") is not None:
+                    joined_channel_ids.append(str(ch["id"]))
 
     joined_bonus_handles: list[str] = []
     if is_actually_active:
@@ -421,6 +424,20 @@ async def _serialize_giveaway(
 
     claim = await repo.get_airdrop_claim(drop.id, user_id)
     inv_bonus = int(getattr(claim, "bonus_entries", 0) or 0) if claim else 0
+    winners_list: list[str] = []
+    user_won = False
+    if not is_actually_active:
+        claims = await repo.list_airdrop_claims(drop.id)
+        for c in claims:
+            if bool(getattr(c, "is_winner", False)):
+                if int(c.user_id) == user_id:
+                    user_won = True
+                uname = (getattr(c, "username", None) or "").strip().lstrip("@")
+                if uname:
+                    winners_list.append(f"@{uname}")
+                else:
+                    fname = (getattr(c, "first_name", None) or "").strip()
+                    winners_list.append(fname or f"User {c.user_id}")
     req_handles = [_chat_handle_display(ch) for ch in req_chats]
     msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
     msg_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
@@ -485,8 +502,11 @@ async def _serialize_giveaway(
         "userEntered": claim is not None,
         "userMessagesCompleted": int(msgs_done),
         "userJoinedChannels": joined_handles,
+        "userJoinedChannelIds": joined_channel_ids,
         "userJoinedBonusChannels": joined_bonus_handles,
         "userInvitesCompleted": inv_bonus,
+        "winnersList": winners_list,
+        "userWon": user_won,
     }
 
 

@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Terminal,
   Timer,
+  Trophy,
 } from 'lucide-react';
 import {
   GiveawayMode,
@@ -74,9 +75,15 @@ function isGiveawayActive(gw: WebAppGiveaway, now: number): boolean {
   return gw.status === 'active' && gw.endsAt > now;
 }
 
+function isChannelJoined(gw: WebAppGiveaway, ch: string, idx: number): boolean {
+  const cid = gw.requiredChannelIds?.[idx];
+  if (cid && gw.userJoinedChannelIds?.includes(cid)) return true;
+  return gw.userJoinedChannels.includes(ch.toLowerCase());
+}
+
 function getEligibilitySummary(gw: WebAppGiveaway) {
-  const joinedReq = gw.requiredChannels.filter((ch) =>
-    gw.userJoinedChannels.includes(ch.toLowerCase())
+  const joinedReq = gw.requiredChannels.filter((ch, idx) =>
+    isChannelJoined(gw, ch, idx)
   ).length;
   const reqTotal = gw.requiredChannels.length;
   const channelsReady = reqTotal === 0 || joinedReq >= reqTotal;
@@ -194,18 +201,22 @@ export default function MiniApp() {
     }, 2800);
   }, []);
 
-  const fetchBootstrap = useCallback(async () => {
+  const fetchBootstrap = useCallback(async (opts?: { silent?: boolean }) => {
     if (!initData) {
       setLoading(false);
       return;
     }
-    setLoading(true);
-    setLoadError(null);
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      setLoading(true);
+      setLoadError(null);
+    }
     try {
       const res = await fetch('/api/bootstrap', {
         headers: { 'X-Telegram-Init-Data': initData },
       });
       if (!res.ok) {
+        if (silent) return;
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || 'Could not load your account from the bot.');
       }
@@ -216,9 +227,11 @@ export default function MiniApp() {
       setGiveaways(Array.isArray(data.giveaways) ? data.giveaways : []);
       setPngVersion((v) => v + 1);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to reach bot server.');
+      if (!silent) {
+        setLoadError(err instanceof Error ? err.message : 'Unable to reach bot server.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [initData]);
 
@@ -231,6 +244,24 @@ export default function MiniApp() {
     }
     fetchBootstrap();
   }, [tg, fetchBootstrap]);
+
+  // Keep join status, message counts, participants, and ended winners live
+  useEffect(() => {
+    if (!initData) return;
+    const silentRefresh = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchBootstrap({ silent: true });
+      }
+    };
+    const pollId = window.setInterval(silentRefresh, 10000);
+    window.addEventListener('focus', silentRefresh);
+    document.addEventListener('visibilitychange', silentRefresh);
+    return () => {
+      window.clearInterval(pollId);
+      window.removeEventListener('focus', silentRefresh);
+      document.removeEventListener('visibilitychange', silentRefresh);
+    };
+  }, [initData, fetchBootstrap]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 15000);
@@ -511,7 +542,7 @@ export default function MiniApp() {
             <p className="text-xs text-white/65">{loadError}</p>
             <button
               type="button"
-              onClick={fetchBootstrap}
+              onClick={() => fetchBootstrap()}
               className="h-11 px-5 rounded-2xl btn-crimson text-xs font-semibold text-white cursor-pointer"
             >
               Retry
@@ -637,7 +668,7 @@ export default function MiniApp() {
                     </div>
                     <button
                       type="button"
-                      onClick={fetchBootstrap}
+                      onClick={() => fetchBootstrap()}
                       aria-label="Refresh groups and giveaways"
                       className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
                     >
@@ -776,57 +807,104 @@ export default function MiniApp() {
                               )}
                             </div>
 
-                            <div className="rounded-2xl bg-black/25 p-3.5 space-y-1.5 text-xs text-white/80">
-                              <p className="font-semibold text-white">To participate:</p>
-                              {gw.requiredChannels.map((ch) => {
-                                const joined = gw.userJoinedChannels.includes(ch.toLowerCase());
-                                return (
-                                  <p key={ch} className="flex items-center justify-between gap-2">
-                                    <span>
-                                      • Join <span className="text-rose-300">{ch}</span>
-                                    </span>
-                                    <span className={joined ? 'text-emerald-300' : 'text-white/45'}>
-                                      {joined ? 'Joined' : 'Pending'}
-                                    </span>
-                                  </p>
-                                );
-                              })}
-                              {gw.minMessages > 0 && (
-                                <p className="flex items-center justify-between gap-2 tabular-nums">
-                                  <span>
-                                    • Send {gw.minMessages} messages in{' '}
-                                    {gw.minMessagesChat || gw.groupHandle || gw.groupTitle}
-                                  </span>
-                                  <span
-                                    className={
-                                      summary.msgsReady ? 'text-emerald-300' : 'text-rose-200'
-                                    }
-                                  >
-                                    {summary.msgsDone}/{gw.minMessages}
-                                  </span>
-                                </p>
-                              )}
-                            </div>
+                            {active ? (
+                              <>
+                                <div className="rounded-2xl bg-black/25 p-3.5 space-y-1.5 text-xs text-white/80">
+                                  <p className="font-semibold text-white">To participate:</p>
+                                  {gw.requiredChannels.map((ch, idx) => {
+                                    const joined = isChannelJoined(gw, ch, idx);
+                                    return (
+                                      <p key={ch} className="flex items-center justify-between gap-2">
+                                        <span>
+                                          • Join <span className="text-rose-300">{ch}</span>
+                                        </span>
+                                        <span
+                                          className={
+                                            joined
+                                              ? 'text-emerald-300 font-medium inline-flex items-center gap-1'
+                                              : 'text-rose-300/80'
+                                          }
+                                        >
+                                          {joined ? (
+                                            <>
+                                              <Check className="w-3 h-3" />
+                                              Joined
+                                            </>
+                                          ) : (
+                                            'Not joined'
+                                          )}
+                                        </span>
+                                      </p>
+                                    );
+                                  })}
+                                  {gw.minMessages > 0 && (
+                                    <p className="flex items-center justify-between gap-2 tabular-nums">
+                                      <span>
+                                        • Send {gw.minMessages} messages in{' '}
+                                        {gw.minMessagesChat || gw.groupHandle || gw.groupTitle}
+                                      </span>
+                                      <span
+                                        className={
+                                          summary.msgsReady ? 'text-emerald-300' : 'text-rose-200'
+                                        }
+                                      >
+                                        {summary.msgsDone}/{gw.minMessages}
+                                      </span>
+                                    </p>
+                                  )}
+                                </div>
 
-                            {(gw.bonusChannels.length > 0 ||
-                              gw.messageBonus.enabled ||
-                              gw.inviteBonus.enabled) && (
-                              <p className="text-xs text-white/65 tabular-nums">
-                                Bonus:{' '}
-                                {[
-                                  gw.bonusChannels.length > 0
-                                    ? `${gw.bonusChannels.length} channel${gw.bonusChannels.length === 1 ? '' : 's'} (+${summary.chBonus}/${gw.bonusChannels.length})`
-                                    : null,
-                                  gw.messageBonus.enabled
-                                    ? `msgs +${summary.msgBonus}/${gw.messageBonus.maxBonusEntries}`
-                                    : null,
-                                  gw.inviteBonus.enabled
-                                    ? `invites +${summary.invBonus}/${gw.inviteBonus.maxBonusEntries}`
-                                    : null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(' · ')}
-                              </p>
+                                {(gw.bonusChannels.length > 0 ||
+                                  gw.messageBonus.enabled ||
+                                  gw.inviteBonus.enabled) && (
+                                  <p className="text-xs text-white/65 tabular-nums">
+                                    Bonus:{' '}
+                                    {[
+                                      gw.bonusChannels.length > 0
+                                        ? `${gw.bonusChannels.length} channel${gw.bonusChannels.length === 1 ? '' : 's'} (+${summary.chBonus}/${gw.bonusChannels.length})`
+                                        : null,
+                                      gw.messageBonus.enabled
+                                        ? `msgs +${summary.msgBonus}/${gw.messageBonus.maxBonusEntries}`
+                                        : null,
+                                      gw.inviteBonus.enabled
+                                        ? `invites +${summary.invBonus}/${gw.inviteBonus.maxBonusEntries}`
+                                        : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                  </p>
+                                )}
+                              </>
+                            ) : (
+                              <div className="rounded-2xl bg-black/25 p-3.5 space-y-2 text-xs">
+                                <div className="flex items-center justify-between gap-2">
+                                  <p className="font-semibold text-white inline-flex items-center gap-1.5">
+                                    <Trophy className="w-3.5 h-3.5 text-amber-300" />
+                                    {gw.winnersList && gw.winnersList.length === 1
+                                      ? 'Winner'
+                                      : 'Winners'}
+                                  </p>
+                                  {gw.userWon && (
+                                    <span className="text-[11px] font-semibold text-emerald-300">
+                                      You won!
+                                    </span>
+                                  )}
+                                </div>
+                                {gw.winnersList && gw.winnersList.length > 0 ? (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {gw.winnersList.map((winner, idx) => (
+                                      <span
+                                        key={`${gw.id}-w-${idx}-${winner}`}
+                                        className="px-2.5 py-1 rounded-xl bg-rose-500/18 text-rose-100 font-medium"
+                                      >
+                                        {winner}
+                                      </span>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <p className="text-white/50">No winners drawn</p>
+                                )}
+                              </div>
                             )}
 
                             <div className="flex items-center justify-between gap-2 text-xs text-white/60 tabular-nums pt-1">
@@ -867,7 +945,7 @@ export default function MiniApp() {
                   </div>
                   <button
                     type="button"
-                    onClick={fetchBootstrap}
+                    onClick={() => fetchBootstrap()}
                     aria-label="Refresh eligibility"
                     className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
                   >
