@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Download, RefreshCw, X } from 'lucide-react';
+import { RefreshCw, X } from 'lucide-react';
 import { UserProfileState, WebAppGiveaway } from '../../types/webapp';
 import { renderEligibilityCardDataUrl } from '../../utils/eligibilityCardPng';
 
@@ -77,20 +77,6 @@ export default function EligibilityModal({
 
   const pngUrl = !imgFailed && serverPngUrl ? serverPngUrl : fallbackPngUrl;
 
-  const handleDownload = async () => {
-    if (!pngUrl) return;
-    try {
-      const link = document.createElement('a');
-      link.href = pngUrl;
-      link.download = `eligibility-${giveaway.id}.png`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-    } catch {
-      // Fallback safely ignored in restricted WebViews
-    }
-  };
-
   return (
     <div
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-md p-0 sm:p-4"
@@ -111,31 +97,23 @@ export default function EligibilityModal({
                 type="button"
                 onClick={onRefresh}
                 aria-label="Refresh eligibility"
-                className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/16 border border-white/15 text-white/85 flex items-center justify-center cursor-pointer"
+                className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/16 text-white/85 flex items-center justify-center cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
             )}
             <button
               type="button"
-              onClick={handleDownload}
-              className="h-10 px-4 rounded-xl btn-crimson text-xs font-semibold text-white flex items-center gap-2 cursor-pointer whitespace-nowrap"
-            >
-              <Download className="w-4 h-4" />
-              Save PNG
-            </button>
-            <button
-              type="button"
               onClick={onClose}
               aria-label="Close eligibility card"
-              className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/16 border border-white/15 text-white/80 flex items-center justify-center cursor-pointer"
+              className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/16 text-white/80 flex items-center justify-center cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        <div className="rounded-2xl overflow-hidden border border-white/15 bg-[#1d0911]">
+        <div className="rounded-2xl overflow-hidden bg-[#1d0911]">
           {pngUrl && (
             <img
               src={pngUrl}

@@ -549,18 +549,18 @@ export default function GiveawayWizardSheet({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl rounded-t-3xl sm:rounded-3xl crimson-canvas border border-white/15 shadow-2xl max-h-[92vh] flex flex-col overflow-hidden"
+        className="w-full max-w-xl rounded-t-3xl sm:rounded-3xl crimson-canvas shadow-2xl max-h-[92vh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top sheet header */}
-        <div className="px-5 pt-5 pb-3 border-b border-white/10 shrink-0">
+        <div className="px-5 pt-5 pb-3 shrink-0">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
                 onClick={() => (step > 1 ? setStep(step - 1) : onClose())}
                 aria-label={step > 1 ? 'Previous step' : 'Close'}
-                className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 border border-white/12 flex items-center justify-center text-white cursor-pointer shrink-0"
+                className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 flex items-center justify-center text-white cursor-pointer shrink-0"
               >
                 <ArrowLeft className="w-4 h-4" />
               </button>
@@ -583,7 +583,7 @@ export default function GiveawayWizardSheet({
               type="button"
               onClick={onClose}
               aria-label="Close wizard"
-              className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 border border-white/12 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
+              className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -608,7 +608,7 @@ export default function GiveawayWizardSheet({
             <>
               {/* Mode switcher */}
               {(!supportedModes || supportedModes.length > 1) && (
-                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-black/30 border border-white/10">
+                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-black/30">
                   {(
                     [
                       { id: 'giveaway', label: 'Giveaway' },
@@ -645,8 +645,8 @@ export default function GiveawayWizardSheet({
                 <button
                   type="button"
                   onClick={() => setGroupPickerOpen((open) => !open)}
-                  className={`w-full h-14 px-3.5 rounded-2xl bg-black/35 border text-left flex items-center justify-between gap-3 cursor-pointer transition-colors ${
-                    groupPickerOpen ? 'border-rose-400/70 bg-black/50' : 'border-white/14 hover:border-white/25'
+                  className={`w-full h-14 px-3.5 rounded-2xl bg-black/35 text-left flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                    groupPickerOpen ? 'ring-1 ring-rose-400/70 bg-black/50' : 'hover:bg-black/45'
                   }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
@@ -674,7 +674,7 @@ export default function GiveawayWizardSheet({
                 </button>
 
                 {groupPickerOpen && (
-                  <div className="mt-2 rounded-2xl bg-[#1f0a13]/95 backdrop-blur-xl border border-rose-300/20 shadow-2xl overflow-hidden divide-y divide-white/8">
+                  <div className="mt-2 rounded-2xl bg-[#1f0a13]/95 backdrop-blur-xl shadow-2xl overflow-hidden divide-y divide-white/5">
                     {eligibleGroups.map((g) => {
                       const active = g.id === (selectedGroup?.id || groupId);
                       return (
@@ -736,7 +736,7 @@ export default function GiveawayWizardSheet({
                             }
                           }}
                           placeholder="Connect ID (-100...) or @handle"
-                          className="flex-1 h-9 px-3 rounded-xl bg-black/40 border border-white/14 text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-rose-400"
+                          className="flex-1 h-9 px-3 rounded-xl bg-black/40 text-xs text-white placeholder:text-white/40 focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                         />
                         <button
                           type="button"
@@ -765,12 +765,12 @@ export default function GiveawayWizardSheet({
                     value={prize}
                     onChange={(e) => setPrize(e.target.value)}
                     placeholder="e.g. 250 Stars or NFT Gift"
-                    className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
+                    className="w-full h-12 px-4 rounded-2xl bg-black/35 text-sm text-white placeholder:text-white/35 focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-white/65 mb-1.5">Winners</label>
-                  <div className="h-12 px-1.5 rounded-2xl bg-black/35 border border-white/14 flex items-center justify-between">
+                  <div className="h-12 px-1.5 rounded-2xl bg-black/35 flex items-center justify-between">
                     <button
                       type="button"
                       onClick={() => setWinners((w) => Math.max(1, w - 1))}
@@ -800,7 +800,7 @@ export default function GiveawayWizardSheet({
                   value={hostHandle}
                   onChange={(e) => setHostHandle(e.target.value)}
                   placeholder="Enter host @handle (optional)"
-                  className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
+                  className="w-full h-12 px-4 rounded-2xl bg-black/35 text-sm text-white placeholder:text-white/35 focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                 />
               </div>
 
@@ -810,7 +810,7 @@ export default function GiveawayWizardSheet({
                   <button
                     type="button"
                     onClick={() => setCrossPostOpen((o) => !o)}
-                    className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 hover:border-white/24 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors"
+                    className="w-full h-12 px-4 rounded-2xl bg-black/35 hover:bg-black/45 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <Megaphone className="w-4 h-4 text-rose-300 shrink-0" />
@@ -833,7 +833,7 @@ export default function GiveawayWizardSheet({
                   {crossPostOpen && (
                     <div className="space-y-1.5">
                       {otherGroups.length === 0 ? (
-                        <p className="text-[11.5px] text-white/50 px-3 py-2.5 rounded-2xl bg-black/25 border border-white/10">
+                        <p className="text-[11.5px] text-white/50 px-3 py-2.5 rounded-2xl bg-black/25">
                           Connect another group or channel where both you and the bot are admin to cross-post.
                         </p>
                       ) : (
@@ -845,10 +845,10 @@ export default function GiveawayWizardSheet({
                                 key={g.id}
                                 type="button"
                                 onClick={() => toggleCrossPost(g.id)}
-                                className={`w-full px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${
+                                className={`w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${
                                   added
-                                    ? 'bg-rose-500/18 border-rose-400/45'
-                                    : 'bg-black/30 border-white/12 hover:bg-white/6'
+                                    ? 'bg-rose-500/20'
+                                    : 'bg-black/30 hover:bg-white/6'
                                 }`}
                               >
                                 <div className="flex items-center gap-3 min-w-0">
@@ -901,10 +901,10 @@ export default function GiveawayWizardSheet({
                           setDurationMode('preset');
                           setDurationSec(preset.sec);
                         }}
-                        className={`h-11 rounded-2xl text-[13px] font-semibold border cursor-pointer whitespace-nowrap transition-colors ${
+                        className={`h-11 rounded-2xl text-[13px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                           active
-                            ? 'btn-crimson text-white border-transparent'
-                            : 'bg-black/30 border-white/12 text-white/80 hover:bg-white/8'
+                            ? 'btn-crimson text-white'
+                            : 'bg-black/30 text-white/80 hover:bg-white/8'
                         }`}
                       >
                         {preset.label}
@@ -918,10 +918,10 @@ export default function GiveawayWizardSheet({
                   <button
                     type="button"
                     onClick={() => setDurationMode('custom')}
-                    className={`h-11 rounded-2xl text-[13px] font-semibold border cursor-pointer whitespace-nowrap transition-colors ${
+                    className={`h-11 rounded-2xl text-[13px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                       durationMode === 'custom'
-                        ? 'btn-crimson text-white border-transparent'
-                        : 'bg-black/30 border-white/12 text-white/80 hover:bg-white/8'
+                        ? 'btn-crimson text-white'
+                        : 'bg-black/30 text-white/80 hover:bg-white/8'
                     }`}
                   >
                     Custom
@@ -929,10 +929,10 @@ export default function GiveawayWizardSheet({
                   <button
                     type="button"
                     onClick={() => setDurationMode('end_at')}
-                    className={`h-11 rounded-2xl text-[13px] font-semibold border cursor-pointer whitespace-nowrap transition-colors ${
+                    className={`h-11 rounded-2xl text-[13px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                       durationMode === 'end_at'
-                        ? 'btn-crimson text-white border-transparent'
-                        : 'bg-black/30 border-white/12 text-white/80 hover:bg-white/8'
+                        ? 'btn-crimson text-white'
+                        : 'bg-black/30 text-white/80 hover:bg-white/8'
                     }`}
                   >
                     End at a time
@@ -949,7 +949,7 @@ export default function GiveawayWizardSheet({
                       value={customValue}
                       onChange={(e) => setCustomValue(e.target.value)}
                       placeholder="30"
-                      className="flex-1 min-w-0 h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm font-medium text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400 tabular-nums"
+                      className="flex-1 min-w-0 h-12 px-4 rounded-2xl bg-black/35 text-sm font-medium text-white placeholder:text-white/35 focus:outline-none focus:ring-1 focus:ring-rose-400/70 tabular-nums"
                     />
                     <div className="flex items-center gap-1.5 shrink-0">
                       {(
@@ -965,10 +965,10 @@ export default function GiveawayWizardSheet({
                             key={unit.id}
                             type="button"
                             onClick={() => setCustomUnit(unit.id)}
-                            className={`h-12 px-3.5 rounded-2xl text-[13px] font-semibold border cursor-pointer whitespace-nowrap transition-colors ${
+                            className={`h-12 px-3.5 rounded-2xl text-[13px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                               active
-                                ? 'btn-crimson text-white border-transparent'
-                                : 'bg-black/30 border-white/12 text-white/75 hover:bg-white/8'
+                                ? 'btn-crimson text-white'
+                                : 'bg-black/30 text-white/75 hover:bg-white/8'
                             }`}
                           >
                             {unit.label}
@@ -988,7 +988,7 @@ export default function GiveawayWizardSheet({
                       onChange={(e) => setEndAtLocal(e.target.value)}
                       min={toLocalDateTimeInput(Date.now() + 60 * 1000)}
                       max={toLocalDateTimeInput(Date.now() + 7 * 86400 * 1000)}
-                      className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm text-white focus:outline-none focus:border-rose-400 [color-scheme:dark]"
+                      className="w-full h-12 px-4 rounded-2xl bg-black/35 text-sm text-white focus:outline-none focus:ring-1 focus:ring-rose-400/70 [color-scheme:dark]"
                     />
                     {(() => {
                       const d = resolveDuration();
@@ -1014,7 +1014,7 @@ export default function GiveawayWizardSheet({
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                   placeholder="Short message shown on the giveaway card"
-                  className="w-full h-12 px-4 rounded-2xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
+                  className="w-full h-12 px-4 rounded-2xl bg-black/35 text-sm text-white placeholder:text-white/35 focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                 />
               </div>
 
@@ -1031,7 +1031,7 @@ export default function GiveawayWizardSheet({
                   onChange={handleBannerPick}
                 />
                 {bannerDataUrl ? (
-                  <div className="relative rounded-2xl overflow-hidden border border-white/15">
+                  <div className="relative rounded-2xl overflow-hidden">
                     <img
                       src={bannerDataUrl}
                       alt="Giveaway banner preview"
@@ -1050,7 +1050,7 @@ export default function GiveawayWizardSheet({
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="w-full h-14 rounded-2xl border border-dashed border-white/22 bg-black/25 hover:bg-white/6 text-xs font-medium text-white/70 flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full h-14 rounded-2xl bg-black/25 hover:bg-white/6 text-xs font-medium text-white/70 flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <ImagePlus className="w-4 h-4" />
                     Upload banner image
@@ -1084,10 +1084,10 @@ export default function GiveawayWizardSheet({
                           key={g.id}
                           type="button"
                           onClick={() => handleToggleQuickRequired(g.id)}
-                          className={`h-8 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${
+                          className={`h-8 px-3 rounded-xl text-xs font-medium cursor-pointer transition-colors ${
                             active
-                              ? 'btn-crimson text-white border-transparent'
-                              : 'bg-black/30 border-white/14 text-white/75 hover:bg-white/10'
+                              ? 'btn-crimson text-white'
+                              : 'bg-black/30 text-white/75 hover:bg-white/10'
                           }`}
                         >
                           {g.title}
@@ -1109,7 +1109,7 @@ export default function GiveawayWizardSheet({
                       }
                     }}
                     placeholder="Channel/Group ID (-100...) or @handle"
-                    className="flex-1 h-11 px-4 rounded-xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
+                    className="flex-1 h-11 px-4 rounded-xl bg-black/35 text-sm text-white placeholder:text-white/35 focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                   />
                   <button
                     type="button"
@@ -1166,10 +1166,10 @@ export default function GiveawayWizardSheet({
                       key={val}
                       type="button"
                       onClick={() => setMinMessages(val)}
-                      className={`h-10 rounded-xl text-xs font-semibold border cursor-pointer tabular-nums transition-colors ${
+                      className={`h-10 rounded-xl text-xs font-semibold cursor-pointer tabular-nums transition-colors ${
                         minMessages === val
                           ? 'btn-crimson text-white'
-                          : 'bg-black/30 border-white/12 text-white/75 hover:bg-white/10'
+                          : 'bg-black/30 text-white/75 hover:bg-white/10'
                       }`}
                     >
                       {val === 0 ? 'Off' : val}
@@ -1185,12 +1185,12 @@ export default function GiveawayWizardSheet({
                     max={500}
                     value={minMessages}
                     onChange={(e) => setMinMessages(Math.max(0, Number(e.target.value) || 0))}
-                    className="w-24 h-10 px-3 rounded-xl bg-black/35 border border-white/14 text-sm text-white text-center font-mono tabular-nums focus:outline-none focus:border-rose-400"
+                    className="w-24 h-10 px-3 rounded-xl bg-black/35 text-sm text-white text-center font-mono tabular-nums focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                   />
                 </div>
 
                 {minMessages > 0 && (
-                  <div className="pt-2 border-t border-white/10 space-y-2">
+                  <div className="pt-2 space-y-2">
                     <div>
                       <label className="block text-xs font-medium text-white/80">
                         Group chat where messages must be sent
@@ -1208,10 +1208,10 @@ export default function GiveawayWizardSheet({
                               key={g.id}
                               type="button"
                               onClick={() => setMinMessagesChat(g.id)}
-                              className={`h-8 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${
+                              className={`h-8 px-3 rounded-xl text-xs font-medium cursor-pointer transition-colors ${
                                 active
-                                  ? 'btn-crimson text-white border-transparent'
-                                  : 'bg-black/30 border-white/14 text-white/75 hover:bg-white/10'
+                                  ? 'btn-crimson text-white'
+                                  : 'bg-black/30 text-white/75 hover:bg-white/10'
                               }`}
                             >
                               {g.title}
@@ -1225,7 +1225,7 @@ export default function GiveawayWizardSheet({
                       value={minMessagesChat}
                       onChange={(e) => setMinMessagesChat(e.target.value)}
                       placeholder="Group ID (-100...) or @groupchat"
-                      className="w-full h-11 px-4 rounded-xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
+                      className="w-full h-11 px-4 rounded-xl bg-black/35 text-sm text-white placeholder:text-white/35 focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                     />
                   </div>
                 )}
@@ -1261,7 +1261,7 @@ export default function GiveawayWizardSheet({
                   />
                 </button>
                 {openBonusSection === 'channels' && (
-                  <div className="px-4 pb-4 space-y-3 border-t border-white/10 pt-3">
+                  <div className="px-4 pb-4 space-y-3 pt-2">
                     <div className="flex gap-2">
                       <input
                         type="text"
@@ -1274,7 +1274,7 @@ export default function GiveawayWizardSheet({
                           }
                         }}
                         placeholder="Channel/Group ID (-100...) or @channel"
-                        className="flex-1 h-11 px-4 rounded-xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
+                        className="flex-1 h-11 px-4 rounded-xl bg-black/35 text-sm text-white placeholder:text-white/35 focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                       />
                       <button
                         type="button"
@@ -1329,10 +1329,10 @@ export default function GiveawayWizardSheet({
                     type="button"
                     onClick={() => setMsgBonusEnabled((v) => !v)}
                     aria-label="Toggle message bonus entries"
-                    className={`w-11 h-7 rounded-full border p-0.5 transition-colors cursor-pointer ${
+                    className={`w-11 h-7 rounded-full p-1 transition-colors cursor-pointer ${
                       msgBonusEnabled
-                        ? 'bg-[#c81e4f] border-rose-300/60'
-                        : 'bg-white/10 border-white/20'
+                        ? 'bg-[#c81e4f]'
+                        : 'bg-white/12'
                     }`}
                   >
                     <span
@@ -1343,7 +1343,7 @@ export default function GiveawayWizardSheet({
                   </button>
                 </div>
                 {msgBonusEnabled && (
-                  <div className="px-4 pb-4 border-t border-white/10 pt-3 space-y-3">
+                  <div className="px-4 pb-4 pt-2 space-y-3">
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="block text-[11px] font-medium text-white/60 mb-1.5">
@@ -1355,7 +1355,7 @@ export default function GiveawayWizardSheet({
                           max={100}
                           value={msgPerEntry}
                           onChange={(e) => setMsgPerEntry(Math.max(1, Number(e.target.value) || 1))}
-                          className="w-full h-11 px-3 rounded-xl bg-black/35 border border-white/14 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-rose-400"
+                          className="w-full h-11 px-3 rounded-xl bg-black/35 text-sm text-white font-mono tabular-nums focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                         />
                       </div>
                       <div>
@@ -1368,10 +1368,10 @@ export default function GiveawayWizardSheet({
                               key={cap}
                               type="button"
                               onClick={() => setMsgMaxBonus(cap)}
-                              className={`h-11 rounded-xl text-xs font-semibold border cursor-pointer tabular-nums ${
+                              className={`h-11 rounded-xl text-xs font-semibold cursor-pointer tabular-nums ${
                                 msgMaxBonus === cap
                                   ? 'btn-crimson text-white'
-                                  : 'bg-black/30 border-white/12 text-white/75'
+                                  : 'bg-black/30 text-white/75'
                               }`}
                             >
                               +{cap}
@@ -1394,10 +1394,10 @@ export default function GiveawayWizardSheet({
                                   key={g.id}
                                   type="button"
                                   onClick={() => setMinMessagesChat(g.id)}
-                                  className={`h-8 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${
+                                  className={`h-8 px-3 rounded-xl text-xs font-medium cursor-pointer transition-colors ${
                                     active
-                                      ? 'btn-crimson text-white border-transparent'
-                                      : 'bg-black/30 border-white/14 text-white/75 hover:bg-white/10'
+                                      ? 'btn-crimson text-white'
+                                      : 'bg-black/30 text-white/75 hover:bg-white/10'
                                   }`}
                                 >
                                   {g.title}
@@ -1411,7 +1411,7 @@ export default function GiveawayWizardSheet({
                           value={minMessagesChat}
                           onChange={(e) => setMinMessagesChat(e.target.value)}
                           placeholder="Group ID (-100...) or @groupchat"
-                          className="w-full h-11 px-3 rounded-xl bg-black/35 border border-white/14 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-rose-400"
+                          className="w-full h-11 px-3 rounded-xl bg-black/35 text-sm text-white placeholder:text-white/35 focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                         />
                       </div>
                     )}
@@ -1440,10 +1440,10 @@ export default function GiveawayWizardSheet({
                     type="button"
                     onClick={() => setInvBonusEnabled((v) => !v)}
                     aria-label="Toggle invite bonus entries"
-                    className={`w-11 h-7 rounded-full border p-0.5 transition-colors cursor-pointer ${
+                    className={`w-11 h-7 rounded-full p-1 transition-colors cursor-pointer ${
                       invBonusEnabled
-                        ? 'bg-[#c81e4f] border-rose-300/60'
-                        : 'bg-white/10 border-white/20'
+                        ? 'bg-[#c81e4f]'
+                        : 'bg-white/12'
                     }`}
                   >
                     <span
@@ -1454,7 +1454,7 @@ export default function GiveawayWizardSheet({
                   </button>
                 </div>
                 {invBonusEnabled && (
-                  <div className="px-4 pb-4 border-t border-white/10 pt-3">
+                  <div className="px-4 pb-4 pt-2">
                     <label className="block text-[11px] font-medium text-white/60 mb-1.5">
                       Max invite bonus entries
                     </label>
@@ -1464,10 +1464,10 @@ export default function GiveawayWizardSheet({
                           key={cap}
                           type="button"
                           onClick={() => setInvMaxBonus(cap)}
-                          className={`h-11 rounded-xl text-xs font-semibold border cursor-pointer tabular-nums ${
+                          className={`h-11 rounded-xl text-xs font-semibold cursor-pointer tabular-nums ${
                             invMaxBonus === cap
                               ? 'btn-crimson text-white'
-                              : 'bg-black/30 border-white/12 text-white/75'
+                              : 'bg-black/30 text-white/75'
                           }`}
                         >
                           +{cap} max
@@ -1483,7 +1483,7 @@ export default function GiveawayWizardSheet({
           {isReviewStep && (
             <>
               {/* Live Telegram Post Preview */}
-              <div className="rounded-3xl bg-[#181014]/90 border border-white/15 overflow-hidden">
+              <div className="rounded-3xl bg-[#181014]/90 overflow-hidden">
                 {bannerDataUrl && (
                   <img
                     src={bannerDataUrl}
@@ -1502,7 +1502,7 @@ export default function GiveawayWizardSheet({
                   </p>
 
                   {mode === 'giveaway' && (
-                    <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-3.5 space-y-1 text-[13px] text-white/85">
+                    <div className="rounded-2xl bg-white/[0.06] p-3.5 space-y-1 text-[13px] text-white/85">
                       <p className="font-semibold text-white mb-1">To Participate:</p>
                       {requiredChannels.map((ch) => (
                         <p key={ch}>
@@ -1553,7 +1553,7 @@ export default function GiveawayWizardSheet({
                   </div>
 
                   <div className="pt-2">
-                    <div className="w-full h-11 rounded-xl bg-white/12 border border-white/15 flex items-center justify-center text-xs font-semibold text-white">
+                    <div className="w-full h-11 rounded-xl bg-white/12 flex items-center justify-center text-xs font-semibold text-white">
                       {mode === 'giveaway' ? 'Participate' : mode === 'race' ? 'Start Chatting' : 'Join Hold Still'}
                     </div>
                   </div>
@@ -1578,20 +1578,20 @@ export default function GiveawayWizardSheet({
           )}
 
           {errorMsg && (
-            <p className="text-xs text-rose-200 bg-rose-500/20 border border-rose-400/35 rounded-xl px-3.5 py-2.5">
+            <p className="text-xs text-rose-200 bg-rose-500/20 rounded-xl px-3.5 py-2.5">
               {errorMsg}
             </p>
           )}
         </div>
 
         {/* Sticky footer actions */}
-        <div className="px-5 py-4 border-t border-white/10 bg-[#120509]/85 backdrop-blur-md space-y-2.5 shrink-0">
+        <div className="px-5 py-4 bg-[#120509]/85 backdrop-blur-md space-y-2.5 shrink-0">
           {isReviewStep && onSendPreviewToDm && (
             <button
               type="button"
               disabled={sendingDm || submitting}
               onClick={handleSendDm}
-              className="w-full h-11 px-4 rounded-2xl bg-white/10 hover:bg-white/16 border border-white/16 text-xs font-semibold text-white flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-55"
+              className="w-full h-11 px-4 rounded-2xl bg-white/10 hover:bg-white/16 text-xs font-semibold text-white flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-55"
             >
               {sendingDm ? 'Sending preview to DM...' : 'Send preview to bot DM (launch later)'}
             </button>
@@ -1601,7 +1601,7 @@ export default function GiveawayWizardSheet({
               type="button"
               disabled={submitting || sendingDm}
               onClick={() => (step > 1 ? setStep(step - 1) : onClose())}
-              className="h-12 px-5 rounded-2xl bg-white/8 hover:bg-white/14 border border-white/14 text-sm font-medium text-white cursor-pointer whitespace-nowrap disabled:opacity-50"
+              className="h-12 px-5 rounded-2xl bg-white/8 hover:bg-white/14 text-sm font-medium text-white cursor-pointer whitespace-nowrap disabled:opacity-50"
             >
               Back
             </button>

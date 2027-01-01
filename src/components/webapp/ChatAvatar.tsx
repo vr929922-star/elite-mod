@@ -53,7 +53,7 @@ export default function ChatAvatar({
       <img
         src={src}
         alt=""
-        className={`${sizeClass} rounded-full object-cover border border-white/15 shrink-0`}
+        className={`${sizeClass} rounded-full object-cover shrink-0`}
       />
     );
   }
@@ -63,7 +63,7 @@ export default function ChatAvatar({
       className={`${sizeClass} rounded-full flex items-center justify-center font-bold shrink-0 ${
         active
           ? 'bg-rose-500 text-white'
-          : 'bg-white/12 border border-white/16 text-white'
+          : 'bg-white/12 text-white'
       }`}
     >
       {initials}

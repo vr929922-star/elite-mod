@@ -110,9 +110,6 @@ export function renderEligibilityCardDataUrl(
   drawRoundedRect(ctx, 49, 108, W - 98, 483, 30);
   ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
   ctx.fill();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
 
   // Handle + Prize
   ctx.textAlign = 'left';
@@ -241,9 +238,6 @@ export function renderNoActiveGiveawayCardDataUrl(
   drawRoundedRect(ctx, 52, 52, W - 104, H - 104, 34);
   ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
   ctx.fill();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
 
   const logoSize = 128;
   const logoX = (W - logoSize) / 2;
@@ -255,9 +249,6 @@ export function renderNoActiveGiveawayCardDataUrl(
   ctx.arc(centerX, centerY, logoSize / 2 + 14, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(255, 255, 255, 0.07)';
   ctx.fill();
-  ctx.strokeStyle = 'rgba(225, 29, 72, 0.48)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
 
   if (logoImg && logoImg.complete && logoImg.naturalWidth > 0) {
     ctx.save();

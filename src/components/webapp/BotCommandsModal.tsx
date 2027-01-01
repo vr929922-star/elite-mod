@@ -15,9 +15,9 @@ export default function BotCommandsModal({ onClose }: BotCommandsModalProps) {
         className="w-full max-w-xl rounded-t-3xl sm:rounded-3xl glass-card p-5 sm:p-6 max-h-[88vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between gap-3 pb-4 border-b border-white/10">
+        <div className="flex items-center justify-between gap-3 pb-4">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-rose-500/20 border border-rose-300/25 flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-rose-500/20 flex items-center justify-center shrink-0">
               <Terminal className="w-4 h-4 text-rose-200" />
             </div>
             <div className="min-w-0">
@@ -31,7 +31,7 @@ export default function BotCommandsModal({ onClose }: BotCommandsModalProps) {
             type="button"
             onClick={onClose}
             aria-label="Close bot commands"
-            className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/16 border border-white/15 text-white/80 flex items-center justify-center cursor-pointer shrink-0"
+            className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/16 text-white/80 flex items-center justify-center cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>

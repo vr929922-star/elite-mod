@@ -33,7 +33,7 @@ HEADER_MUTED = (202, 184, 192)
 
 GLASS_FILL = (255, 255, 255, 18)
 GLASS_FILL_ALT = (255, 255, 255, 13)
-GLASS_BORDER = (255, 255, 255, 36)
+GLASS_BORDER = (0, 0, 0, 0)
 CARD_SHADOW = (10, 3, 6)
 
 CRIMSON_TOP = (225, 29, 72)
@@ -172,12 +172,13 @@ def _draw_rounded_card(
         radius=radius * scale,
         fill=(*CARD_SHADOW, 110),
     )
+    has_border = bool(border and len(border) == 4 and border[3] > 0)
     d.rounded_rectangle(
         (0, 0, w * scale - 1, h * scale - 1),
         radius=radius * scale,
         fill=fill,
-        outline=border,
-        width=scale,
+        outline=border if has_border else None,
+        width=scale if has_border else 0,
     )
     out = layer.resize((w, h + 6), Image.Resampling.LANCZOS)
     canvas.alpha_composite(out, (x1, y1))
@@ -218,9 +219,6 @@ def _new_burgundy_canvas(w: int, h: int) -> Image.Image:
             else:
                 cr, cg, cb = int(br), int(bg), int(bb)
             px[x, y] = (cr, cg, cb, 255)
-    # Subtle outer frame border (RGBA draw properly blends alpha instead of overwriting channel)
-    d = ImageDraw.Draw(img, "RGBA")
-    d.rounded_rectangle((1, 1, w - 2, h - 2), radius=30, outline=(255, 255, 255, 24), width=2)
     return img
 
 
@@ -268,8 +266,6 @@ def _build_bot_logo_icon(size: int = 54) -> Image.Image:
             (0, 0, ss - 1, ss - 1),
             radius=radius,
             fill=(247, 244, 237, 255),
-            outline=(232, 226, 214, 255),
-            width=scale,
         )
         pad = int(ss * 0.20)
         d.rounded_rectangle(
@@ -686,8 +682,6 @@ def _render_top10_board_png(
             (0, 0, pw * 2 - 1, ph * 2 - 1),
             radius=38,
             fill=SOFT_PINK_BG,
-            outline=(255, 255, 255, 42),
-            width=2,
         )
         pill_img = pill.resize((pw, ph), Image.Resampling.LANCZOS)
         canvas.alpha_composite(pill_img, (px, py))
@@ -731,8 +725,6 @@ def _render_top10_board_png(
                 (0, 0, 115, 87),
                 radius=28,
                 fill=SLATE_PILL_BG,
-                outline=(255, 255, 255, 28),
-                width=2,
             )
             r_badge = r_badge.resize((58, 44), Image.Resampling.LANCZOS)
             rd = ImageDraw.Draw(r_badge)
@@ -946,8 +938,6 @@ def render_group_leaderboard_png(
         (0, 0, pw * 2 - 1, ph * 2 - 1),
         radius=30,
         fill=SOFT_PINK_BG,
-        outline=(255, 255, 255, 38),
-        width=2,
     )
     canvas.alpha_composite(pill_layer.resize((pw, ph), Image.Resampling.LANCZOS), (px, py))
     draw = ImageDraw.Draw(canvas)
@@ -989,8 +979,7 @@ def render_group_leaderboard_png(
     for rank_num, entry, cx, cy, cw, ch in podium_slots:
         is_first = rank_num == 1
         card_fill = (255, 255, 255, 24) if is_first else GLASS_FILL
-        card_border = (225, 29, 72, 130) if is_first else GLASS_BORDER
-        _draw_rounded_card(canvas, (cx, cy, cx + cw, cy + ch), radius=26, fill=card_fill, border=card_border)
+        _draw_rounded_card(canvas, (cx, cy, cx + cw, cy + ch), radius=26, fill=card_fill, border=GLASS_BORDER)
 
         uid = int(entry.get("user_id", 0))
         raw_fn = str(entry.get("first_name") or "")
@@ -1010,8 +999,6 @@ def render_group_leaderboard_png(
                 (0, 0, 135, 67),
                 radius=34,
                 fill=(255, 255, 255, 26),
-                outline=(255, 255, 255, 42),
-                width=2,
             )
             rb = rb.resize((68, 34), Image.Resampling.LANCZOS)
             rd = ImageDraw.Draw(rb)
@@ -1023,7 +1010,7 @@ def render_group_leaderboard_png(
         ring_col = (
             (*EMERALD, 235)
             if is_first
-            else ((*ROSE_WARN, 200) if rank_num == 2 else (255, 255, 255, 110))
+            else ((*ROSE_WARN, 200) if rank_num == 2 else (*CRIMSON_TOP, 165))
         )
         ringed_av = _draw_ringed_avatar(avatars_map.get(uid), disp_name, av_dia, ring_col, ring_width=3)
         av_x = cx + (cw - ringed_av.width) // 2
@@ -1111,8 +1098,6 @@ def render_group_leaderboard_png(
                 (0, 0, 95, 63),
                 radius=20,
                 fill=SLATE_PILL_BG,
-                outline=(255, 255, 255, 28),
-                width=2,
             )
             rb = rb.resize((48, 32), Image.Resampling.LANCZOS)
             rd = ImageDraw.Draw(rb)
@@ -1557,8 +1542,6 @@ def render_no_active_giveaway_png(
     rd.ellipse(
         (0, 0, logo_size + 27, logo_size + 27),
         fill=(255, 255, 255, 18),
-        outline=(225, 29, 72, 120),
-        width=2,
     )
     canvas.alpha_composite(ring, (logo_x - 14, logo_y - 14))
     logo_img = _build_bot_logo_icon(logo_size)

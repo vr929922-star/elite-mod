@@ -43,7 +43,7 @@ export default function GiveawayPreviewModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-t-3xl sm:rounded-3xl crimson-canvas border border-white/15 shadow-2xl p-5 sm:p-6 space-y-4 max-h-[92vh] overflow-y-auto"
+        className="w-full max-w-md rounded-t-3xl sm:rounded-3xl crimson-canvas shadow-2xl p-5 sm:p-6 space-y-4 max-h-[92vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
@@ -59,14 +59,14 @@ export default function GiveawayPreviewModal({
             type="button"
             onClick={onClose}
             aria-label="Close preview"
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/16 border border-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
+            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/16 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Exact Telegram-style post preview card */}
-        <div className="rounded-3xl bg-[#181014]/95 border border-white/15 overflow-hidden">
+        <div className="rounded-3xl bg-[#181014]/95 overflow-hidden">
           {giveaway.bannerDataUrl && (
             <img
               src={giveaway.bannerDataUrl}
@@ -86,7 +86,7 @@ export default function GiveawayPreviewModal({
 
             {giveaway.mode === 'giveaway' ? (
               <>
-                <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-3.5 space-y-1 text-[13px] text-white/85">
+                <div className="rounded-2xl bg-white/[0.06] p-3.5 space-y-1 text-[13px] text-white/85">
                   <p className="font-semibold text-white mb-1">To Participate:</p>
                   {giveaway.requiredChannels.map((ch) => (
                     <p key={ch}>
@@ -128,7 +128,7 @@ export default function GiveawayPreviewModal({
                 )}
               </>
             ) : (
-              <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-3.5 text-[13px] text-white/85">
+              <div className="rounded-2xl bg-white/[0.06] p-3.5 text-[13px] text-white/85">
                 <p className="font-semibold text-white mb-1">How it works:</p>
                 <p>• {mechanismNote}</p>
                 <p>• Runs in <span className="text-rose-300">{giveaway.groupHandle}</span></p>
@@ -145,7 +145,7 @@ export default function GiveawayPreviewModal({
             </div>
 
             <div className="pt-2">
-              <div className="w-full h-11 rounded-xl bg-white/12 border border-white/15 flex items-center justify-center text-xs font-semibold text-white">
+              <div className="w-full h-11 rounded-xl bg-white/12 flex items-center justify-center text-xs font-semibold text-white">
                 {giveaway.mode === 'giveaway'
                   ? 'Participate'
                   : giveaway.mode === 'race'

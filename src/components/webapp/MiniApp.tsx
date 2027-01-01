@@ -4,7 +4,6 @@ import {
   Check,
   ChevronRight,
   Copy,
-  Download,
   ExternalLink,
   Flag,
   Gift,
@@ -468,15 +467,6 @@ export default function MiniApp() {
     window.setTimeout(() => setCopiedRef(false), 1800);
   };
 
-  const handleDownloadStatsPng = () => {
-    const url = statsServerPngUrl || statsFallbackPngUrl;
-    if (!url) return;
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = statsGiveaway ? `eligibility-${statsGiveaway.id}.png` : 'eligibility-none.png';
-    link.click();
-  };
-
   // Outside Telegram browser state — clean, honest production prompt (zero fake data / zero zip)
   if (!initData) {
     return (
@@ -553,10 +543,10 @@ export default function MiniApp() {
                     <button
                       type="button"
                       onClick={() => openBotCommandHint('giveaway')}
-                      className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer hover:border-rose-300/35 active:scale-[0.99] transition-all group"
+                      className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer active:scale-[0.99] transition-all group"
                     >
                       <div className="flex items-center gap-4 min-w-0">
-                        <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 border border-rose-300/18 flex items-center justify-center shrink-0">
+                        <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 flex items-center justify-center shrink-0">
                           <Gift className="w-6 h-6 text-white" strokeWidth={2} />
                         </div>
                         <div className="min-w-0 space-y-0.5">
@@ -574,10 +564,10 @@ export default function MiniApp() {
                     <button
                       type="button"
                       onClick={() => openBotCommandHint('race')}
-                      className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer hover:border-rose-300/35 active:scale-[0.99] transition-all group"
+                      className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer active:scale-[0.99] transition-all group"
                     >
                       <div className="flex items-center gap-4 min-w-0">
-                        <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 border border-rose-300/18 flex items-center justify-center shrink-0">
+                        <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 flex items-center justify-center shrink-0">
                           <Flag className="w-6 h-6 text-white" strokeWidth={2} />
                         </div>
                         <div className="min-w-0 space-y-0.5">
@@ -595,10 +585,10 @@ export default function MiniApp() {
                     <button
                       type="button"
                       onClick={() => openBotCommandHint('still')}
-                      className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer hover:border-rose-300/35 active:scale-[0.99] transition-all group"
+                      className="w-full glass-card rounded-[26px] px-5 py-5 flex items-center justify-between gap-4 text-left cursor-pointer active:scale-[0.99] transition-all group"
                     >
                       <div className="flex items-center gap-4 min-w-0">
-                        <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 border border-rose-300/18 flex items-center justify-center shrink-0">
+                        <div className="w-[52px] h-[52px] rounded-2xl bg-rose-500/20 flex items-center justify-center shrink-0">
                           <Timer className="w-6 h-6 text-white" strokeWidth={2} />
                         </div>
                         <div className="min-w-0 space-y-0.5">
@@ -649,7 +639,7 @@ export default function MiniApp() {
                       type="button"
                       onClick={fetchBootstrap}
                       aria-label="Refresh groups and giveaways"
-                      className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 border border-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
+                      className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
                     >
                       <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                     </button>
@@ -714,13 +704,13 @@ export default function MiniApp() {
                         }
                       }}
                       placeholder="Connect by Channel/Group ID (-100...) or @handle"
-                      className="flex-1 h-11 px-3.5 rounded-2xl bg-black/35 border border-white/14 text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-rose-400"
+                      className="flex-1 h-11 px-3.5 rounded-2xl bg-black/35 text-xs text-white placeholder:text-white/40 focus:outline-none focus:ring-1 focus:ring-rose-400/70"
                     />
                     <button
                       type="button"
                       disabled={connectingChat || !connectHandle.trim()}
                       onClick={() => handleConnectGroup(connectHandle)}
-                      className="h-11 px-4 rounded-2xl bg-white/10 hover:bg-white/16 border border-white/15 text-xs font-semibold text-white cursor-pointer disabled:opacity-45 whitespace-nowrap"
+                      className="h-11 px-4 rounded-2xl bg-white/10 hover:bg-white/16 text-xs font-semibold text-white cursor-pointer disabled:opacity-45 whitespace-nowrap"
                     >
                       {connectingChat ? '...' : 'Connect'}
                     </button>
@@ -739,7 +729,7 @@ export default function MiniApp() {
 
                 <section className="space-y-3.5 pt-2">
                   <div className="flex items-center justify-between gap-3">
-                    <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-black/30 border border-white/12">
+                    <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-black/30">
                       {(['active', 'ended'] as const).map((tab) => (
                         <button
                           key={tab}
@@ -786,7 +776,7 @@ export default function MiniApp() {
                               )}
                             </div>
 
-                            <div className="rounded-2xl bg-black/25 border border-white/10 p-3.5 space-y-1.5 text-xs text-white/80">
+                            <div className="rounded-2xl bg-black/25 p-3.5 space-y-1.5 text-xs text-white/80">
                               <p className="font-semibold text-white">To participate:</p>
                               {gw.requiredChannels.map((ch) => {
                                 const joined = gw.userJoinedChannels.includes(ch.toLowerCase());
@@ -839,7 +829,7 @@ export default function MiniApp() {
                               </p>
                             )}
 
-                            <div className="flex items-center justify-between gap-2 text-xs text-white/60 tabular-nums pt-1 border-t border-white/10">
+                            <div className="flex items-center justify-between gap-2 text-xs text-white/60 tabular-nums pt-1">
                               <span>{gw.participants} participants</span>
                               <span>
                                 {!active ? 'Completed' : formatTimeLeft(gw.endsAt, now)}
@@ -879,7 +869,7 @@ export default function MiniApp() {
                     type="button"
                     onClick={fetchBootstrap}
                     aria-label="Refresh eligibility"
-                    className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 border border-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
+                    className="w-10 h-10 rounded-full bg-white/8 hover:bg-white/14 flex items-center justify-center text-white/80 cursor-pointer shrink-0"
                   >
                     <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                   </button>
@@ -887,35 +877,23 @@ export default function MiniApp() {
 
                 {!statsGiveaway ? (
                   <>
-                    <section className="glass-card rounded-[28px] p-3">
-                      <div className="rounded-[20px] overflow-hidden bg-[#1d0911]">
-                        <img
-                          src={statsServerPngUrl || statsFallbackPngUrl}
-                          alt="No active GIVEAWAYS going on right now"
-                          onError={(e) => {
-                            if (statsFallbackPngUrl && e.currentTarget.src !== statsFallbackPngUrl) {
-                              e.currentTarget.src = statsFallbackPngUrl;
-                            }
-                          }}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-auto block"
-                        />
-                      </div>
+                    <section className="rounded-[24px] overflow-hidden bg-[#1d0911] shadow-2xl">
+                      <img
+                        src={statsServerPngUrl || statsFallbackPngUrl}
+                        alt="No active GIVEAWAYS going on right now"
+                        onError={(e) => {
+                          if (statsFallbackPngUrl && e.currentTarget.src !== statsFallbackPngUrl) {
+                            e.currentTarget.src = statsFallbackPngUrl;
+                          }
+                        }}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-auto block"
+                      />
                     </section>
 
-                    <div className="flex items-center justify-between gap-3 px-1">
-                      <p className="text-[12.5px] text-white/58 leading-snug">
-                        No active giveaways right now
-                      </p>
-                      <button
-                        type="button"
-                        onClick={handleDownloadStatsPng}
-                        className="h-11 px-5 rounded-full btn-crimson text-[13px] font-semibold text-white flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Download className="w-4 h-4" />
-                        Download PNG
-                      </button>
-                    </div>
+                    <p className="text-[12.5px] text-white/58 leading-snug px-1">
+                      No active giveaways right now
+                    </p>
                   </>
                 ) : (
                   <>
@@ -939,35 +917,23 @@ export default function MiniApp() {
                       })}
                     </div>
 
-                    <section className="glass-card rounded-[28px] p-3">
-                      <div className="rounded-[20px] overflow-hidden bg-[#1d0911]">
-                        <img
-                          src={statsServerPngUrl || statsFallbackPngUrl}
-                          alt={`${statsGiveaway.groupTitle} eligibility PNG card`}
-                          onError={(e) => {
-                            if (statsFallbackPngUrl && e.currentTarget.src !== statsFallbackPngUrl) {
-                              e.currentTarget.src = statsFallbackPngUrl;
-                            }
-                          }}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-auto block"
-                        />
-                      </div>
+                    <section className="rounded-[24px] overflow-hidden bg-[#1d0911] shadow-2xl">
+                      <img
+                        src={statsServerPngUrl || statsFallbackPngUrl}
+                        alt={`${statsGiveaway.groupTitle} eligibility PNG card`}
+                        onError={(e) => {
+                          if (statsFallbackPngUrl && e.currentTarget.src !== statsFallbackPngUrl) {
+                            e.currentTarget.src = statsFallbackPngUrl;
+                          }
+                        }}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-auto block"
+                      />
                     </section>
 
-                    <div className="flex items-center justify-between gap-3 px-1">
-                      <p className="text-[12.5px] text-white/58 leading-snug">
-                        Live status from <code className="text-white/75">/eligibility</code>
-                      </p>
-                      <button
-                        type="button"
-                        onClick={handleDownloadStatsPng}
-                        className="h-11 px-5 rounded-full btn-crimson text-[13px] font-semibold text-white flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Download className="w-4 h-4" />
-                        Download PNG
-                      </button>
-                    </div>
+                    <p className="text-[12.5px] text-white/58 leading-snug px-1">
+                      Live status from <code className="text-white/75">/eligibility</code>
+                    </p>
                   </>
                 )}
               </div>
@@ -982,7 +948,7 @@ export default function MiniApp() {
                 </section>
 
                 <section className="glass-card rounded-[26px] p-5 flex items-center gap-4">
-                  <div className="w-[58px] h-[58px] rounded-full bg-rose-900/70 border border-rose-300/20 flex items-center justify-center text-[18px] font-bold text-white shrink-0">
+                  <div className="w-[58px] h-[58px] rounded-full bg-rose-900/70 flex items-center justify-center text-[18px] font-bold text-white shrink-0">
                     {(profile.firstName || 'U').slice(0, 2).toUpperCase()}
                   </div>
                   <div className="min-w-0 space-y-0.5">
@@ -1045,7 +1011,7 @@ export default function MiniApp() {
                   className="w-full glass-row rounded-[26px] px-5 py-4 flex items-center justify-between gap-3 text-left cursor-pointer"
                 >
                   <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-11 h-11 rounded-2xl bg-rose-900/55 border border-rose-300/18 flex items-center justify-center shrink-0">
+                    <div className="w-11 h-11 rounded-2xl bg-rose-900/55 flex items-center justify-center shrink-0">
                       <Terminal className="w-5 h-5 text-white/90" />
                     </div>
                     <div className="min-w-0">

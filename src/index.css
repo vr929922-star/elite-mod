@@ -55,47 +55,39 @@
 }
 
 .glass-card {
-  background: linear-gradient(150deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.045) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.038) 100%);
   backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32);
 }
 
 .glass-row {
-  background: linear-gradient(100deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.04) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: linear-gradient(100deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.038) 100%);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
-    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
     transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .glass-row:hover {
-  background: linear-gradient(100deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.07) 100%);
-  border-color: rgba(255, 255, 255, 0.24);
+  background: linear-gradient(100deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.065) 100%);
 }
 
 .glass-nav {
   background: linear-gradient(180deg, rgba(44, 11, 22, 0.94) 0%, rgba(22, 6, 13, 0.97) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.18);
   backdrop-filter: blur(28px);
   -webkit-backdrop-filter: blur(28px);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
 }
 
 .nav-bubble-active {
   background: linear-gradient(145deg, #d82b5c 0%, #8e1136 100%);
-  border: 1px solid rgba(255, 255, 255, 0.38);
-  box-shadow: 0 10px 26px rgba(216, 43, 92, 0.52), 0 0 0 5px rgba(24, 7, 13, 0.55),
-    inset 0 2px 6px rgba(255, 255, 255, 0.28);
+  box-shadow: 0 10px 26px rgba(216, 43, 92, 0.52), 0 0 0 5px rgba(24, 7, 13, 0.55);
 }
 
 .btn-crimson {
   background: linear-gradient(135deg, #c81e4f 0%, #7d0d2d 100%);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  box-shadow: 0 10px 24px rgba(185, 24, 70, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  box-shadow: 0 10px 24px rgba(185, 24, 70, 0.36);
   transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
     filter 160ms cubic-bezier(0.16, 1, 0.3, 1);
 }
