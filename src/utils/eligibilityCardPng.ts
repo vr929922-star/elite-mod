@@ -30,7 +30,7 @@ function fitText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number):
 }
 
 export function renderEligibilityCardDataUrl(
-  input: EligibilityCardInput & { groupTitle?: string }
+  input: EligibilityCardInput & { groupTitle?: string; botUsername?: string }
 ): string {
   const W = 1280;
   const H = 640;
@@ -121,10 +121,13 @@ export function renderEligibilityCardDataUrl(
   ctx.font = '700 32px Archivo, system-ui, sans-serif';
   ctx.fillText(fitText(ctx, input.userHandle || input.userName || 'Participant', 680), 84, 174);
 
+  const botLabel = input.botUsername?.trim()
+    ? `@${input.botUsername.trim().replace(/^@/, '')}`
+    : 'Quick Giveaways';
   ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
   ctx.font = '500 22px "Public Sans", system-ui, sans-serif';
   ctx.fillText(
-    fitText(ctx, `Prize: ${input.prizeLabel || 'Giveaway'}  ·  @elitemoderationbot`, 680),
+    fitText(ctx, `Prize: ${input.prizeLabel || 'Giveaway'}  ·  ${botLabel}`, 680),
     84,
     212
   );
@@ -210,7 +213,8 @@ export function renderEligibilityCardDataUrl(
 }
 
 export function renderNoActiveGiveawayCardDataUrl(
-  logoImg?: HTMLImageElement | null
+  logoImg?: HTMLImageElement | null,
+  botUsername?: string
 ): string {
   const W = 1280;
   const H = 640;
@@ -244,7 +248,11 @@ export function renderNoActiveGiveawayCardDataUrl(
   const logoSize = 128;
   const logoX = (W - logoSize) / 2;
   const logoY = 132;
-  drawRoundedRect(ctx, logoX - 14, logoY - 14, logoSize + 28, logoSize + 28, 36);
+  const centerX = W / 2;
+  const centerY = logoY + logoSize / 2;
+
+  ctx.beginPath();
+  ctx.arc(centerX, centerY, logoSize / 2 + 14, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(255, 255, 255, 0.07)';
   ctx.fill();
   ctx.strokeStyle = 'rgba(225, 29, 72, 0.48)';
@@ -253,17 +261,15 @@ export function renderNoActiveGiveawayCardDataUrl(
 
   if (logoImg && logoImg.complete && logoImg.naturalWidth > 0) {
     ctx.save();
-    drawRoundedRect(ctx, logoX, logoY, logoSize, logoSize, 30);
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, logoSize / 2, 0, Math.PI * 2);
     ctx.clip();
-    const sx = Math.floor(logoImg.naturalWidth * 0.1582);
-    const sy = Math.floor(logoImg.naturalHeight * 0.1582);
-    const sw = Math.floor(logoImg.naturalWidth * 0.6836);
-    const sh = Math.floor(logoImg.naturalHeight * 0.6836);
-    ctx.drawImage(logoImg, sx, sy, sw, sh, logoX, logoY, logoSize, logoSize);
+    ctx.drawImage(logoImg, logoX, logoY, logoSize, logoSize);
     ctx.restore();
   } else {
-    drawRoundedRect(ctx, logoX, logoY, logoSize, logoSize, 30);
-    ctx.fillStyle = '#f7f4ed';
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, logoSize / 2, 0, Math.PI * 2);
+    ctx.fillStyle = '#6c0019';
     ctx.fill();
   }
 
@@ -277,9 +283,12 @@ export function renderNoActiveGiveawayCardDataUrl(
     356
   );
 
+  const botLabel = botUsername?.trim()
+    ? `@${botUsername.trim().replace(/^@/, '')}`
+    : 'Quick Giveaways';
   ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
   ctx.font = '500 26px "Public Sans", system-ui, sans-serif';
-  ctx.fillText('@elitemoderationbot', W / 2, 416);
+  ctx.fillText(botLabel, W / 2, 416);
 
   return canvas.toDataURL('image/png');
 }

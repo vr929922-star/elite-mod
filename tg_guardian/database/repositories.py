@@ -255,6 +255,7 @@ class GuardianRepository:
             .where(
                 DailyChatCount.group_id == group_id,
                 ~DailyChatCount.day_key.startswith("t:"),
+                ~DailyChatCount.day_key.startswith("ad:"),
             )
             .group_by(DailyChatCount.user_id)
             .order_by(total_expr.desc(), last_id_expr.asc())
@@ -265,6 +266,7 @@ class GuardianRepository:
         total_stmt = select(func.count(func.distinct(DailyChatCount.user_id))).where(
             DailyChatCount.group_id == group_id,
             ~DailyChatCount.day_key.startswith("t:"),
+            ~DailyChatCount.day_key.startswith("ad:"),
         )
         total_members = int((await self.session.execute(total_stmt)).scalar_one() or 0)
 
@@ -299,12 +301,14 @@ class GuardianRepository:
             DailyChatCount.group_id == group_id,
             DailyChatCount.user_id == user_id,
             ~DailyChatCount.day_key.startswith("t:"),
+            ~DailyChatCount.day_key.startswith("ad:"),
         )
         user_msgs = int((await self.session.execute(user_stmt)).scalar_one() or 0)
 
         total_stmt = select(func.count(func.distinct(DailyChatCount.user_id))).where(
             DailyChatCount.group_id == group_id,
             ~DailyChatCount.day_key.startswith("t:"),
+            ~DailyChatCount.day_key.startswith("ad:"),
         )
         total_members = int((await self.session.execute(total_stmt)).scalar_one() or 0)
         if user_msgs <= 0:
@@ -318,6 +322,7 @@ class GuardianRepository:
             .where(
                 DailyChatCount.group_id == group_id,
                 ~DailyChatCount.day_key.startswith("t:"),
+                ~DailyChatCount.day_key.startswith("ad:"),
             )
             .group_by(DailyChatCount.user_id)
             .subquery()
@@ -1158,6 +1163,9 @@ class GuardianRepository:
     ) -> list[GiftAirdrop]:
         gid = int(group_id)
         now = datetime.now(timezone.utc)
+        post_subq = select(GiftAirdropPost.airdrop_id).where(
+            GiftAirdropPost.chat_id == gid
+        )
         stmt = select(GiftAirdrop).where(
             GiftAirdrop.is_active.is_(True),
             or_(
@@ -1167,6 +1175,7 @@ class GuardianRepository:
                     or_(
                         GiftAirdrop.required_chat_id == gid,
                         GiftAirdrop.card_chat_id == gid,
+                        GiftAirdrop.id.in_(post_subq),
                     ),
                 ),
             ),

@@ -162,7 +162,7 @@ async def _get_bot_username(bot) -> str | None:
 
 def _build_start_caption() -> str:
     return (
-        "<b>Welcome to Elite Giveaways</b>\n"
+        "<b>Welcome to Quick Giveaways</b>\n"
         "Everything in one place for free group giveaways &amp; 24h daily chat races\n\n"
         "<blockquote>🎉 <b>100% Free Giveaways</b> · 🏆 <b>24h Daily Races</b> · 🎟 <b>Auto Winner Draws</b>\n"
         "Sponsored by @comworldwide</blockquote>\n\n"
@@ -207,18 +207,22 @@ def _build_start_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _dm_help_text() -> str:
+def _dm_help_text(bot_username: str | None = None) -> str:
+    header = (
+        f"@{html.escape(bot_username.strip().lstrip('@'))}"
+        if bot_username and bot_username.strip()
+        else "Quick Giveaways"
+    )
     return (
-        "<b>@elitemoderationbot — Free Giveaways &amp; Daily Races</b>\n\n"
+        f"<b>{header} — Free Giveaways &amp; Daily Races</b>\n\n"
         "<b>100% Free to Host · Automated Draws · Custom Prizes &amp; Banners</b>\n\n"
         "<b>Giveaways Hub (Tap 🎉 Host a Giveaway)</b>\n"
-        "/giveaway — Timed Raffle, Staying Still, or Live Chat Race\n"
-        "/airdrop — Timed raffle giveaway (custom prize, timer, must-join &amp; reroll)\n"
-        "/endairdrop — End an active giveaway right away &amp; draw winners\n"
+        "/giveaway — Timed Giveaway, Staying Still, or Live Chat Race\n"
+        "/endgiveaway — End an active giveaway or live event\n"
         "/daily — 24-hour top-chatter daily race (pick prize &amp; Top 1–20 winners)\n"
-        "/pickgc — Select connected group/channel\n"
-        "/endgiveaway — Stop active live event\n\n"
+        "/pickgc — Select connected group/channel\n\n"
         "<b>In Any Group</b>\n"
+        "/eligibility — Check your active giveaway eligibility card\n"
         "/dailyrace — Top 10 Daily Race PNG card (or inactive status)\n"
         "/leaderboard — Top 10 group chatters PNG card\n"
         "/rank — Member Rank Card PNG (yours or replied/tagged member)\n"
@@ -299,7 +303,7 @@ async def cmd_start(
         if payload in {"buygift", "sendgifts"} or payload.startswith("buygift_"):
             await _send_start_card(message, message.from_user.id if message.from_user else None)
             return
-        if payload == "airdrop":
+        if payload in {"airdrop", "giveaway_raffle"}:
             from handlers.giveaway import start_airdrop_flow
 
             await start_airdrop_flow(message)
@@ -323,7 +327,7 @@ async def cmd_start(
     )
     await _reply_cmd(
         message,
-        f"<b>Elite Giveaways</b>\n{dm_hint}\n\n<i>Admins and owners are excluded from chat giveaway wins.</i>",
+        f"<b>Quick Giveaways</b>\n{dm_hint}\n\n<i>Admins and owners can win timed giveaways, but are excluded from Chat Races &amp; Hold Still.</i>",
         is_admin=is_admin,
     )
 
@@ -352,8 +356,9 @@ async def cb_start_menu(callback: CallbackQuery, session: AsyncSession) -> None:
         await callback.answer()
         return
     if action == "help":
+        bot_username = await _get_bot_username(callback.bot)
         sent_help = await callback.message.answer(
-            _dm_help_text(),
+            _dm_help_text(bot_username),
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text="« Close", callback_data="start:close")]
@@ -386,12 +391,18 @@ async def cb_start_menu(callback: CallbackQuery, session: AsyncSession) -> None:
 
 @router.message(Command("help"))
 async def cmd_help(message: Message, is_admin: bool = False) -> None:
+    bot_username = await _get_bot_username(message.bot)
     if message.chat.type == "private":
-        await _reply_cmd(message, _dm_help_text())
+        await _reply_cmd(message, _dm_help_text(bot_username))
         return
+    header = (
+        f"@{html.escape(bot_username.strip().lstrip('@'))}"
+        if bot_username and bot_username.strip()
+        else "Quick Giveaways"
+    )
     await _reply_cmd(
         message,
-        "<b>@elitemoderationbot — Free Giveaways</b>\n\n"
+        f"<b>{header} — Free Giveaways</b>\n\n"
         "<b>In Groups</b>\n"
         "/dailyrace — Top 10 Daily Race PNG card\n"
         "/leaderboard — Top 10 Group Leaderboard PNG card\n"
@@ -399,11 +410,10 @@ async def cmd_help(message: Message, is_admin: bool = False) -> None:
         "/stats — Your PNG Host Stats card\n"
         "/start /help /id — Show giveaway info or chat/user IDs\n\n"
         "<b>In Bot DM (100% Free)</b>\n"
-        "/giveaway — Start a giveaway (Timed Raffle, Hold Still, or Chat Race)\n"
-        "/airdrop — Timed raffle giveaway (custom prize, banner &amp; reroll)\n"
-        "/endairdrop — End an active giveaway right away\n"
+        "/giveaway — Start a giveaway (Timed Giveaway, Hold Still, or Chat Race)\n"
+        "/endgiveaway — End an active giveaway or live event\n"
         "/daily — Start 24-hour top-chatter giveaway\n"
-        "/pickgc — Pick a connected group · /endgiveaway — Stop live event",
+        "/pickgc — Pick a connected group",
         is_admin=is_admin,
     )
 

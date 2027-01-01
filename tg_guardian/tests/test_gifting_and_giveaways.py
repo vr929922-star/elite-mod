@@ -258,6 +258,9 @@ def test_group_message_excludes_admins_and_tracks_24h_race(monkeypatch) -> None:
             async def increment_daily_chat(self, group_id, day_key, user_id, *_args):
                 calls.append((group_id, day_key, user_id))
 
+            async def list_active_airdrops_for_group_messages(self, _group_id):
+                return [SimpleNamespace(code="drop1")]
+
         async def _fake_handle(_bot, group_id, user_id, *_args):
             forwarded.append((group_id, user_id))
 
@@ -270,6 +273,7 @@ def test_group_message_excludes_admins_and_tracks_24h_race(monkeypatch) -> None:
                 from_user=SimpleNamespace(
                     id=user_id, first_name="Member", last_name=None, username=f"u{user_id}", is_bot=False
                 ),
+                sender_chat=None,
                 bot=SimpleNamespace(id=777),
                 is_automatic_forward=False,
                 text="hello world",
@@ -286,15 +290,15 @@ def test_group_message_excludes_admins_and_tracks_24h_race(monkeypatch) -> None:
                 forward_origin=None,
             )
 
-        # Admin message ignored for daily race and live contest
+        # Admin message still updates /rank & /eligibility counts, but is excluded from 24h daily race and live contest
         await group_events_mod.on_group_message(_make_msg(1), MagicMock(), is_admin=True)
-        assert calls == []
+        assert [c[1] for c in calls] == [group_events_mod.utc_day_key(), "ad:drop1"]
         assert forwarded == []
 
-        # Non-admin message updates both UTC day key and active t:<end_ts> key
+        # Non-admin message updates UTC day key, active giveaway progress, and active t:<end_ts> race key
         await group_events_mod.on_group_message(_make_msg(2), MagicMock(), is_admin=False)
-        assert len(calls) == 2
-        assert calls[1] == (-100555, "t:1899999999", 2)
+        assert len(calls) == 5
+        assert calls[-1] == (-100555, "t:1899999999", 2)
         assert forwarded == [(-100555, 2)]
 
     asyncio.run(_run())
@@ -608,6 +612,47 @@ def test_airdrop_ended_message_edit_and_group_png_commands(monkeypatch) -> None:
         rc_src = (Path(__file__).resolve().parent.parent / "utils" / "rank_cards.py").read_text()
         assert "w, h = 1280, 568" in rc_src
         assert "right_x=canvas.width - margin_x" in rc_src
+
+    asyncio.run(_run())
+
+
+def test_admins_allowed_in_timed_giveaways_but_excluded_from_races_and_hold_still(monkeypatch) -> None:
+    from handlers import giveaway as gw_mod
+
+    async def _run() -> None:
+        # 1) Admins & group owners pass _check_user_joined_chat and can win timed giveaways
+        async def _fake_member(_chat_id, uid):
+            return SimpleNamespace(status="creator" if uid == 1 else "administrator" if uid == 2 else "member")
+
+        bot = MagicMock()
+        bot.get_chat_member = AsyncMock(side_effect=_fake_member)
+        bot.send_message = AsyncMock()
+        bot.edit_message_text = AsyncMock()
+        bot.unpin_chat_message = AsyncMock()
+
+        assert await gw_mod._check_user_joined_chat(bot, -1001, 1) is True
+        assert await gw_mod._check_user_joined_chat(bot, -1001, 2) is True
+
+        # 2) In Chat Race and Hold Still, even if an entry exists for an admin, process_finished skips admins
+        svc = GiveawayService()
+        race_ev = svc.start_event(-1001, "🏆 Prize", duration_sec=60, started_by=1, mode="race")
+        race_ev.race_counts = {
+            2: {"username": "admin_user", "first_name": "Admin", "count": 50},
+            3: {"username": "member_user", "first_name": "Member", "count": 5},
+        }
+        race_ev.ends_at = time.time() - 1
+        await svc.process_finished(bot)
+        assert "@member_user" in bot.send_message.call_args.kwargs["text"]
+        assert "@admin_user" not in bot.send_message.call_args.kwargs["text"]
+
+        bot.send_message.reset_mock()
+        still_ev = svc.start_event(-1002, "🎁 Hold Prize", duration_sec=60, started_by=1, mode="still")
+        still_ev.leader_id = 2
+        still_ev.leader_username = "admin_user"
+        still_ev.leader_first_name = "Admin"
+        still_ev.ends_at = time.time() - 1
+        await svc.process_finished(bot)
+        assert "No messages were received" in bot.send_message.call_args.kwargs["text"]
 
     asyncio.run(_run())
 

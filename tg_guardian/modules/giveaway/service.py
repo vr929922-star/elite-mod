@@ -293,14 +293,29 @@ class GiveawayService:
                 except TelegramAPIError:
                     pass
 
+            from utils.permissions import is_user_admin
+
+            async def _is_admin_safe(uid: int) -> bool:
+                try:
+                    return await is_user_admin(bot, ev.group_id, uid)
+                except TypeError:
+                    return False
+
             if ev.mode == "race":
                 sorted_racers = sorted(
-                    (ev.race_counts or {}).values(),
-                    key=lambda r: int(r.get("count", 0)),
+                    ((int(uid), r) for uid, r in (ev.race_counts or {}).items()),
+                    key=lambda item: int(item[1].get("count", 0)),
                     reverse=True,
                 )
-                if sorted_racers and int(sorted_racers[0].get("count", 0)) > 0:
-                    winner = sorted_racers[0]
+                winner = None
+                for uid, racer in sorted_racers:
+                    if int(racer.get("count", 0)) <= 0:
+                        continue
+                    if await _is_admin_safe(uid):
+                        continue
+                    winner = racer
+                    break
+                if winner is not None:
                     w_uname = (
                         f"@{html.escape(str(winner['username']))}"
                         if winner.get("username")
@@ -331,7 +346,8 @@ class GiveawayService:
                         f"<b>{html.escape(ev.prize)}</b>."
                     )
             else:
-                if ev.leader_id is not None:
+                eligible_leader = ev.leader_id is not None and not await _is_admin_safe(int(ev.leader_id))
+                if eligible_leader:
                     winner_label = _format_leader(ev.leader_username, ev.leader_first_name)
                     banner_done = (
                         "🏁 <b>Staying Still ENDED!</b>\n"

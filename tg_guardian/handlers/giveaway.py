@@ -1166,40 +1166,50 @@ async def _launch_giveaway_event(
         f"• <b>Prize:</b> {html.escape(ev.prize)}\n"
         f"• <b>Duration:</b> {format_short(duration_sec)}\n"
         f"📌 <i>Banner broadcasted and pinned in group chat.</i>\n"
-        f"<i>Admins and owners are excluded from winning.</i>"
+        f"<i>Admins and owners are excluded from Chat Races &amp; Hold Still.</i>"
     )
     return True, confirm_text, ev
 
 
 @router.message(Command("giveaway"))
 async def cmd_giveaway(message: Message, session: AsyncSession) -> None:
-    target = await _resolve_dm_group(message, session)
-    if not target or not message.from_user:
+    if not message.from_user:
         return
-    group, _ = target
-    group_display = _format_group_display(group)
+    if message.chat.type != "private":
+        await _notify_dm_only(message)
+        return
 
     parts = (message.text or "").split()[1:]
     if not parts:
-        _clear_other_wizards(message.from_user.id, keep="giveaway")
-        GIVEAWAY_WIZARD[message.from_user.id] = {
-            "group_id": group.group_id,
-            "group_display": group_display,
-            "step": "mode",
-            "mode": "still",
-            "duration_sec": 120,
-            "prize": "300 stars",
-        }
-        await _reply_tracked(
+        user_id = message.from_user.id
+        await _ensure_dm_user(session, message.from_user)
+        _clear_other_wizards(user_id)
+        sent = await _reply_tracked(
             message,
-            f"🎁 <b>Launch a Live Giveaway</b> — {group_display}\n\n"
-            f"Choose the giveaway competition mode:\n\n"
-            f"• ⏳ <b>Staying Still:</b> Members message to take the lead. Hold without interruption to win!\n"
-            f"• 🏁 <b>Chat Race:</b> Members race to send the most messages before timer expires!\n\n"
-            f"<i>Admins and owners are automatically excluded from participating.</i>",
-            reply_markup=_giveaway_mode_keyboard(group.group_id),
+            "🎉 <b>Free Giveaways Hub</b>\n\n"
+            "Choose the type of free giveaway you want to launch:\n"
+            "• 🎉 <b>Giveaway</b> — Timed giveaway with Must-Join gate, ref bonus &amp; Reroll\n"
+            "• 🏁 <b>Chat Race</b> — Most messages sent before the timer ends\n"
+            "• ⏳ <b>Hold Still</b> — Last member to message before silence timer wins\n\n"
+            "<i>Quick command format: <code>/giveaway 2m 300 stars</code></i>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🎉 Giveaway", callback_data="start:giveaway_raffle")],
+                    [
+                        InlineKeyboardButton(text="🏁 Chat Race", callback_data="start:race"),
+                        InlineKeyboardButton(text="⏳ Hold Still", callback_data="start:holdstill"),
+                    ],
+                    [InlineKeyboardButton(text="« Close", callback_data="start:close")],
+                ]
+            ),
         )
+        _track_msg(user_id, sent.message_id)
         return
+
+    target = await _resolve_dm_group(message, session)
+    if not target:
+        return
+    group, _ = target
 
     mode = "still"
     dur_token = parts[0]
@@ -1298,7 +1308,7 @@ async def cb_giveaway_wizard(callback: CallbackQuery, session: AsyncSession) -> 
             f"Choose the giveaway competition mode:\n\n"
             f"• ⏳ <b>Staying Still:</b> Members message to take the lead. Hold without interruption to win!\n"
             f"• 🏁 <b>Chat Race:</b> Members race to send the most messages before timer expires!\n\n"
-            f"<i>Admins and owners are automatically excluded from participating.</i>",
+            f"<i>Admins and owners are excluded from Chat Races &amp; Hold Still (they can still win timed giveaways).</i>",
             reply_markup=_giveaway_mode_keyboard(group_id),
         )
         await callback.answer()
@@ -1495,35 +1505,114 @@ async def cb_giveaway_wizard(callback: CallbackQuery, session: AsyncSession) -> 
 
 @router.message(Command("endgiveaway"))
 async def cmd_end_giveaway(message: Message, session: AsyncSession) -> None:
-    target = await _resolve_dm_group(message, session)
-    if not target:
+    if not message.from_user:
         return
-    group, _ = target
-    group_display = _format_group_display(group)
-    ev = giveaway_service.cancel_event(group.group_id)
-    if not ev:
-        await message.reply(f"No active live giveaway event in {group_display}.")
+    if message.chat.type != "private":
+        await _notify_dm_only(message)
         return
-    if ev.banner_message_id:
-        try:
-            await message.bot.unpin_chat_message(
-                chat_id=group.group_id, message_id=ev.banner_message_id
-            )
-        except Exception:
-            pass
-        try:
-            await message.bot.edit_message_text(
-                chat_id=group.group_id,
-                message_id=ev.banner_message_id,
-                text=(
-                    f"🏁 <b>Event Ended</b> by group owner.\n"
-                    f"🎁 <b>Prize:</b> {html.escape(ev.prize)}"
-                ),
-                reply_markup=None,
-            )
-        except Exception:
-            pass
-    await message.reply(f"🏁 Ended active live giveaway in {group_display}.")
+
+    user_id = message.from_user.id
+    is_owner = _is_bot_owner(user_id)
+    repo = GuardianRepository(session)
+    parts = (message.text or "").split(maxsplit=1)
+    code_arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if code_arg:
+        drop = await repo.get_gift_airdrop_by_code(code_arg)
+        if drop is None:
+            await message.reply(f"⚠️ No giveaway found with code <code>{html.escape(code_arg)}</code>.")
+            return
+        if drop.creator_id != user_id and not is_owner:
+            await message.reply("🚫 Only the giveaway host (or bot owner) can end this giveaway.")
+            return
+        if not drop.is_active:
+            await message.reply("🏁 That giveaway has already ended.")
+            return
+        _, resp_html = await _trigger_airdrop_end_now(message.bot, session, drop)
+        await message.reply(resp_html)
+        return
+
+    active = await repo.list_active_airdrops()
+    manageable_drops = [d for d in active if d.creator_id == user_id or is_owner]
+
+    ended_live_labels: list[str] = []
+    if not manageable_drops or OWNER_SELECTED_GROUP.get(user_id) is not None:
+        owned = await _get_owned_groups(message.bot, session, user_id)
+        for grp, _ in owned:
+            if giveaway_service.get_active(grp.group_id) is None:
+                continue
+            ev = giveaway_service.cancel_event(grp.group_id)
+            if ev:
+                if ev.banner_message_id:
+                    with suppress(Exception):
+                        await message.bot.unpin_chat_message(
+                            chat_id=grp.group_id, message_id=ev.banner_message_id
+                        )
+                    with suppress(Exception):
+                        await message.bot.edit_message_text(
+                            chat_id=grp.group_id,
+                            message_id=ev.banner_message_id,
+                            text=(
+                                f"🏁 <b>Event Ended</b> by group owner.\n"
+                                f"🎁 <b>Prize:</b> {html.escape(ev.prize)}"
+                            ),
+                            reply_markup=None,
+                        )
+                ended_live_labels.append(_format_group_display(grp))
+
+    if ended_live_labels and not manageable_drops:
+        await message.reply(f"🏁 Ended active live giveaway in {', '.join(ended_live_labels)}.")
+        return
+
+    if not manageable_drops:
+        await message.reply("No active timed giveaways or live events found for you right now.")
+        return
+
+    live_prefix = (
+        f"🏁 Ended live giveaway in {', '.join(ended_live_labels)}.\n\n"
+        if ended_live_labels
+        else ""
+    )
+    if len(manageable_drops) == 1:
+        d = manageable_drops[0]
+        target_name = html.escape(d.required_chat_title or f"Code {d.code}")
+        await message.reply(
+            f"{live_prefix}🏁 <b>End this giveaway right now?</b>\n\n"
+            f"• <b>Prize:</b> {d.total_slots}× {html.escape(d.gift_label)}\n"
+            f"• <b>Chat:</b> {target_name}\n"
+            f"• <b>Entries:</b> {d.claimed_slots}\n"
+            f"• <b>Code:</b> <code>{html.escape(d.code)}</code>\n\n"
+            f"<i>This will immediately close entries and draw the random winner(s).</i>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🏁 End & Draw Winners Now",
+                            callback_data=f"adend:go:{d.code}",
+                        )
+                    ],
+                    [InlineKeyboardButton(text="Cancel", callback_data="adend:cancel")],
+                ]
+            ),
+        )
+        return
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for d in manageable_drops[:10]:
+        chat_short = (d.required_chat_title or d.code)[:18]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🏁 {d.total_slots}× · {chat_short} ({d.claimed_slots})",
+                    callback_data=f"adend:go:{d.code}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="Cancel", callback_data="adend:cancel")])
+    await message.reply(
+        f"{live_prefix}🏁 <b>Pick an active giveaway to end &amp; draw immediately:</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
 
 
 @router.callback_query(F.data.startswith("evend:"))
@@ -1811,7 +1900,7 @@ async def cb_start_daily_wizard(callback: CallbackQuery, session: AsyncSession) 
                 pin_note = "\n📌 <i>Announcement posted and pinned in the group.</i>"
             except TelegramAPIError as pin_exc:
                 logger.warning("Could not pin daily race announcement in %s: %s", group_id, pin_exc)
-                pin_note = "\nℹ️ <i>Announcement posted in the group (grant Pin Messages permission to auto-pin).</i>"
+                pin_note = "\n📌 <i>Announcement posted in the group (grant Pin Messages permission to auto-pin).</i>"
         except TelegramAPIError as send_exc:
             logger.warning("Could not post daily race announcement in %s: %s", group_id, send_exc)
 
@@ -2013,7 +2102,7 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
                 skipped_notes.append(err_html or f"⚠️ Could not verify admin access for {html.escape(str(target_ref))}.")
                 continue
             if chat_id_ok in posted_ids:
-                skipped_notes.append(f"ℹ️ Already posted in {html.escape(str(target_ref))}.")
+                skipped_notes.append(f"📌 Already posted in {html.escape(str(target_ref))}.")
                 continue
 
             chat = await message.bot.get_chat(chat_id_ok)
@@ -2170,14 +2259,14 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         notes: list[str] = []
         for req_ref in req_refs:
             if len(extras) >= MAX_EXTRA_JOIN_CHATS:
-                notes.append(f"ℹ️ Limit of {1 + MAX_EXTRA_JOIN_CHATS} required channels/groups reached.")
+                notes.append(f"📌 Limit of {1 + MAX_EXTRA_JOIN_CHATS} required channels/groups reached.")
                 break
             req_id, req_title, req_url, err_html = await _resolve_extra_join_chat(message.bot, req_ref)
             if err_html or req_id is None:
                 notes.append(err_html or f"⚠️ Could not access {html.escape(str(req_ref))}.")
                 continue
             if req_id == primary_id or any(int(x["id"]) == req_id for x in extras):
-                notes.append(f"ℹ️ {html.escape(req_title or str(req_ref))} is already added.")
+                notes.append(f"📌 {html.escape(req_title or str(req_ref))} is already added.")
                 continue
             extras.append({"id": req_id, "title": req_title, "url": req_url})
             added_any = True
@@ -2221,17 +2310,17 @@ async def handle_private_wizard_text(message: Message, session: AsyncSession) ->
         notes = []
         for req_ref in req_refs:
             if len(bchans) >= MAX_BONUS_CHANNELS:
-                notes.append(f"ℹ️ Limit of {MAX_BONUS_CHANNELS} bonus channels reached.")
+                notes.append(f"📌 Limit of {MAX_BONUS_CHANNELS} bonus channels reached.")
                 break
             ch_id, ch_title, ch_url, err_html = await _resolve_extra_join_chat(message.bot, req_ref)
             if err_html or ch_id is None:
                 notes.append(err_html or f"⚠️ Could not access {html.escape(str(req_ref))}.")
                 continue
             if ch_id in req_ids:
-                notes.append(f"ℹ️ {html.escape(ch_title or str(req_ref))} is already a required Must-Join gate.")
+                notes.append(f"📌 {html.escape(ch_title or str(req_ref))} is already a required Must-Join gate.")
                 continue
             if any(int(x["id"]) == ch_id for x in bchans):
-                notes.append(f"ℹ️ {html.escape(ch_title or str(req_ref))} is already added as a bonus channel.")
+                notes.append(f"📌 {html.escape(ch_title or str(req_ref))} is already added as a bonus channel.")
                 continue
             bchans.append({"id": ch_id, "title": ch_title, "url": ch_url})
             added_any = True
@@ -3330,38 +3419,10 @@ async def start_airdrop_flow(message: Message) -> None:
     )
 
 
-@router.message(Command("airdrop"))
-async def cmd_airdrop(
-    message: Message, session: AsyncSession | None = None
-) -> None:
-    if message.chat.type != "private":
-        try:
-            await message.delete()
-        except TelegramAPIError:
-            pass
-        me = await message.bot.get_me()
-        dm_url = f"https://t.me/{me.username}?start=airdrop" if me.username else None
-        markup = (
-            InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text="🎉 Open Bot DM for Giveaway", url=dm_url)]]
-            )
-            if dm_url
-            else None
-        )
-        note = await message.answer(
-            "🎉 Create Giveaways in my DM.",
-            reply_markup=markup,
-        )
-        _schedule_delete_after(message.bot, message.chat.id, note.message_id, 15.0)
-        return
-    await _ensure_dm_user(session, message.from_user)
-    await start_airdrop_flow(message)
-
-
 @router.callback_query(F.data.startswith("ad:"))
 async def cb_airdrop_wizard(callback: CallbackQuery) -> None:
     if not callback.message or callback.message.chat.type != "private":
-        await callback.answer("Use /airdrop in bot DM.", show_alert=True)
+        await callback.answer("Use /giveaway in bot DM.", show_alert=True)
         return
     user_id = callback.from_user.id
     parts = (callback.data or "").split(":", 2)
@@ -4090,6 +4151,14 @@ def _build_reroll_markup(
             InlineKeyboardButton(
                 text=all_label,
                 callback_data=f"adreroll:{drop.code}",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="✅ No Rerolls — End Giveaway",
+                callback_data=f"adnoreroll:{drop.code}",
             )
         ]
     )
@@ -5314,6 +5383,49 @@ async def cb_airdrop_reroll_one(callback: CallbackQuery, session: AsyncSession) 
     await callback.answer("Replaced 1 winner!")
 
 
+@router.callback_query(F.data.startswith("adnoreroll:"))
+async def cb_airdrop_no_reroll(callback: CallbackQuery, session: AsyncSession) -> None:
+    code = (callback.data or "").split(":", 1)[1].strip()
+    user_id = callback.from_user.id if callback.from_user else 0
+    repo = GuardianRepository(session)
+    drop = await repo.get_gift_airdrop_by_code(code)
+    if drop is None:
+        await callback.answer("Giveaway not found.", show_alert=True)
+        return
+    if drop.creator_id != user_id and not _is_bot_owner(user_id):
+        await callback.answer("Only the giveaway host can finalize winners.", show_alert=True)
+        return
+    if drop.is_active:
+        await callback.answer("Wait until this giveaway ends first.", show_alert=True)
+        return
+
+    entrants = await repo.list_airdrop_claims(drop.id)
+    winners = [e for e in entrants if getattr(e, "is_winner", False)]
+    chunks = _format_airdrop_results_chunks(drop, winners, total_entries=len(entrants))
+    final_text = f"✅ <b>Final Winners Confirmed</b>\n\n{chunks[0]}"
+
+    if callback.message:
+        has_media = bool(
+            getattr(callback.message, "photo", None)
+            or getattr(callback.message, "animation", None)
+            or getattr(callback.message, "video", None)
+            or getattr(callback.message, "document", None)
+        )
+        with suppress(TelegramAPIError):
+            if has_media:
+                await callback.message.edit_caption(
+                    caption=_safe_caption_html(final_text, 1024),
+                    reply_markup=None,
+                )
+            else:
+                await callback.message.edit_text(
+                    final_text,
+                    reply_markup=None,
+                    link_preview_options=_NO_LINK_PREVIEW,
+                )
+    await callback.answer("Winners confirmed — giveaway closed.")
+
+
 
 @router.callback_query(F.data.startswith("adpost:"))
 async def cb_airdrop_post_to_group(callback: CallbackQuery, session: AsyncSession) -> None:
@@ -5693,7 +5805,7 @@ async def launch_start_action(
                 f"Choose the giveaway competition mode:\n\n"
                 f"• ⏳ <b>Staying Still:</b> Members message to take the lead. Hold without interruption to win!\n"
                 f"• 🏁 <b>Chat Race:</b> Members race to send the most messages before timer expires!\n\n"
-                f"<i>Admins and owners are automatically excluded from participating.</i>"
+                f"<i>Admins and owners are excluded from Chat Races &amp; Hold Still (they can still win timed giveaways).</i>"
             ),
             reply_markup=_giveaway_mode_keyboard(group.group_id),
         )
@@ -5728,83 +5840,6 @@ async def _trigger_airdrop_end_now(
         f"• <b>Entries:</b> {drop.claimed_slots}\n"
         f"• <b>Code:</b> <code>{html.escape(drop.code)}</code>\n\n"
         f"<i>Drawing random winner(s), updating the post, and DMing all entrants...</i>",
-    )
-
-
-@router.message(Command("endairdrop"))
-async def cmd_endairdrop(message: Message, session: AsyncSession) -> None:
-    if not message.from_user:
-        return
-    if message.chat.type != "private":
-        await message.reply("🔒 Run <code>/endairdrop</code> in my private DM.")
-        return
-
-    user_id = message.from_user.id
-    is_owner = _is_bot_owner(user_id)
-    repo = GuardianRepository(session)
-    parts = (message.text or "").split(maxsplit=1)
-    code_arg = parts[1].strip() if len(parts) > 1 else ""
-
-    if code_arg:
-        drop = await repo.get_gift_airdrop_by_code(code_arg)
-        if drop is None:
-            await message.reply(f"⚠️ No giveaway found with code <code>{html.escape(code_arg)}</code>.")
-            return
-        if drop.creator_id != user_id and not is_owner:
-            await message.reply("🚫 Only the giveaway creator (or bot owner) can end this giveaway.")
-            return
-        if not drop.is_active:
-            await message.reply("🏁 That giveaway has already ended.")
-            return
-        _, resp_html = await _trigger_airdrop_end_now(message.bot, session, drop)
-        await message.reply(resp_html)
-        return
-
-    active = await repo.list_active_airdrops()
-    manageable = [d for d in active if d.creator_id == user_id or is_owner]
-    if not manageable:
-        await message.reply("No active timed raffle giveaways found for you right now.")
-        return
-
-    if len(manageable) == 1:
-        d = manageable[0]
-        target_name = html.escape(d.required_chat_title or f"Code {d.code}")
-        await message.reply(
-            f"🏁 <b>End this giveaway right now?</b>\n\n"
-            f"• <b>Prize:</b> {d.total_slots}× {html.escape(d.gift_label)}\n"
-            f"• <b>Chat:</b> {target_name}\n"
-            f"• <b>Entries:</b> {d.claimed_slots}\n"
-            f"• <b>Code:</b> <code>{html.escape(d.code)}</code>\n\n"
-            f"<i>This will immediately close entries and draw the random winner(s).</i>",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text="🏁 End & Draw Winners Now",
-                            callback_data=f"adend:go:{d.code}",
-                        )
-                    ],
-                    [InlineKeyboardButton(text="Cancel", callback_data="adend:cancel")],
-                ]
-            ),
-        )
-        return
-
-    rows: list[list[InlineKeyboardButton]] = []
-    for d in manageable[:10]:
-        chat_short = (d.required_chat_title or d.code)[:18]
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"🏁 {d.total_slots}× · {chat_short} ({d.claimed_slots})",
-                    callback_data=f"adend:go:{d.code}",
-                )
-            ]
-        )
-    rows.append([InlineKeyboardButton(text="Cancel", callback_data="adend:cancel")])
-    await message.reply(
-        "🏁 <b>Pick an active giveaway to end &amp; draw immediately:</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
 
@@ -5876,6 +5911,7 @@ async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
         if drop is None and active_drops:
             drop = active_drops[0]
 
+    bot_username = await _get_bot_username(message.bot)
     if drop is None:
         empty_png = render_no_active_giveaway_png(
             group_title=getattr(message.chat, "title", None)
@@ -5884,6 +5920,7 @@ async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
             group_username=getattr(message.chat, "username", None)
             if message.chat.type in {"group", "supergroup", "channel"}
             else None,
+            bot_username=bot_username,
         )
         await message.reply_photo(
             photo=BufferedInputFile(empty_png, filename="eligibility_none.png"),
@@ -5905,6 +5942,13 @@ async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
 
     msg_chat_id, msg_ctitle, _ = _get_drop_msg_chat(drop)
     msgs_done = await repo.get_user_airdrop_message_count(msg_chat_id, drop.code, user.id)
+    if (
+        getattr(drop, "msg_chat_id", None) is None
+        and msgs_done == 0
+        and message.chat.type in {"group", "supergroup"}
+        and message.chat.id != msg_chat_id
+    ):
+        msgs_done = await repo.get_user_airdrop_message_count(message.chat.id, drop.code, user.id)
     msgs_req = max(0, int(getattr(drop, "min_messages", 0) or 0))
     msg_per = max(0, int(getattr(drop, "msg_bonus_per", 0) or 0))
     msg_max = max(0, min(5, int(getattr(drop, "msg_bonus_max", 0) or 0)))
@@ -5933,6 +5977,7 @@ async def cmd_eligibility(message: Message, session: AsyncSession) -> None:
         msg_bonus=msg_bonus,
         invite_bonus=inv_bonus,
         avatar_bytes=avatar_bytes,
+        bot_username=bot_username,
     )
     await message.reply_photo(
         photo=BufferedInputFile(png_bytes, filename=f"eligibility_{drop.code}.png"),

@@ -57,11 +57,9 @@ PRIVATE_COMMANDS = [
     BotCommand(command="stats", description="View your Host Stats PNG card"),
     BotCommand(command="help", description="Open command reference"),
     BotCommand(command="pickgc", description="Select connected group/channel"),
-    BotCommand(command="giveaway", description="Timed raffle, Hold Still, or Chat Race"),
+    BotCommand(command="giveaway", description="Timed giveaway, Hold Still, or Chat Race"),
     BotCommand(command="daily", description="24h free top-chatter race setup"),
-    BotCommand(command="airdrop", description="Host a free timed raffle giveaway (alias)"),
-    BotCommand(command="endairdrop", description="End active giveaway & draw winners now"),
-    BotCommand(command="endgiveaway", description="Stop active live event"),
+    BotCommand(command="endgiveaway", description="End active timed giveaway or live event"),
     BotCommand(command="cancel", description="Cancel active giveaway setup"),
     BotCommand(command="dashboard", description="Owner: Live Giveaways, Groups, People & History"),
     BotCommand(command="broadcast", description="Owner: send an update to users and groups"),
@@ -117,11 +115,11 @@ async def run_giveaway_ticker(bot: Bot, stop_event: asyncio.Event) -> None:
         try:
             await giveaway.process_due_airdrop_raffles(bot)
         except Exception:
-            logger.exception("Airdrop raffle ticker error")
+            logger.exception("Timed giveaway ticker error")
         try:
             await giveaway.refresh_active_airdrop_cards(bot)
         except Exception:
-            logger.exception("Airdrop card refresh ticker error")
+            logger.exception("Timed giveaway card refresh ticker error")
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=1.0)
 
@@ -527,7 +525,7 @@ async def main() -> None:
     else:
         logger.warning("WEBAPP_URL not set to an https:// URL — Telegram Menu Button skipped.")
 
-    logger.info("Elite Giveaways (@elitemoderationbot) starting long polling...")
+    logger.info("Quick Giveaways starting long polling...")
     try:
         polling_task = asyncio.create_task(
             dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
@@ -557,7 +555,7 @@ async def main() -> None:
         if redis is not None:
             await redis.aclose()
         await close_engine()
-        logger.info("Elite Giveaways shut down cleanly")
+        logger.info("Quick Giveaways shut down cleanly")
 
 
 if __name__ == "__main__":

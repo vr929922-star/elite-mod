@@ -9,6 +9,7 @@ from aiogram.client.default import Default
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import (
+    AnswerInlineQuery,
     EditMessageCaption,
     EditMessageReplyMarkup,
     EditMessageText,
@@ -19,7 +20,7 @@ from aiogram.methods import (
     SendVideo,
 )
 from aiogram.methods.base import TelegramMethod, TelegramType
-from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
+from aiogram.types import InlineKeyboardMarkup, InputTextMessageContent, ReplyKeyboardMarkup
 
 logger = logging.getLogger("elitemoderationbot.emoji")
 
@@ -254,6 +255,45 @@ class CustomEmojiRequestMiddleware(BaseRequestMiddleware):
         if not custom_emojis_enabled():
             return await make_request(bot, method)
 
+        if isinstance(method, AnswerInlineQuery):
+            new_results = []
+            any_changed = False
+            for res in method.results:
+                res_updates: dict[str, Any] = {}
+                imc = getattr(res, "input_message_content", None)
+                if isinstance(imc, InputTextMessageContent) and _is_html_parse_mode(
+                    getattr(imc, "parse_mode", None)
+                ):
+                    orig_txt = getattr(imc, "message_text", "")
+                    if isinstance(orig_txt, str) and orig_txt:
+                        mapped_txt = apply_custom_emojis(orig_txt)
+                        if mapped_txt != orig_txt:
+                            res_updates["input_message_content"] = imc.model_copy(
+                                update={"message_text": mapped_txt}
+                            )
+                rm = getattr(res, "reply_markup", None)
+                if rm is not None:
+                    new_rm, rm_changed = apply_custom_emojis_to_markup(rm)
+                    if rm_changed:
+                        res_updates["reply_markup"] = new_rm
+                if res_updates:
+                    any_changed = True
+                    new_results.append(res.model_copy(update=res_updates))
+                else:
+                    new_results.append(res)
+            if not any_changed:
+                return await make_request(bot, method)
+            try:
+                return await make_request(bot, method.model_copy(update={"results": new_results}))
+            except TelegramBadRequest as exc:
+                if _is_custom_emoji_error(exc):
+                    logger.warning(
+                        "Telegram rejected inline custom emoji markup (%s); retrying with standard emojis",
+                        exc,
+                    )
+                    return await make_request(bot, method)
+                raise
+
         field_name: str | None = None
         if isinstance(method, _TEXT_METHODS):
             field_name = "text"
@@ -285,6 +325,14 @@ class CustomEmojiRequestMiddleware(BaseRequestMiddleware):
             return await make_request(bot, updated_method)
         except TelegramBadRequest as exc:
             if _is_custom_emoji_error(exc):
+                if "reply_markup" in updates and field_name in updates:
+                    try:
+                        text_only_method = method.model_copy(
+                            update={field_name: updates[field_name]}
+                        )
+                        return await make_request(bot, text_only_method)
+                    except TelegramBadRequest:
+                        pass
                 logger.warning(
                     "Telegram rejected custom emoji markup/icon (%s); retrying with standard emojis",
                     exc,

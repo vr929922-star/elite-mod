@@ -63,10 +63,10 @@ function resolvePrizeSpec(raw: string): { label: string } {
 
 const BOT_ID = 777000111;
 const BOT_OWNER_ID = SIM_USERS[0].id;
-const BOT_NAME = 'Elite Giveaways';
+const BOT_NAME = 'Quick Giveaways';
 const BOT_USERNAME = 'elitemoderationbot';
 const EVENT_BANNER_URL = '/src/assets/images/elite_event_banner_1798362949438.jpg';
-const START_BANNER_URL = '/assets/aistudio/giftbot_opening_f66f0a52.mp4';
+const START_BANNER_URL = '/assets/quick_giveaways_banner.gif';
 const BOT_DM_ID = 999000111;
 const STORAGE_KEY = 'tg_guardian_groups_v2';
 const DAILY_RACE_DURATION_MS = 86_400_000;
@@ -514,7 +514,7 @@ export default function TelegramBotPreview() {
         senderRole: 'bot',
         imageUrl: START_BANNER_URL,
         text:
-          `**Welcome to Elite Giveaways**\n` +
+          `**Welcome to Quick Giveaways**\n` +
           `Everything in one place for 100% free group giveaways & 24h daily races\n\n` +
           `🎉 **Free Giveaways** · 🏆 **24h Daily Races** · ⏳ **Hold Still** · 🏁 **Chat Race**\n` +
           `Sponsored by @comworldwide\n\n` +
@@ -1207,21 +1207,22 @@ export default function TelegramBotPreview() {
         index:
           `**@${BOT_USERNAME} Free Giveaways & Daily Races**\nSelect a feature below:` +
           (isBotDm
-            ? '\n\n`/airdrop` `/endairdrop` `/daily` `/giveaway` `/pickgc` `/endgiveaway` `/cancel`'
+            ? '\n\n`/giveaway` `/endgiveaway` `/daily` `/pickgc` `/cancel`'
             : ''),
         daily:
           '**24-Hour Daily Race (`/daily`)**\n' +
           '• Group owner picks Top 1–20 chatters, prize label, and optional winner note.\n' +
           '• Runs an exact **24-hour** countdown from launch, pins the race banner, and announces winners automatically — **100% free**.\n' +
-          '• Group admins and owners are excluded from the leaderboard.',
+          '• Group admins and owners are excluded from Chat Races & Hold Still.',
         airdrop:
-          '**Timed Raffle Giveaway (`/airdrop`)**\n' +
+          '**Timed Giveaway (`/giveaway`)**\n' +
           '• Pick custom duration (30s to 7d), custom prize text, custom Host name, and optional Must-Join chat.\n' +
-          '• Uses an `"Enter the Giveaway"` Bot DM button, updates entry counts every 30 seconds, and lets you reroll winners.',
+          '• Uses an `"Enter the Giveaway"` Bot DM button, updates entry counts every 30 seconds, lets admins/owners enter & win, and supports Reroll.',
         giveaway:
           '**Hold Still & Chat Race (`/giveaway`)**\n' +
           '• `/giveaway 2m 300 stars` — Staying Still (hold the last message timer to win).\n' +
           '• `/giveaway race 2m 300 stars` — Chat Race (most messages before timer ends).\n' +
+          '• Admins & owners are excluded from Chat Races & Hold Still.\n' +
           '• `/endgiveaway` — Stop the active group event early.',
         cards:
           '**Group PNG Cards (`/dailyrace`, `/leaderboard`, `/rank`)**\n' +
@@ -2187,7 +2188,7 @@ export default function TelegramBotPreview() {
       }
       botReply(
         activeChatId,
-        `**Welcome to Elite Giveaways**\n` +
+        `**Welcome to Quick Giveaways**\n` +
           `Everything in one place for 100% free group giveaways & 24h daily races\n\n` +
           `🎉 **Free Giveaways** · 🏆 **24h Daily Races** · ⏳ **Hold Still** · 🏁 **Chat Race**\n` +
           `Sponsored by @comworldwide\n\n` +
@@ -2304,7 +2305,7 @@ export default function TelegramBotPreview() {
         activeChatId,
         `**@${BOT_USERNAME} Free Giveaways & Daily Races**\nSelect a feature below:` +
           (isBotDm
-            ? '\n\n`/airdrop` `/endairdrop` `/daily` `/giveaway` `/pickgc` `/endgiveaway` `/cancel`'
+            ? '\n\n`/giveaway` `/endgiveaway` `/daily` `/pickgc` `/cancel`'
             : ''),
         userMsgId,
         HelpButtons()
@@ -2321,7 +2322,7 @@ export default function TelegramBotPreview() {
         );
         botReply(
           activeChatId,
-          '🔒 `/airdrop` works in **my DM**. Tap below to create a free timed giveaway.',
+          '🔒 `/giveaway` works in **my DM**. Tap below to create a free timed giveaway.',
           undefined,
           [[{ label: 'Open Bot DM for Giveaway', callbackData: 'nav:dm' }]],
           undefined,
@@ -3444,16 +3445,16 @@ export default function TelegramBotPreview() {
                             >
                               <div className="flex items-center gap-2 min-w-0">
                                 <div
-                                  className={`rounded-[6px] overflow-hidden border border-[#e8e2d6]/30 shadow-sm shrink-0 bg-[#1b1b1e] ${
+                                  className={`rounded-full overflow-hidden shadow-sm shrink-0 ${
                                     msg.cardPreview.kind === 'rank'
                                       ? 'w-[18px] h-[18px] sm:w-5 sm:h-5'
                                       : 'w-6 h-6'
                                   }`}
                                 >
                                   <img
-                                    src="/assets/aistudio/giftbot_logo_5b32a279.png"
-                                    alt="Elite Giveaways Logo"
-                                    className="w-full h-full object-cover scale-[1.46]"
+                                    src="/assets/quick_giveaways_logo.png"
+                                    alt="Quick Giveaways Logo"
+                                    className="w-full h-full object-contain"
                                   />
                                 </div>
                                 {msg.cardPreview.kind === 'dailyrace_empty' && (

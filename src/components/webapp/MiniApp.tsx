@@ -166,7 +166,7 @@ export default function MiniApp() {
   const [activeTab, setActiveTab] = useState<WebAppTab>('home');
   const [loading, setLoading] = useState<boolean>(Boolean(initData));
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [botUsername, setBotUsername] = useState<string>('elitemoderationbot');
+  const [botUsername, setBotUsername] = useState<string>('QuickGiveawaysBot');
   const [profile, setProfile] = useState<UserProfileState | null>(null);
   const [groups, setGroups] = useState<ManagedGroup[]>([]);
   const [giveaways, setGiveaways] = useState<WebAppGiveaway[]>([]);
@@ -266,7 +266,7 @@ export default function MiniApp() {
   useEffect(() => {
     const img = new Image();
     img.onload = () => setLogoImg(img);
-    img.src = '/assets/aistudio/giftbot_logo_5b32a279.png';
+    img.src = '/assets/quick_giveaways_logo.png';
   }, []);
 
   useEffect(() => {
@@ -299,7 +299,7 @@ export default function MiniApp() {
 
   const statsFallbackPngUrl = useMemo(() => {
     if (!statsGiveaway || !statsSummary || !profile) {
-      return renderNoActiveGiveawayCardDataUrl(logoImg);
+      return renderNoActiveGiveawayCardDataUrl(logoImg, botUsername);
     }
     return renderEligibilityCardDataUrl({
       userName: profile.firstName,
@@ -322,8 +322,9 @@ export default function MiniApp() {
         ? statsGiveaway.inviteBonus.maxBonusEntries
         : 0,
       avatarInitials: (profile.firstName || 'U').slice(0, 2).toUpperCase(),
+      botUsername,
     });
-  }, [statsGiveaway, statsSummary, profile, logoImg]);
+  }, [statsGiveaway, statsSummary, profile, logoImg, botUsername]);
 
   const openBotGiveaway = (code: string) => {
     const url = `https://t.me/${botUsername}?start=drop_${encodeURIComponent(code)}`;
@@ -481,15 +482,15 @@ export default function MiniApp() {
     return (
       <div className="min-h-screen crimson-canvas text-white flex items-center justify-center p-6">
         <div className="w-full max-w-sm glass-card rounded-[30px] p-8 text-center space-y-5">
-          <div className="mx-auto w-[88px] h-[88px] rounded-[22px] bg-[#f7f4ed] overflow-hidden shadow-lg flex items-center justify-center">
+          <div className="mx-auto w-[88px] h-[88px] rounded-full overflow-hidden shadow-lg flex items-center justify-center">
             <img
-              src="/assets/aistudio/giftbot_logo_5b32a279.png"
-              alt="Elite Giveaways"
-              className="w-full h-full object-cover scale-[1.48]"
+              src="/assets/quick_giveaways_logo.png"
+              alt="Quick Giveaways"
+              className="w-full h-full object-contain"
             />
           </div>
           <div className="space-y-1.5">
-            <h1 className="text-[26px] font-bold tracking-tight text-white">Elite Giveaways</h1>
+            <h1 className="text-[26px] font-bold tracking-tight text-white">Quick Giveaways</h1>
             <p className="text-[13.5px] text-white/62 leading-relaxed">
               Open this Mini App inside Telegram from <span className="text-rose-200 font-medium">@{botUsername}</span> to manage your real groups, live giveaways, and <code className="text-white/80">/eligibility</code> cards.
             </p>
@@ -533,15 +534,15 @@ export default function MiniApp() {
               <div className="min-h-[calc(100vh-160px)] flex flex-col justify-between gap-5">
                 <div className="space-y-4">
                   <section className="glass-card rounded-[28px] px-6 py-8 flex flex-col items-center text-center">
-                    <div className="w-[88px] h-[88px] rounded-[22px] bg-[#f7f4ed] overflow-hidden shadow-lg flex items-center justify-center">
+                    <div className="w-[88px] h-[88px] rounded-full overflow-hidden shadow-lg flex items-center justify-center">
                       <img
-                        src="/assets/aistudio/giftbot_logo_5b32a279.png"
-                        alt="Elite Giveaways"
-                        className="w-full h-full object-cover scale-[1.48]"
+                        src="/assets/quick_giveaways_logo.png"
+                        alt="Quick Giveaways"
+                        className="w-full h-full object-contain"
                       />
                     </div>
                     <h1 className="mt-5 text-[28px] font-bold tracking-tight text-white">
-                      Elite Giveaways
+                      Quick Giveaways
                     </h1>
                     <p className="mt-1.5 text-[13px] text-white/60">
                       @{botUsername} · 100% free giveaways &amp; daily races

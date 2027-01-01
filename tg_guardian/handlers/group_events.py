@@ -115,40 +115,48 @@ async def on_group_message(
         sync_username=True,
     )
 
-    # Admins and group owners are excluded from daily races and live giveaway contests
-    if is_admin:
+    if message.from_user.is_bot or message.from_user.id == 1087968824:
+        return
+    if message.sender_chat is not None and message.sender_chat.id == message.chat.id:
         return
 
     text = message.text or message.caption or ""
-    if text and not text.startswith("/"):
+    if text.startswith("/"):
+        return
+
+    await repo.increment_daily_chat(
+        message.chat.id,
+        utc_day_key(),
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.first_name,
+    )
+    tracked_drops = await repo.list_active_airdrops_for_group_messages(message.chat.id)
+    for tdrop in tracked_drops:
         await repo.increment_daily_chat(
             message.chat.id,
-            utc_day_key(),
+            f"ad:{tdrop.code}",
             message.from_user.id,
             message.from_user.username,
             message.from_user.first_name,
         )
-        if settings.daily_giveaway_enabled and (settings.daily_last_payout_day or "").startswith("t:"):
-            await repo.increment_daily_chat(
-                message.chat.id,
-                settings.daily_last_payout_day,
-                message.from_user.id,
-                message.from_user.username,
-                message.from_user.first_name,
-            )
-        tracked_drops = await repo.list_active_airdrops_for_group_messages(message.chat.id)
-        for tdrop in tracked_drops:
-            await repo.increment_daily_chat(
-                message.chat.id,
-                f"ad:{tdrop.code}",
-                message.from_user.id,
-                message.from_user.username,
-                message.from_user.first_name,
-            )
-        await giveaway_service.handle_message_event(
-            message.bot,
+
+    # Admins and group owners are excluded from 24h daily races and live Hold Still / Chat Race contests
+    if is_admin:
+        return
+
+    if settings.daily_giveaway_enabled and (settings.daily_last_payout_day or "").startswith("t:"):
+        await repo.increment_daily_chat(
             message.chat.id,
+            settings.daily_last_payout_day,
             message.from_user.id,
             message.from_user.username,
             message.from_user.first_name,
         )
+    await giveaway_service.handle_message_event(
+        message.bot,
+        message.chat.id,
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.first_name,
+    )

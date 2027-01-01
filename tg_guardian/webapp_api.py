@@ -162,7 +162,12 @@ def _initials(title: str) -> str:
 async def _is_user_member(bot: Bot, chat_id: int, user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(chat_id, user_id)
-        return getattr(member, "status", None) in {"creator", "administrator", "member", "restricted"}
+        status = getattr(member, "status", None)
+        if status in {"creator", "administrator", "member"}:
+            return True
+        if status == "restricted":
+            return bool(getattr(member, "is_member", False))
+        return False
     except TelegramAPIError:
         return False
 
@@ -772,8 +777,10 @@ def register_webapp_routes(
         code = request.match_info.get("code", "").strip()
         if not code:
             return web.json_response({"error": "Missing giveaway code"}, status=400)
+        me = await bot.get_me()
+        bot_username = getattr(me, "username", None)
         if code.lower() in {"empty", "none"}:
-            empty_png = render_no_active_giveaway_png()
+            empty_png = render_no_active_giveaway_png(bot_username=bot_username)
             return web.Response(
                 body=empty_png,
                 content_type="image/png",
@@ -838,6 +845,7 @@ def register_webapp_routes(
             msg_bonus=msg_bonus,
             invite_bonus=inv_bonus,
             avatar_bytes=avatar_bytes,
+            bot_username=bot_username,
         )
         return web.Response(
             body=png_bytes,

@@ -257,18 +257,7 @@ def _build_bot_logo_icon(size: int = 54) -> Image.Image:
     if BOT_LOGO_PATH.is_file():
         try:
             src = Image.open(BOT_LOGO_PATH).convert("RGBA")
-            w0, h0 = src.size
-            x1 = int(w0 * 0.1582)
-            y1 = int(h0 * 0.1582)
-            x2 = int(w0 * 0.8418)
-            y2 = int(h0 * 0.8418)
-            if x2 > x1 and y2 > y1:
-                src = src.crop((x1, y1, x2, y2))
-            src = src.resize((ss, ss), Image.Resampling.LANCZOS)
-            mask = Image.new("L", (ss, ss), 0)
-            ImageDraw.Draw(mask).rounded_rectangle((0, 0, ss - 1, ss - 1), radius=radius, fill=255)
-            src.putalpha(mask)
-            out = src
+            out = src.resize((ss, ss), Image.Resampling.LANCZOS)
             loaded = True
         except Exception:
             loaded = False
@@ -1259,7 +1248,7 @@ def render_user_stats_card_png(
         "Host",
         "Stats",
         None,
-        "Elite Giveaways",
+        "Quick Giveaways",
         show_logo=True,
         show_title=True,
         margin_x=49,
@@ -1408,6 +1397,7 @@ def render_eligibility_card_png(
     msg_bonus: int = 0,
     invite_bonus: int = 0,
     avatar_bytes: bytes | None = None,
+    bot_username: str | None = None,
 ) -> bytes:
     """Renders the dark burgundy /eligibility PNG card with bot logo header, avatar, and gate ring."""
     if Image is None:
@@ -1486,9 +1476,14 @@ def render_eligibility_card_png(
         font=name_font,
         fill=TEXT_PRIMARY,
     )
+    bot_label = (
+        f"@{bot_username.strip().lstrip('@')}"
+        if bot_username and bot_username.strip()
+        else "Quick Giveaways"
+    )
     draw.text(
         (182, 186),
-        _fit_text(draw, f"Prize: {prize_clean}  ·  @elitemoderationbot", handle_font, 620),
+        _fit_text(draw, f"Prize: {prize_clean}  ·  {bot_label}", handle_font, 620),
         font=handle_font,
         fill=TEXT_MUTED,
     )
@@ -1543,6 +1538,7 @@ def render_no_active_giveaway_png(
     *,
     group_title: str | None = None,
     group_username: str | None = None,
+    bot_username: str | None = None,
 ) -> bytes:
     """Renders dark burgundy glass PNG card when no active giveaways are linked/running."""
     if Image is None:
@@ -1552,15 +1548,14 @@ def render_no_active_giveaway_png(
     canvas = _new_burgundy_canvas(w, h)
     _draw_rounded_card(canvas, (52, 52, w - 52, h - 52), radius=34)
 
-    # Soft crimson backdrop behind the centered bot logo
+    # Soft crimson circular halo behind the centered bot logo
     logo_size = 128
     logo_x = (w - logo_size) // 2
     logo_y = 132
     ring = Image.new("RGBA", (logo_size + 28, logo_size + 28), (0, 0, 0, 0))
     rd = ImageDraw.Draw(ring)
-    rd.rounded_rectangle(
+    rd.ellipse(
         (0, 0, logo_size + 27, logo_size + 27),
-        radius=36,
         fill=(255, 255, 255, 18),
         outline=(225, 29, 72, 120),
         width=2,
@@ -1588,7 +1583,12 @@ def render_no_active_giveaway_png(
         if group_username and group_username.strip()
         else _clean_text(group_title, "")
     )
-    sub_txt = f"{chat_label}  ·  @elitemoderationbot" if chat_label else "@elitemoderationbot"
+    bot_label = (
+        f"@{bot_username.strip().lstrip('@')}"
+        if bot_username and bot_username.strip()
+        else "Quick Giveaways"
+    )
+    sub_txt = f"{chat_label}  ·  {bot_label}" if chat_label else bot_label
     _draw_centered_text(
         draw,
         w / 2,
