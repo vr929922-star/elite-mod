@@ -1319,6 +1319,31 @@ def render_user_stats_card_png(
     return out.getvalue()
 
 
+def _draw_check_badge(size: int = 64, *, ready: bool = True) -> Image.Image:
+    s = 2
+    sw = size * s
+    over = Image.new("RGBA", (sw, sw), (0, 0, 0, 0))
+    d = ImageDraw.Draw(over)
+    bg = (*EMERALD, 46) if ready else (*CRIMSON_TOP, 52)
+    fg = (*EMERALD, 255) if ready else (*ROSE_WARN, 255)
+    d.rounded_rectangle((0, 0, sw - 1, sw - 1), radius=18 * s, fill=bg)
+    if ready:
+        # Clean anti-aliased checkmark
+        pts = [
+            (sw * 0.28, sw * 0.52),
+            (sw * 0.44, sw * 0.67),
+            (sw * 0.73, sw * 0.34),
+        ]
+        d.line(pts, fill=fg, width=max(5, int(6 * s)), joint="curve")
+    else:
+        # Minimal exclamation / lock dot bar
+        cx = sw / 2
+        d.line([(cx, sw * 0.28), (cx, sw * 0.54)], fill=fg, width=max(5, int(6 * s)))
+        r = max(3, int(3.8 * s))
+        d.ellipse((cx - r, sw * 0.65 - r, cx + r, sw * 0.65 + r), fill=fg)
+    return over.resize((size, size), Image.Resampling.LANCZOS)
+
+
 def _draw_progress_ring(
     diameter: int,
     percent: int,
@@ -1327,16 +1352,16 @@ def _draw_progress_ring(
     remaining: int = 0,
     sub_label_override: str | None = None,
 ) -> Image.Image:
-    """Draws an anti-aliased circular percentage ring in the dark burgundy glass theme."""
+    """Draws an anti-aliased circular percentage ring with generous inner padding."""
     scale = 3
     sd = diameter * scale
     layer = Image.new("RGBA", (sd, sd), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
-    stroke = max(14, int(diameter * 0.095)) * scale
+    stroke = max(10, int(diameter * 0.085)) * scale
     pad = stroke // 2 + 4 * scale
     bbox = (pad, pad, sd - pad, sd - pad)
 
-    d.arc(bbox, start=0, end=360, fill=(255, 255, 255, 28), width=stroke)
+    d.arc(bbox, start=0, end=360, fill=(255, 255, 255, 26), width=stroke)
 
     pct = max(0, min(100, int(percent)))
     draw_pct = pct if is_eligible else min(pct, 99)
@@ -1347,9 +1372,27 @@ def _draw_progress_ring(
 
     ring = layer.resize((diameter, diameter), Image.Resampling.LANCZOS)
     rd = ImageDraw.Draw(ring)
-    pct_font = _font(max(34, int(diameter * 0.25)), bold=True)
-    sub_font = _font(max(16, int(diameter * 0.085)), bold=False)
-    _draw_centered_text(rd, diameter / 2, diameter / 2 - int(diameter * 0.04), f"{pct}%", pct_font, TEXT_PRIMARY)
+    pct_txt = f"{pct}%"
+    inner_space = diameter - (stroke // scale) * 2 - 22
+    pct_size = int(diameter * (0.205 if len(pct_txt) >= 4 else 0.24))
+    pct_font = _font(max(22, pct_size), bold=True)
+    # Guarantee the percentage text always fits comfortably inside the ring
+    while pct_size > 18:
+        bb = rd.textbbox((0, 0), pct_txt, font=pct_font)
+        if (bb[2] - bb[0]) <= inner_space * 0.88:
+            break
+        pct_size -= 2
+        pct_font = _font(pct_size, bold=True)
+
+    sub_font = _font(max(13, int(diameter * 0.09)), bold=False)
+    _draw_centered_text(
+        rd,
+        diameter / 2,
+        diameter / 2 - int(diameter * 0.065),
+        pct_txt,
+        pct_font,
+        TEXT_PRIMARY,
+    )
     sub_label = (
         sub_label_override
         if sub_label_override is not None
@@ -1358,8 +1401,8 @@ def _draw_progress_ring(
     _draw_centered_text(
         rd,
         diameter / 2,
-        diameter / 2 + int(diameter * 0.16),
-        sub_label,
+        diameter / 2 + int(diameter * 0.145),
+        _fit_text(rd, sub_label, sub_font, inner_space),
         sub_font,
         EMERALD if is_eligible else TEXT_MUTED,
     )
@@ -1384,7 +1427,7 @@ def render_eligibility_card_png(
     avatar_bytes: bytes | None = None,
     bot_username: str | None = None,
 ) -> bytes:
-    """Renders the dark burgundy /eligibility PNG card with bot logo header, avatar, and gate ring."""
+    """Renders the dark burgundy /eligibility PNG card matching Member Rank & Host Stats."""
     if Image is None:
         raise RuntimeError("Pillow is required to render eligibility cards")
 
@@ -1420,7 +1463,7 @@ def render_eligibility_card_png(
     inv_b = max(0, int(invite_bonus))
     total_b = ch_b + msg_b + inv_b
 
-    w, h = 1280, 640
+    w, h = 1280, 568
     canvas = _new_burgundy_canvas(w, h)
     _draw_header(
         canvas,
@@ -1431,23 +1474,22 @@ def render_eligibility_card_png(
         show_logo=True,
         show_title=True,
         margin_x=49,
-        top_y=36,
-        logo_size=44,
+        top_y=39,
+        logo_size=48,
     )
 
-    _draw_rounded_card(canvas, (49, 108, 1231, 591), radius=30)
+    # Top hero glass card (borderless dark burgundy)
+    _draw_rounded_card(canvas, (49, 113, 1231, 355), radius=30)
 
     display_name = _clean_text(first_name, f"User {user_id}")
-    avatar = _make_circular_avatar(avatar_bytes, display_name, 78)
-    canvas.alpha_composite(avatar, (84, 140))
+    ring_col = (*EMERALD, 190) if is_eligible else (*CRIMSON_TOP, 185)
+    avatar = _draw_ringed_avatar(avatar_bytes, display_name, 146, ring_col, ring_width=4)
+    canvas.alpha_composite(avatar, (84, 155))
 
     draw = ImageDraw.Draw(canvas)
-    name_font = _font(32, bold=True)
-    handle_font = _font(22, bold=False)
-    lbl_font = _font(23, bold=False)
-    big_font = _font(92, bold=True)
-    status_font = _font(28, bold=True)
-    foot_font = _font(22, bold=False)
+    name_font = _font(44, bold=True)
+    sub_font = _font(23, bold=False)
+    badge_font = _font(21, bold=True)
 
     handle_part = (
         f"@{username.strip().lstrip('@')}"
@@ -1455,64 +1497,129 @@ def render_eligibility_card_png(
         else display_name
     )
     prize_clean = _clean_text(prize_label, "Giveaway")
-    draw.text(
-        (182, 144),
-        _fit_text(draw, handle_part, name_font, 620),
-        font=name_font,
-        fill=TEXT_PRIMARY,
-    )
     bot_label = (
         f"@{bot_username.strip().lstrip('@')}"
         if bot_username and bot_username.strip()
         else "Quick Giveaways"
     )
+
+    tx = 268
+    max_info_w = 640
     draw.text(
-        (182, 186),
-        _fit_text(draw, f"Prize: {prize_clean}  ·  {bot_label}", handle_font, 620),
-        font=handle_font,
+        (tx, 162),
+        _fit_text(draw, handle_part, name_font, max_info_w),
+        font=name_font,
+        fill=TEXT_PRIMARY,
+    )
+    draw.text(
+        (tx, 222),
+        _fit_text(draw, f"Prize: {prize_clean}  ·  {bot_label}", sub_font, max_info_w),
+        font=sub_font,
         fill=TEXT_MUTED,
     )
 
-    if req > 0:
-        draw.text((84, 256), "Messages completed", font=lbl_font, fill=TEXT_MUTED)
-        big_count = f"{done:,}/{req:,}" if not is_eligible else f"{done:,}"
-    elif tot_req_ch > 0:
-        draw.text((84, 256), "Required channels joined", font=lbl_font, fill=TEXT_MUTED)
-        big_count = f"{joined_ch}/{tot_req_ch}"
-    else:
-        draw.text((84, 256), "Entry requirement", font=lbl_font, fill=TEXT_MUTED)
-        big_count = "Open"
-    draw.text((84, 294), big_count, font=big_font, fill=TEXT_PRIMARY)
-
     if is_eligible:
         status_txt = "Eligible to enter this giveaway"
-        status_col = EMERALD
+        status_fg = EMERALD
+        badge_bg = (*EMERALD, 36)
     elif not channels_ok and remaining > 0:
         ch_word = "channel" if missing_ch == 1 else "channels"
         m_word = "msg" if remaining == 1 else "msgs"
         status_txt = f"Join {missing_ch} {ch_word} & send {remaining:,} more {m_word}"
-        status_col = ROSE_WARN
+        status_fg = ROSE_WARN
+        badge_bg = (*CRIMSON_TOP, 44)
     elif not channels_ok:
         ch_word = "channel" if missing_ch == 1 else "channels"
         status_txt = f"Join {missing_ch} required {ch_word} to qualify"
-        status_col = ROSE_WARN
+        status_fg = ROSE_WARN
+        badge_bg = (*CRIMSON_TOP, 44)
     else:
         m_word = "message" if remaining == 1 else "messages"
         status_txt = f"{remaining:,} more {m_word} needed to qualify"
-        status_col = ROSE_WARN
-    draw.text((84, 428), _fit_text(draw, status_txt, status_font, 720), font=status_font, fill=status_col)
+        status_fg = ROSE_WARN
+        badge_bg = (*CRIMSON_TOP, 44)
 
-    bonus_line = f"Bonus entries: +{total_b}  (Messages +{msg_b} · Channels +{ch_b} · Invites +{inv_b})"
-    draw.text((84, 514), _fit_text(draw, bonus_line, foot_font, 740), font=foot_font, fill=TEXT_MUTED)
+    status_fit = _fit_text(draw, status_txt, badge_font, max_info_w - 48)
+    sbb = draw.textbbox((0, 0), status_fit, font=badge_font)
+    badge_w = (sbb[2] - sbb[0]) + 46
+    badge_h = 44
+    badge_y = 270
+    overlay = Image.new("RGBA", (badge_w, badge_h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.rounded_rectangle((0, 0, badge_w - 1, badge_h - 1), radius=22, fill=badge_bg)
+    od.ellipse((16, 16, 28, 28), fill=(*status_fg, 255))
+    canvas.alpha_composite(overlay, (tx, badge_y))
+    draw = ImageDraw.Draw(canvas)
+    draw.text(
+        (tx + 36, badge_y + (badge_h - (sbb[3] - sbb[1])) // 2 - sbb[1]),
+        status_fit,
+        font=badge_font,
+        fill=status_fg,
+    )
 
+    ring_size = 186
     ring = _draw_progress_ring(
-        312,
+        ring_size,
         pct,
         is_eligible=is_eligible,
         remaining=remaining,
         sub_label_override=ring_sub,
     )
-    canvas.alpha_composite(ring, (868, 192))
+    canvas.alpha_composite(ring, (1231 - 54 - ring_size, 113 + (242 - ring_size) // 2))
+
+    # Bottom 3 stat tiles (matches Host Stats & Member Rank cards)
+    gap = 20
+    left = 49
+    total_w = 1231 - left
+    card_w = (total_w - gap * 2) // 3
+    y1, y2 = 376, 531
+
+    if req > 0:
+        msg_val = f"{done:,}" if done >= req else f"{done:,}/{req:,}"
+        msg_sub = "requirement met" if done >= req else f"{remaining:,} more needed"
+    else:
+        msg_val = f"{done:,}"
+        msg_sub = "no message gate"
+
+    if tot_req_ch > 0:
+        ch_val = f"{joined_ch}/{tot_req_ch}"
+        ch_sub = "all channels joined" if channels_ok else f"{missing_ch} left to join"
+    else:
+        ch_val = "Open"
+        ch_sub = "no channel gate"
+
+    bonus_sub = f"msg +{msg_b} · ch +{ch_b} · inv +{inv_b}"
+    tiles = [
+        ("Messages", msg_val, msg_sub, _draw_chat_bubble_icon(64)),
+        ("Channels", ch_val, ch_sub, _draw_check_badge(64, ready=channels_ok)),
+        ("Bonus Entries", f"+{total_b}", bonus_sub, _draw_star_badge(64)),
+    ]
+
+    stat_lbl_font = _font(20, bold=False)
+    stat_num_font = _font(42, bold=True)
+    stat_sub_font = _font(18, bold=False)
+
+    for idx, (label, big_val, sub_txt, icon_img) in enumerate(tiles):
+        cx1 = left + idx * (card_w + gap)
+        cx2 = cx1 + card_w
+        _draw_rounded_card(canvas, (cx1, y1, cx2, y2), radius=26)
+        canvas.alpha_composite(icon_img, (cx1 + 26, y1 + 45))
+        draw = ImageDraw.Draw(canvas)
+        itx = cx1 + 106
+        max_tw = (cx2 - 22) - itx
+        draw.text((itx, y1 + 28), label, font=stat_lbl_font, fill=TEXT_MUTED)
+        draw.text(
+            (itx, y1 + 56),
+            _fit_text(draw, big_val, stat_num_font, max_tw),
+            font=stat_num_font,
+            fill=TEXT_PRIMARY,
+        )
+        draw.text(
+            (itx, y1 + 108),
+            _fit_text(draw, sub_txt, stat_sub_font, max_tw),
+            font=stat_sub_font,
+            fill=TEXT_MUTED,
+        )
 
     out = io.BytesIO()
     canvas.convert("RGB").save(out, format="PNG", optimize=True)

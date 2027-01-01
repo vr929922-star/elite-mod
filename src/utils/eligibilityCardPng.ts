@@ -33,7 +33,7 @@ export function renderEligibilityCardDataUrl(
   input: EligibilityCardInput & { groupTitle?: string; botUsername?: string }
 ): string {
   const W = 1280;
-  const H = 640;
+  const H = 568;
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
@@ -68,7 +68,7 @@ export function renderEligibilityCardDataUrl(
     }
   }
 
-  // Deep burgundy-obsidian glassmorphic background matching the Mini App
+  // Deep burgundy borderless background matching Rank & Host Stats cards
   const bg = ctx.createLinearGradient(0, 0, W, H);
   bg.addColorStop(0, '#2a0e19');
   bg.addColorStop(0.55, '#1d0911');
@@ -87,100 +87,108 @@ export function renderEligibilityCardDataUrl(
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';
   ctx.fillStyle = '#ffffff';
-  ctx.font = '700 30px Archivo, system-ui, sans-serif';
-  ctx.fillText('Giveaway', 49, 68);
+  ctx.font = '700 32px Archivo, system-ui, sans-serif';
+  ctx.fillText('Giveaway', 49, 73);
   const gwW = ctx.measureText('Giveaway').width;
   ctx.fillStyle = 'rgba(202, 184, 192, 0.9)';
-  ctx.font = '400 30px "Public Sans", system-ui, sans-serif';
-  ctx.fillText('Eligibility', 49 + gwW + 10, 68);
+  ctx.font = '400 32px "Public Sans", system-ui, sans-serif';
+  ctx.fillText('Eligibility', 49 + gwW + 10, 73);
 
   const pillTxt = fitText(ctx, input.groupTitle || 'Giveaway', 380);
   ctx.font = '700 21px Archivo, system-ui, sans-serif';
   const pw = Math.max(120, ctx.measureText(pillTxt).width + 48);
   const px = W - 49 - pw;
-  drawRoundedRect(ctx, px, 36, pw, 44, 22);
+  drawRoundedRect(ctx, px, 40, pw, 44, 22);
   ctx.fillStyle = '#c81e4f';
   ctx.fill();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#ffffff';
-  ctx.fillText(pillTxt, px + pw / 2, 58);
+  ctx.fillText(pillTxt, px + pw / 2, 62);
 
-  // Inner frosted glass card
-  drawRoundedRect(ctx, 49, 108, W - 98, 483, 30);
+  // Top hero glass card (borderless)
+  drawRoundedRect(ctx, 49, 113, W - 98, 242, 30);
   ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
   ctx.fill();
 
-  // Handle + Prize
+  // Ringed initials avatar
+  const acx = 161;
+  const acy = 234;
+  ctx.beginPath();
+  ctx.arc(acx, acy, 76, 0, Math.PI * 2);
+  ctx.strokeStyle = isEligible ? 'rgba(52, 224, 161, 0.78)' : 'rgba(225, 29, 72, 0.75)';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(acx, acy, 70, 0, Math.PI * 2);
+  ctx.fillStyle = '#6c0019';
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 44px Archivo, system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText((input.avatarInitials || 'U').slice(0, 2).toUpperCase(), acx, acy + 2);
+
+  // Identity + Prize + Status badge
+  const tx = 268;
+  const maxInfoW = 640;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#ffffff';
-  ctx.font = '700 32px Archivo, system-ui, sans-serif';
-  ctx.fillText(fitText(ctx, input.userHandle || input.userName || 'Participant', 680), 84, 174);
+  ctx.font = '700 44px Archivo, system-ui, sans-serif';
+  ctx.fillText(fitText(ctx, input.userHandle || input.userName || 'Participant', maxInfoW), tx, 200);
 
   const botLabel = input.botUsername?.trim()
     ? `@${input.botUsername.trim().replace(/^@/, '')}`
     : 'Quick Giveaways';
   ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
-  ctx.font = '500 22px "Public Sans", system-ui, sans-serif';
+  ctx.font = '500 23px "Public Sans", system-ui, sans-serif';
   ctx.fillText(
-    fitText(ctx, `Prize: ${input.prizeLabel || 'Giveaway'}  ·  ${botLabel}`, 680),
-    84,
-    212
+    fitText(ctx, `Prize: ${input.prizeLabel || 'Giveaway'}  ·  ${botLabel}`, maxInfoW),
+    tx,
+    240
   );
 
-  // Metric headline
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.56)';
-  ctx.font = '500 23px "Public Sans", system-ui, sans-serif';
-  let bigCount = `${completedMsgs}`;
-  if (requiredMsgs > 0) {
-    ctx.fillText('Messages completed', 84, 276);
-    bigCount = !isEligible ? `${completedMsgs}/${requiredMsgs}` : `${completedMsgs}`;
-  } else if (totReqCh > 0) {
-    ctx.fillText('Required channels joined', 84, 276);
-    bigCount = `${joinedCh}/${totReqCh}`;
-  } else {
-    ctx.fillText('Entry requirement', 84, 276);
-    bigCount = 'Open';
-  }
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '700 92px Archivo, system-ui, sans-serif';
-  ctx.fillText(bigCount, 84, 376);
-
-  // Eligibility status line
   let statusText = 'Eligible to enter this giveaway';
   let statusColor = '#34e0a1';
+  let badgeBg = 'rgba(52, 224, 161, 0.14)';
   if (!isEligible) {
+    badgeBg = 'rgba(225, 29, 72, 0.18)';
     if (!channelsOk && remainingMsgs > 0) {
       statusText = `Join ${missingChannels} channel${missingChannels === 1 ? '' : 's'} & send ${remainingMsgs} more msg${remainingMsgs === 1 ? '' : 's'}`;
-      statusColor = '#fb7185';
+      statusColor = '#fda4af';
     } else if (!channelsOk) {
       statusText = `Join ${missingChannels} required channel${missingChannels === 1 ? '' : 's'} to qualify`;
-      statusColor = '#fb7185';
+      statusColor = '#fda4af';
     } else {
       statusText = `${remainingMsgs} more message${remainingMsgs === 1 ? '' : 's'} needed to qualify`;
       statusColor = '#fda4af';
     }
   }
+  ctx.font = '700 21px "Public Sans", system-ui, sans-serif';
+  const fitStatus = fitText(ctx, statusText, maxInfoW - 48);
+  const bw = ctx.measureText(fitStatus).width + 48;
+  const by = 266;
+  drawRoundedRect(ctx, tx, by, bw, 44, 22);
+  ctx.fillStyle = badgeBg;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(tx + 22, by + 22, 6, 0, Math.PI * 2);
   ctx.fillStyle = statusColor;
-  ctx.font = '600 28px "Public Sans", system-ui, sans-serif';
-  ctx.fillText(fitText(ctx, statusText, 720), 84, 452);
+  ctx.fill();
+  ctx.fillStyle = statusColor;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(fitStatus, tx + 36, by + 22);
 
-  // Footer bonus breakdown line
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.56)';
-  ctx.font = '500 22px "Public Sans", system-ui, sans-serif';
-  const bonusLine = `Bonus entries: +${totalBonus}  (Messages +${input.bonusMessageEntries} · Channels +${input.bonusChannelEntries} · Invites +${input.bonusInviteEntries})`;
-  ctx.fillText(fitText(ctx, bonusLine, 740), 84, 536);
-
-  // Right Circular Percentage Progress Ring
-  const cx = 1024;
-  const cy = 348;
-  const radius = 148;
-  const strokeW = 28;
+  // Right Circular Percentage Progress Ring (generous inner padding)
+  const rcx = 1084;
+  const rcy = 234;
+  const radius = 84;
+  const strokeW = 16;
 
   ctx.beginPath();
-  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.arc(rcx, rcy, radius, 0, Math.PI * 2);
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
   ctx.lineWidth = strokeW;
   ctx.stroke();
@@ -189,22 +197,111 @@ export function renderEligibilityCardDataUrl(
     const startAngle = -Math.PI / 2;
     const endAngle = startAngle + (Math.PI * 2 * ringPct) / 100;
     ctx.beginPath();
-    ctx.arc(cx, cy, radius, startAngle, endAngle);
+    ctx.arc(rcx, rcy, radius, startAngle, endAngle);
     ctx.strokeStyle = isEligible ? '#34e0a1' : '#e11d48';
     ctx.lineWidth = strokeW;
-    ctx.lineCap = 'round';
     ctx.stroke();
   }
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#ffffff';
-  ctx.font = '700 78px Archivo, system-ui, sans-serif';
-  ctx.fillText(`${ringPct}%`, cx, cy - 12);
+  const pctStr = `${ringPct}%`;
+  ctx.font = `700 ${pctStr.length >= 4 ? 38 : 44}px Archivo, system-ui, sans-serif`;
+  ctx.fillText(pctStr, rcx, rcy - 10);
 
   ctx.fillStyle = isEligible ? '#34e0a1' : 'rgba(255, 255, 255, 0.65)';
-  ctx.font = '500 25px "Public Sans", system-ui, sans-serif';
-  ctx.fillText(ringSub, cx, cy + 48);
+  ctx.font = '500 17px "Public Sans", system-ui, sans-serif';
+  ctx.fillText(fitText(ctx, ringSub, 128), rcx, rcy + 26);
+
+  // Bottom 3 stat tiles
+  const gap = 20;
+  const left = 49;
+  const cardW = Math.floor((W - 98 - gap * 2) / 3);
+  const y1 = 376;
+  const cardH = 155;
+
+  const tiles = [
+    {
+      label: 'Messages',
+      val: requiredMsgs > 0 ? (completedMsgs >= requiredMsgs ? `${completedMsgs}` : `${completedMsgs}/${requiredMsgs}`) : `${completedMsgs}`,
+      sub: requiredMsgs > 0 ? (completedMsgs >= requiredMsgs ? 'requirement met' : `${remainingMsgs} more needed`) : 'no message gate',
+      icon: 'chat' as const,
+    },
+    {
+      label: 'Channels',
+      val: totReqCh > 0 ? `${joinedCh}/${totReqCh}` : 'Open',
+      sub: totReqCh > 0 ? (channelsOk ? 'all channels joined' : `${missingChannels} left to join`) : 'no channel gate',
+      icon: channelsOk ? ('check' as const) : ('warn' as const),
+    },
+    {
+      label: 'Bonus Entries',
+      val: `+${totalBonus}`,
+      sub: `msg +${input.bonusMessageEntries} · ch +${input.bonusChannelEntries} · inv +${input.bonusInviteEntries}`,
+      icon: 'star' as const,
+    },
+  ];
+
+  tiles.forEach((tile, idx) => {
+    const cx1 = left + idx * (cardW + gap);
+    drawRoundedRect(ctx, cx1, y1, cardW, cardH, 26);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+    ctx.fill();
+
+    // Icon badge
+    const ix = cx1 + 26;
+    const iy = y1 + 45;
+    drawRoundedRect(ctx, ix, iy, 64, 64, 18);
+    ctx.fillStyle =
+      tile.icon === 'check'
+        ? 'rgba(52, 224, 161, 0.18)'
+        : tile.icon === 'warn'
+          ? 'rgba(225, 29, 72, 0.22)'
+          : '#c81e4f';
+    ctx.fill();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (tile.icon === 'check') {
+      ctx.strokeStyle = '#34e0a1';
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(ix + 19, iy + 33);
+      ctx.lineTo(ix + 29, iy + 43);
+      ctx.lineTo(ix + 46, iy + 22);
+      ctx.stroke();
+    } else if (tile.icon === 'warn') {
+      ctx.fillStyle = '#fb7185';
+      ctx.font = '700 30px Archivo, system-ui, sans-serif';
+      ctx.fillText('!', ix + 32, iy + 33);
+    } else if (tile.icon === 'star') {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 28px Archivo, system-ui, sans-serif';
+      ctx.fillText('★', ix + 32, iy + 33);
+    } else {
+      ctx.fillStyle = '#ffffff';
+      drawRoundedRect(ctx, ix + 18, iy + 20, 28, 20, 6);
+      ctx.fill();
+    }
+
+    const itx = cx1 + 106;
+    const maxTw = cx1 + cardW - 22 - itx;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.56)';
+    ctx.font = '500 20px "Public Sans", system-ui, sans-serif';
+    ctx.fillText(tile.label, itx, y1 + 46);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 42px Archivo, system-ui, sans-serif';
+    ctx.fillText(fitText(ctx, tile.val, maxTw), itx, y1 + 94);
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.52)';
+    ctx.font = '500 18px "Public Sans", system-ui, sans-serif';
+    ctx.fillText(fitText(ctx, tile.sub, maxTw), itx, y1 + 126);
+  });
 
   return canvas.toDataURL('image/png');
 }
