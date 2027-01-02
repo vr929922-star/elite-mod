@@ -223,7 +223,23 @@ async def _render_giveaways_tab(repo: GuardianRepository) -> tuple[str, InlineKe
                 f"   • {html.escape(cfg.daily_gift_label)} × Top {cfg.daily_top_n} · Ends: {sched}"
             )
 
-    return "\n".join(lines), _dashboard_nav_keyboard("giveaways")
+    nav_markup = _dashboard_nav_keyboard("giveaways")
+    bcast_rows: list[list[InlineKeyboardButton]] = []
+    for d in active_airdrops[:5]:
+        bcast_rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📢 Broadcast in Bot ({d.code})",
+                    callback_data=f"owner:gw_bcast:{d.code}",
+                )
+            ]
+        )
+    if bcast_rows:
+        markup = InlineKeyboardMarkup(inline_keyboard=bcast_rows + nav_markup.inline_keyboard)
+    else:
+        markup = nav_markup
+
+    return "\n".join(lines), markup
 
 
 async def _render_tab(repo: GuardianRepository, tab: str) -> tuple[str, InlineKeyboardMarkup]:
@@ -516,6 +532,79 @@ async def cmd_owner_dashboard(message: Message, session: AsyncSession) -> None:
     await message.reply(text, reply_markup=markup)
 
 
+def _is_airdrop_ended(ends_at: datetime | None) -> bool:
+    if ends_at is None:
+        return False
+    target = ends_at if ends_at.tzinfo is not None else ends_at.replace(tzinfo=timezone.utc)
+    return target.astimezone(timezone.utc) <= datetime.now(timezone.utc)
+
+
+@router.message(Command("broadcastgw"))
+async def cmd_owner_broadcast_giveaway(message: Message, session: AsyncSession) -> None:
+    if not message.from_user or not _is_bot_owner(message.from_user.id):
+        await message.reply("Access denied. Bot owner only.")
+        return
+    owner_id = message.from_user.id
+    repo = GuardianRepository(session)
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and parts[1].strip():
+        code = parts[1].strip().lstrip("#")
+        drop = await repo.get_gift_airdrop_by_code(code)
+        if drop is None:
+            await message.reply(f"Giveaway <code>{html.escape(code)}</code> not found.")
+            return
+        if not drop.is_active or _is_airdrop_ended(drop.ends_at):
+            await message.reply(
+                f"Giveaway <code>{html.escape(str(drop.code))}</code> is no longer active."
+            )
+            return
+        from handlers.giveaway import spawn_owner_bot_dm_broadcast
+
+        started, reason = spawn_owner_bot_dm_broadcast(
+            message.bot, drop.id, notify_owner_id=owner_id
+        )
+        if not started:
+            await message.reply(html.escape(reason))
+            return
+        await message.reply(
+            f"📢 Broadcasting <b>{html.escape(str(drop.gift_label))}</b> "
+            f"(<code>{html.escape(str(drop.code))}</code>) to bot users in DM.\n"
+            "I'll send a summary here when finished."
+        )
+        return
+
+    active_airdrops = [
+        d for d in await repo.list_active_airdrops() if not _is_airdrop_ended(d.ends_at)
+    ]
+    if not active_airdrops:
+        await message.reply("No active timed giveaways right now.")
+        return
+
+    lines = [
+        "📢 <b>Broadcast a Giveaway in Bot</b>",
+        "New giveaways already post automatically to @Giveawaysbroadcast.",
+        "Tap a button below to also DM all eligible bot users:\n",
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, d in enumerate(active_airdrops[:10], start=1):
+        lines.append(
+            f"{idx}. <code>{html.escape(str(d.code))}</code> — <b>{html.escape(str(d.gift_label))}</b> "
+            f"(Left: {_fmt_remaining(d.ends_at)})"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📢 Broadcast in Bot ({d.code})",
+                    callback_data=f"owner:gw_bcast:{d.code}",
+                )
+            ]
+        )
+    await message.reply(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
 async def _deliver_dashboard(callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup) -> None:
     if not callback.message:
         return
@@ -677,6 +766,58 @@ async def cb_owner_bcast_action(callback: CallbackQuery, session: AsyncSession) 
     )
     _BROADCAST_TASKS.add(task)
     task.add_done_callback(_BROADCAST_TASKS.discard)
+
+
+@router.callback_query(F.data.startswith("owner:gw_bcast:"))
+async def cb_owner_gw_broadcast(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not _is_bot_owner(callback.from_user.id):
+        await callback.answer("Access denied. Bot owner only.", show_alert=True)
+        return
+    code = (callback.data or "").split(":", 2)[2].strip()
+    repo = GuardianRepository(session)
+    drop = await repo.get_gift_airdrop_by_code(code)
+    if drop is None or not drop.is_active or _is_airdrop_ended(drop.ends_at):
+        await callback.answer("This giveaway is no longer active.", show_alert=True)
+        return
+    from handlers.giveaway import spawn_owner_bot_dm_broadcast
+
+    started, reason = spawn_owner_bot_dm_broadcast(
+        callback.bot, drop.id, notify_owner_id=callback.from_user.id
+    )
+    if not started:
+        await callback.answer(reason, show_alert=True)
+        return
+
+    msg_text = str(getattr(callback.message, "text", None) or "")
+    is_dashboard = "Owner Dashboard" in msg_text
+    if callback.message and not is_dashboard:
+        with suppress(TelegramAPIError):
+            await callback.message.edit_text(
+                f"📢 Broadcasting <b>{html.escape(str(drop.gift_label))}</b> "
+                f"(<code>{html.escape(str(drop.code))}</code>) to bot users in DM.\n\n"
+                "I'll send a summary here when finished.",
+                reply_markup=None,
+            )
+        await callback.answer("Broadcasting to bot users...")
+    else:
+        await callback.answer(
+            f"Broadcasting {drop.code} to bot users in DM. I'll DM you a summary.",
+            show_alert=True,
+        )
+
+
+@router.callback_query(F.data == "owner:gw_bcast_skip")
+async def cb_owner_gw_broadcast_skip(callback: CallbackQuery) -> None:
+    if not _is_bot_owner(callback.from_user.id):
+        await callback.answer("Access denied. Bot owner only.", show_alert=True)
+        return
+    if callback.message:
+        with suppress(TelegramAPIError):
+            await callback.message.edit_text(
+                "Skipped bot DM broadcast. The giveaway remains live in @Giveawaysbroadcast.",
+                reply_markup=None,
+            )
+    await callback.answer("Skipped bot broadcast")
 
 
 @router.callback_query(F.data.startswith("owner:tab:"))

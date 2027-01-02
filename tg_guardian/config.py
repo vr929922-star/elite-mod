@@ -40,8 +40,12 @@ class Settings(BaseSettings):
         default=None,
         description="Optional private channel/chat ID used to silently upload inline Host Stats PNG cards",
     )
+    giveaways_broadcast_channel_id: int | None = Field(
+        default=-1006063623344,
+        description="Dedicated channel ID (@Giveawaysbroadcast) where every new timed giveaway is auto-broadcast",
+    )
 
-    @field_validator("stats_cache_chat_id", mode="before")
+    @field_validator("stats_cache_chat_id", "giveaways_broadcast_channel_id", mode="before")
     @classmethod
     def parse_optional_chat_id(cls, value: str | int | None) -> int | None:
         if value is None:

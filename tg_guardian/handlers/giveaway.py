@@ -3088,9 +3088,51 @@ async def _check_user_joined_chat(
     return False
 
 
+_DEFAULT_GIVEAWAYS_BROADCAST_ID = -1006063623344
+_DEFAULT_GIVEAWAYS_BROADCAST_USERNAME = "@Giveawaysbroadcast"
+# In-memory guard to prevent accidental duplicate owner-triggered DM broadcasts.
+_OWNER_DM_BROADCAST_IN_FLIGHT: set[int] = set()
+_OWNER_DM_BROADCAST_SENT_IDS: set[int] = set()
+
+
+def _build_airdrop_enter_markup(
+    drop: GiftAirdrop,
+    bot_username: str | None,
+) -> InlineKeyboardMarkup:
+    if bot_username:
+        btn = InlineKeyboardButton(
+            text="🎉 Enter the Giveaway",
+            url=f"https://t.me/{bot_username}?start=drop_{drop.code}",
+        )
+    else:
+        btn = InlineKeyboardButton(
+            text="🎉 Enter the Giveaway",
+            callback_data=f"adclaim:{drop.code}",
+        )
+    return InlineKeyboardMarkup(inline_keyboard=[[btn]])
+
+
 def _spawn_airdrop_broadcast(bot: Bot, airdrop_id: int) -> None:
     if _track_bg_task(_broadcast_airdrop_task(bot, airdrop_id)) is None:
         logger.warning("Could not schedule airdrop broadcast task for id=%s", airdrop_id)
+
+
+def spawn_owner_bot_dm_broadcast(
+    bot: Bot,
+    airdrop_id: int,
+    notify_owner_id: int | None = None,
+) -> tuple[bool, str]:
+    aid = int(airdrop_id)
+    if aid in _OWNER_DM_BROADCAST_IN_FLIGHT:
+        return False, "This giveaway is already being broadcast to bot users."
+    if aid in _OWNER_DM_BROADCAST_SENT_IDS:
+        return False, "This giveaway was already broadcast to bot users."
+    task = _track_bg_task(
+        _owner_dm_broadcast_airdrop_task(bot, aid, notify_owner_id=notify_owner_id)
+    )
+    if task is None:
+        return False, "Could not start the bot broadcast right now. Please try again."
+    return True, "Broadcast started."
 
 
 async def _flush_broadcast_targets(
@@ -3110,7 +3152,139 @@ async def _flush_broadcast_targets(
         logger.exception("Failed persisting broadcast targets for airdrop %s", airdrop_id)
 
 
+async def _notify_owners_of_new_giveaway(
+    bot: Bot,
+    drop: GiftAirdrop,
+    *,
+    owner_ids: list[int],
+    channel_status_line: str,
+    bot_username: str | None,
+) -> None:
+    if not owner_ids:
+        return
+    prize = html.escape(str(drop.gift_label or "Giveaway"))
+    code = html.escape(str(drop.code))
+    host_label = html.escape(str(drop.creator_name or f"User {drop.creator_id}"))
+    winners_n = int(drop.total_slots or 1)
+    link_line = (
+        f"\n• <b>Link:</b> https://t.me/{html.escape(bot_username)}?start=drop_{code}"
+        if bot_username
+        else ""
+    )
+    text = (
+        "📢 <b>New Giveaway Launched</b>\n\n"
+        f"• <b>Prize:</b> {prize}\n"
+        f"• <b>Code:</b> <code>{code}</code>\n"
+        f"• <b>Host:</b> {host_label}\n"
+        f"• <b>Winners:</b> {winners_n}"
+        f"{link_line}\n"
+        f"• <b>Channel Broadcast:</b> {channel_status_line}\n\n"
+        "Do you also want to broadcast this giveaway to bot users in DM?"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📢 Broadcast in Bot",
+                    callback_data=f"owner:gw_bcast:{drop.code}",
+                ),
+                InlineKeyboardButton(
+                    text="Skip",
+                    callback_data="owner:gw_bcast_skip",
+                ),
+            ]
+        ]
+    )
+    for oid in dict.fromkeys(owner_ids):
+        try:
+            await bot.send_message(
+                chat_id=int(oid),
+                text=text,
+                reply_markup=markup,
+                link_preview_options=_NO_LINK_PREVIEW,
+            )
+        except TelegramAPIError as exc:
+            logger.info("Could not DM owner %s for giveaway %s: %s", oid, drop.code, exc)
+
+
+async def _post_giveaway_to_broadcast_channel(
+    bot: Bot,
+    drop: GiftAirdrop,
+    *,
+    target_channel_id: int,
+    text: str,
+    markup: InlineKeyboardMarkup,
+) -> tuple[bool, str, int | None, int | None, str | None]:
+    candidates: list[int | str] = [int(target_channel_id)]
+    if int(target_channel_id) == _DEFAULT_GIVEAWAYS_BROADCAST_ID:
+        candidates.append(_DEFAULT_GIVEAWAYS_BROADCAST_USERNAME)
+
+    last_err = ""
+    for idx, target in enumerate(candidates):
+        for attempt in range(2):
+            try:
+                sent_msg = await _send_airdrop_card_message(
+                    bot,
+                    target,
+                    drop,
+                    text,
+                    markup,
+                )
+                mid = getattr(sent_msg, "message_id", None)
+                chat_obj = getattr(sent_msg, "chat", None)
+                actual_cid = int(getattr(chat_obj, "id", target_channel_id))
+                chat_title = (
+                    getattr(chat_obj, "title", None)
+                    or getattr(chat_obj, "username", None)
+                    or _DEFAULT_GIVEAWAYS_BROADCAST_USERNAME
+                )
+                if getattr(chat_obj, "username", None) and not getattr(chat_obj, "title", None):
+                    chat_title = f"@{chat_obj.username}"
+                label = (
+                    f"Sent to {html.escape(str(chat_title))}"
+                    if str(chat_title).startswith("@")
+                    else f"Sent to <b>{html.escape(str(chat_title))}</b>"
+                )
+                return True, label, actual_cid, (int(mid) if isinstance(mid, int) else None), str(chat_title)
+            except TelegramRetryAfter as exc:
+                if attempt == 0:
+                    await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
+                else:
+                    last_err = str(exc)
+                    break
+            except TelegramAPIError as exc:
+                last_err = str(exc)
+                err_l = last_err.lower()
+                if (
+                    "chat not found" in err_l
+                    and idx + 1 < len(candidates)
+                ):
+                    break
+                logger.warning(
+                    "Failed broadcasting giveaway %s to channel %s: %s",
+                    drop.code,
+                    target,
+                    last_err,
+                )
+                return (
+                    False,
+                    f"Failed ({html.escape(last_err[:100])}) — make sure bot is admin in {_DEFAULT_GIVEAWAYS_BROADCAST_USERNAME}",
+                    None,
+                    None,
+                    None,
+                )
+    return (
+        False,
+        f"Failed ({html.escape(last_err[:100] or 'chat not found')}) — make sure bot is admin in {_DEFAULT_GIVEAWAYS_BROADCAST_USERNAME}",
+        None,
+        None,
+        None,
+    )
+
+
 async def _broadcast_airdrop_task(bot: Bot, airdrop_id: int) -> None:
+    """Auto-broadcast a new timed giveaway to the dedicated broadcast channel and prompt owners for optional bot DM broadcast."""
+    from config import get_settings
     from database.engine import get_session_factory
 
     session_factory = get_session_factory()
@@ -3122,108 +3296,200 @@ async def _broadcast_airdrop_task(bot: Bot, airdrop_id: int) -> None:
         ends_utc = _normalize_utc(drop.ends_at)
         if ends_utc and ends_utc <= datetime.now(timezone.utc):
             return
-        recent_broadcasts = await repo.count_recent_airdrop_broadcasts(
-            datetime.now(timezone.utc) - timedelta(hours=1)
-        )
-        high_freq_burst = recent_broadcasts >= 3
         claimed = await repo.mark_airdrop_broadcast_sent(airdrop_id)
-        await session.commit()
         if not claimed:
+            await session.commit()
             return
-        user_ids = await repo.list_broadcast_user_ids(
-            exclude_user_id=drop.creator_id,
-            limit=5000,
-            respect_mute=high_freq_burst,
-        )
+        existing_chat_ids: set[int] = set()
+        if drop.card_chat_id is not None:
+            existing_chat_ids.add(int(drop.card_chat_id))
+        for cid, _, _ in await repo.list_airdrop_post_targets(drop.id):
+            existing_chat_ids.add(int(cid))
+        await session.commit()
 
-    if not user_ids:
-        return
-
+    cfg = get_settings()
     bot_username = await _get_bot_username(bot)
-    btn_rows: list[list[InlineKeyboardButton]] = []
-    if bot_username:
-        btn_rows.append(
-            [
-                InlineKeyboardButton(
-                    text="🎉 Enter the Giveaway",
-                    url=f"https://t.me/{bot_username}?start=drop_{drop.code}",
-                )
-            ]
-        )
-    else:
-        btn_rows.append(
-            [
-                InlineKeyboardButton(
-                    text="🎉 Enter the Giveaway",
-                    callback_data=f"adclaim:{drop.code}",
-                )
-            ]
-        )
-    markup = InlineKeyboardMarkup(inline_keyboard=btn_rows)
+    markup = _build_airdrop_enter_markup(drop, bot_username)
     text, _ = _build_airdrop_card(drop, [], bot_username=bot_username)
 
-    ends_utc = _normalize_utc(drop.ends_at)
-    sent_batch: list[tuple[int, int]] = []
-    dm_reachable: list[int] = []
-    dm_unreachable: list[int] = []
-    mem_bucket = _AIRDROP_BROADCAST_MSGS.setdefault(drop.code, [])
-    for uid in user_ids:
-        if drop.code in _AIRDROP_CLOSED_CODES or (
-            ends_utc is not None and datetime.now(timezone.utc) >= ends_utc
-        ):
-            break
-        for attempt in range(2):
+    target_channel_id = cfg.giveaways_broadcast_channel_id
+    if target_channel_id is None:
+        channel_status_line = "Not configured"
+    elif int(target_channel_id) in existing_chat_ids:
+        channel_status_line = f"Already posted in {_DEFAULT_GIVEAWAYS_BROADCAST_USERNAME}"
+    else:
+        ok, status_line, actual_cid, actual_mid, chat_title = (
+            await _post_giveaway_to_broadcast_channel(
+                bot,
+                drop,
+                target_channel_id=int(target_channel_id),
+                text=text,
+                markup=markup,
+            )
+        )
+        channel_status_line = status_line
+        if ok and actual_cid is not None and actual_mid is not None and actual_mid > 0:
+            # Store in gift_airdrop_posts (NOT gift_airdrop_broadcasts) so live entry counts,
+            # countdowns, winners, and rerolls stay permanently synced and are never auto-deleted.
             try:
-                sent_msg = await _send_airdrop_card_message(
-                    bot,
-                    uid,
-                    drop,
-                    text,
-                    markup,
+                async with session_factory() as db_session:
+                    repo = GuardianRepository(db_session)
+                    await repo.upsert_airdrop_post_target(
+                        drop.id,
+                        int(actual_cid),
+                        int(actual_mid),
+                        title=chat_title,
+                    )
+                    await db_session.commit()
+            except Exception:
+                logger.exception(
+                    "Failed saving broadcast channel post target for giveaway %s",
+                    drop.code,
                 )
-                if uid > 0:
-                    dm_reachable.append(uid)
-                mid = getattr(sent_msg, "message_id", None)
-                chat_obj = getattr(sent_msg, "chat", None)
-                cid = getattr(chat_obj, "id", uid)
-                if isinstance(mid, int) and mid > 0:
-                    pair = (int(cid), int(mid))
-                    mem_bucket.append(pair)
-                    sent_batch.append(pair)
-                    if len(sent_batch) >= 100:
-                        await _flush_broadcast_targets(drop.id, sent_batch)
-                        sent_batch.clear()
-                break
-            except TelegramRetryAfter as exc:
-                if attempt == 0:
-                    await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
-                else:
-                    break
-            except TelegramAPIError as exc:
-                err_l = str(exc).lower()
-                if uid > 0 and (
-                    "can't initiate" in err_l
-                    or "chat not found" in err_l
-                    or "blocked" in err_l
-                    or "user is deactivated" in err_l
-                ):
-                    dm_unreachable.append(uid)
-                break
-        await asyncio.sleep(0.05)
 
-    if sent_batch:
-        await _flush_broadcast_targets(drop.id, sent_batch)
-    if dm_reachable or dm_unreachable:
-        try:
-            async with session_factory() as db_session:
-                repo = GuardianRepository(db_session)
-                if dm_reachable:
-                    await repo.bulk_set_users_has_dm(dm_reachable, True)
-                if dm_unreachable:
-                    await repo.bulk_set_users_has_dm(dm_unreachable, False)
-                await db_session.commit()
-        except Exception:
-            logger.exception("Failed updating has_dm status after airdrop broadcast %s", airdrop_id)
+    owner_ids = list(cfg.super_admin_ids or [])
+    await _notify_owners_of_new_giveaway(
+        bot,
+        drop,
+        owner_ids=owner_ids,
+        channel_status_line=channel_status_line,
+        bot_username=bot_username,
+    )
+
+
+async def _owner_dm_broadcast_airdrop_task(
+    bot: Bot,
+    airdrop_id: int,
+    notify_owner_id: int | None = None,
+) -> None:
+    """Owner-triggered broadcast of an active timed giveaway to bot users in DM."""
+    from database.engine import get_session_factory
+
+    _OWNER_DM_BROADCAST_IN_FLIGHT.add(airdrop_id)
+    sent_count = 0
+    unreachable_count = 0
+    drop_code = ""
+    drop_label = ""
+    try:
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            repo = GuardianRepository(session)
+            drop = await session.get(GiftAirdrop, airdrop_id)
+            if drop is None or not drop.is_active:
+                if notify_owner_id:
+                    with suppress(TelegramAPIError):
+                        await bot.send_message(
+                            notify_owner_id,
+                            "This giveaway is no longer active, so the bot broadcast was cancelled.",
+                        )
+                return
+            ends_utc = _normalize_utc(drop.ends_at)
+            if ends_utc and ends_utc <= datetime.now(timezone.utc):
+                if notify_owner_id:
+                    with suppress(TelegramAPIError):
+                        await bot.send_message(
+                            notify_owner_id,
+                            "This giveaway has already ended, so the bot broadcast was cancelled.",
+                        )
+                return
+            drop_code = str(drop.code)
+            drop_label = str(drop.gift_label or "Giveaway")
+            user_ids = await repo.list_broadcast_user_ids(
+                exclude_user_id=drop.creator_id,
+                limit=5000,
+                respect_mute=True,
+            )
+
+        if not user_ids:
+            if notify_owner_id:
+                with suppress(TelegramAPIError):
+                    await bot.send_message(
+                        notify_owner_id,
+                        f"No eligible bot users found to broadcast <code>{html.escape(drop_code)}</code>.",
+                    )
+            return
+
+        bot_username = await _get_bot_username(bot)
+        markup = _build_airdrop_enter_markup(drop, bot_username)
+        text, _ = _build_airdrop_card(drop, [], bot_username=bot_username)
+
+        ends_utc = _normalize_utc(drop.ends_at)
+        sent_batch: list[tuple[int, int]] = []
+        dm_reachable: list[int] = []
+        dm_unreachable: list[int] = []
+        mem_bucket = _AIRDROP_BROADCAST_MSGS.setdefault(drop.code, [])
+        for uid in user_ids:
+            if drop.code in _AIRDROP_CLOSED_CODES or (
+                ends_utc is not None and datetime.now(timezone.utc) >= ends_utc
+            ):
+                break
+            for attempt in range(2):
+                try:
+                    sent_msg = await _send_airdrop_card_message(
+                        bot,
+                        uid,
+                        drop,
+                        text,
+                        markup,
+                    )
+                    sent_count += 1
+                    if uid > 0:
+                        dm_reachable.append(uid)
+                    mid = getattr(sent_msg, "message_id", None)
+                    chat_obj = getattr(sent_msg, "chat", None)
+                    cid = getattr(chat_obj, "id", uid)
+                    if isinstance(mid, int) and mid > 0:
+                        pair = (int(cid), int(mid))
+                        mem_bucket.append(pair)
+                        sent_batch.append(pair)
+                        if len(sent_batch) >= 100:
+                            await _flush_broadcast_targets(drop.id, sent_batch)
+                            sent_batch.clear()
+                    break
+                except TelegramRetryAfter as exc:
+                    if attempt == 0:
+                        await asyncio.sleep(min(float(exc.retry_after) + 0.3, 10.0))
+                    else:
+                        break
+                except TelegramAPIError as exc:
+                    unreachable_count += 1
+                    err_l = str(exc).lower()
+                    if uid > 0 and (
+                        "can't initiate" in err_l
+                        or "chat not found" in err_l
+                        or "blocked" in err_l
+                        or "user is deactivated" in err_l
+                    ):
+                        dm_unreachable.append(uid)
+                    break
+            await asyncio.sleep(0.05)
+
+        if sent_batch:
+            await _flush_broadcast_targets(drop.id, sent_batch)
+        if dm_reachable or dm_unreachable:
+            try:
+                async with session_factory() as db_session:
+                    repo = GuardianRepository(db_session)
+                    if dm_reachable:
+                        await repo.bulk_set_users_has_dm(dm_reachable, True)
+                    if dm_unreachable:
+                        await repo.bulk_set_users_has_dm(dm_unreachable, False)
+                    await db_session.commit()
+            except Exception:
+                logger.exception("Failed updating has_dm status after owner DM broadcast %s", airdrop_id)
+
+        _OWNER_DM_BROADCAST_SENT_IDS.add(airdrop_id)
+        if notify_owner_id:
+            with suppress(TelegramAPIError):
+                await bot.send_message(
+                    notify_owner_id,
+                    "✅ <b>Bot Giveaway Broadcast Complete</b>\n\n"
+                    f"• <b>Giveaway:</b> {html.escape(drop_label)} (<code>{html.escape(drop_code)}</code>)\n"
+                    f"• <b>Delivered:</b> {sent_count}\n"
+                    f"• <b>Skipped/Unreachable:</b> {unreachable_count}",
+                )
+    finally:
+        _OWNER_DM_BROADCAST_IN_FLIGHT.discard(airdrop_id)
 
 
 async def _cleanup_airdrop_broadcast_messages(
@@ -4167,7 +4433,7 @@ def _build_reroll_markup(
 
 async def _send_airdrop_card_message(
     bot: Bot,
-    chat_id: int,
+    chat_id: int | str,
     drop: GiftAirdrop,
     text: str,
     markup: InlineKeyboardMarkup | None,

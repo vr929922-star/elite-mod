@@ -63,6 +63,7 @@ PRIVATE_COMMANDS = [
     BotCommand(command="cancel", description="Cancel active giveaway setup"),
     BotCommand(command="dashboard", description="Owner: Live Giveaways, Groups, People & History"),
     BotCommand(command="broadcast", description="Owner: send an update to users and groups"),
+    BotCommand(command="broadcastgw", description="Owner: broadcast a giveaway to bot users"),
     BotCommand(command="id", description="Get your Telegram user ID"),
 ]
 
